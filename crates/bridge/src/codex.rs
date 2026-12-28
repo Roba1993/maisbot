@@ -235,7 +235,9 @@ impl Codex {
 
         let places = json!([{"environmentId": environment, "cwd": REPO_DIR}]);
         // The VM is the sandbox, so Codex needs none of its own.
-        let mut start = json!({"approvalPolicy": "never", "sandbox": "danger-full-access"});
+        let hint = "The project machine has a command `browser` that controls a browser there (run `browser help`); the user \
+                    watches the same browser live. Use it to check web pages that you build.";
+        let mut start = json!({"approvalPolicy": "never", "sandbox": "danger-full-access", "developerInstructions": hint});
         if let Some(model) = &turn.model {
             start["model"] = json!(model);
         }

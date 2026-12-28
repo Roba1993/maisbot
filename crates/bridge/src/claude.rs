@@ -58,7 +58,8 @@ pub async fn turn(settings: &Settings, turn: &Turn, send: &Events) -> Result<()>
     }}});
     let hint = format!(
         "The project is in {REPO_DIR} on a separate machine. You reach it only through the mcp__vm tools; \
-         their paths and commands refer to that machine."
+         their paths and commands refer to that machine. Its command `browser` controls a browser there (run `browser help`); the user watches the same browser live. \
+         Use it to check web pages that you build."
     );
     let mut command = Command::new(&settings.claude);
     command

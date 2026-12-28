@@ -6,6 +6,22 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     cargo build --release --locked -p robos-hub -p robos-bridge -p robos-init \
  && install -D -t /out target/release/robos-hub target/release/robos-bridge target/release/robos-init
 
+# The interface for browsers, as WebAssembly.
+FROM rust:1.99.1-slim-trixie AS web
+RUN set -eu; apt-get update; apt-get install -y --no-install-recommends ca-certificates curl; \
+    case "$(uname -m)" in \
+      x86_64) sum=26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f ;; \
+      aarch64) sum=be7b50f2d24e9cfbaea5551be2abf3fbabac10412113213a8efe94448e514414 ;; \
+      *) echo "unsupported CPU" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 5 -o /tmp/trunk.tgz "https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-$(uname -m)-unknown-linux-gnu.tar.gz"; \
+    echo "$sum  /tmp/trunk.tgz" | sha256sum -c --quiet; tar -xzf /tmp/trunk.tgz -C /usr/local/bin trunk; \
+    rustup target add wasm32-unknown-unknown
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target,id=web \
+    cd crates/ui && trunk build --locked --dist /web && gzip -k9 /web/*.wasm /web/*.js
+
 FROM debian:13-slim
 
 RUN apt-get update \
@@ -34,7 +50,8 @@ RUN set -eu; cd /tmp; \
 
 COPY --from=build /out/ /usr/local/bin/
 COPY docker/robos-login /usr/local/bin/
+COPY --from=web /web/ /usr/local/share/robos/web/
 
-EXPOSE 8470
+EXPOSE 8470 8471
 VOLUME /data
 CMD ["/usr/local/bin/robos-init"]

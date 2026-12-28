@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use robos_protocol::{
-    Agent, Created, Entry, ExecRequest, ExecResult, ExecSpec, NewProject, NewSession, ProjectInfo, Record, SessionInfo,
+    Agent, Created, Entry, ExecRequest, ExecResult, ExecSpec, NewProject, NewSession, ProjectInfo, Record, Reply, SessionInfo,
     TurnRequest, TurnStarted, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -26,6 +26,7 @@ robos turn <session> claude|codex [--model M] <text>  give the agent a task and 
 robos log <session> [--follow]                        show the stored history
 robos stop <session>                                  stop the current and all waiting tasks
 robos diff <session>                                  show all changes since the import
+robos preview <session> <port>                        open a port of the VM through the hub
 robos exec <session> <command> [arguments]            run a command in the VM
 robos latency <session>                               measure hub to VM and back
 
@@ -271,6 +272,14 @@ fn main() -> Result<()> {
         ["turn", session, agent, ..] => turn(&hub, &hub.session(session)?, agent, &args[3..]),
         ["diff", session] => {
             std::io::copy(&mut hub.send(&format!("/api/diff/{}", hub.session(session)?), None)?, &mut std::io::stdout())?;
+            Ok(())
+        }
+        ["preview", session, port] => {
+            let port: u16 = port.parse().context("the port is a number")?;
+            let answer =
+                hub.send(&format!("/api/preview/{}/{port}", hub.session(session)?), Some(("application/json", Vec::new())))?;
+            let Reply::Preview { port, path } = serde_json::from_reader(answer)? else { bail!("unexpected answer") };
+            println!("port {port} of the hub: {path}");
             Ok(())
         }
         ["exec", session, _, ..] => show(hub.exec(&hub.session(session)?, ExecSpec::new(args[2..].to_vec()), Vec::new())?),

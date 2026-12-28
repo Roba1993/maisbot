@@ -1,0 +1,195 @@
+//! Shows servers of a VM in the user's own browser. Their pages are untrusted, so they have an own port
+//! and with it an own origin: they can neither read the login of the interface nor act in its name.
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use anyhow::{Context, Result};
+use axum::{
+    Router,
+    body::Body,
+    extract::{Request, State},
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{CONNECTION, COOKIE, HOST, LOCATION, SET_COOKIE, UPGRADE},
+        uri::PathAndQuery,
+    },
+    response::{IntoResponse, Response},
+};
+use hyper_util::rt::TokioIo;
+use robos_protocol::{ExecInput, ExecOutput, ExecSpec, Role};
+use serde_bytes::ByteBuf;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    time::Instant,
+};
+
+use crate::{ApiError, Hub, random_code};
+
+const COOKIE_NAME: &str = "robos_preview";
+/// How long a preview stays open after its last request.
+const LIFE: Duration = Duration::from_secs(12 * 3600);
+const START: &str = "/.robos/open/";
+
+#[derive(Clone)]
+pub struct Target {
+    session: String,
+    port: u16,
+    used: Instant,
+}
+
+pub type Targets = HashMap<String, Target>;
+
+/// Allows the user's browser to open the port. Returns the path to start with.
+pub fn open(hub: &Hub, session: &str, port: u16) -> Result<String, ApiError> {
+    hub.may_session(session, Role::Editor)?;
+    let mut state = hub.state.lock().unwrap();
+    state.previews.retain(|_, target| target.used.elapsed() < LIFE);
+    let code = random_code();
+    state.previews.insert(code.clone(), Target { session: session.into(), port, used: Instant::now() });
+    Ok(format!("{START}{code}"))
+}
+
+fn cookie(headers: &HeaderMap) -> Option<&str> {
+    let all = headers.get_all(COOKIE).iter().filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(';'));
+    all.filter_map(|pair| pair.trim().split_once('=')).find(|(name, _)| *name == COOKIE_NAME).map(|(_, code)| code)
+}
+
+fn find(hub: &Hub, code: &str) -> Option<Target> {
+    let mut state = hub.state.lock().unwrap();
+    let target = state.previews.get_mut(code).filter(|target| target.used.elapsed() < LIFE)?;
+    target.used = Instant::now();
+    Some(target.clone())
+}
+
+pub fn app(hub: Arc<Hub>) -> Router {
+    Router::new().fallback(serve).with_state(hub)
+}
+
+async fn serve(State(hub): State<Arc<Hub>>, request: Request) -> Response {
+    if let Some(code) = request.uri().path().strip_prefix(START) {
+        if find(&hub, code).is_none() {
+            return (StatusCode::NOT_FOUND, "This preview has ended. Open it again in robos.").into_response();
+        }
+        // The code does not stay in the address, where pages of the preview could see it.
+        let cookie = format!("{COOKIE_NAME}={code}; Path=/; HttpOnly; SameSite=Lax");
+        let headers = [(SET_COOKIE, cookie), (LOCATION, "/".into())];
+        return (StatusCode::SEE_OTHER, headers, [("referrer-policy", "no-referrer")]).into_response();
+    }
+    let Some(target) = cookie(request.headers()).and_then(|code| find(&hub, code)) else {
+        return (StatusCode::NOT_FOUND, "Open a preview in robos first.").into_response();
+    };
+    match forward(&hub, &target, request).await {
+        Ok(response) => response,
+        Err(error) => {
+            (StatusCode::BAD_GATEWAY, format!("Port {} in the VM does not answer: {error:#}", target.port)).into_response()
+        }
+    }
+}
+
+/// A connection to a port of the VM.
+async fn connect(hub: &Hub, target: &Target) -> Result<DuplexStream> {
+    let link = hub.machine_now(&target.session).await?;
+    let spec = ExecSpec::new(["socat", "-t", "3600", "-", &format!("TCP:localhost:{}", target.port)]);
+    let mut exec = link.open(&target.session, spec).await?;
+    let (near, far) = tokio::io::duplex(256 * 1024);
+    let (mut from_hub, mut to_hub) = tokio::io::split(far);
+    let input = exec.input();
+    tokio::spawn(async move {
+        let send = async {
+            let mut buffer = vec![0; robos_protocol::CHUNK];
+            while let Ok(n @ 1..) = from_hub.read(&mut buffer).await {
+                if input.send(ExecInput::Data(ByteBuf::from(&buffer[..n]))).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let receive = async {
+            loop {
+                match exec.next().await {
+                    ExecOutput::Stdout(data) => {
+                        if to_hub.write_all(&data).await.is_err() {
+                            return;
+                        }
+                    }
+                    ExecOutput::Stderr(_) => {}
+                    ExecOutput::Exit(_) | ExecOutput::Failed(_) => {
+                        to_hub.shutdown().await.ok();
+                        return;
+                    }
+                }
+            }
+        };
+        // Whoever ends first ends the connection.
+        tokio::select! { () = send => {}, () = receive => {} }
+    });
+    Ok(near)
+}
+
+async fn forward(hub: &Hub, target: &Target, mut request: Request) -> Result<Response> {
+    let stream = connect(hub, target).await?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move { connection.with_upgrades().await.ok() });
+
+    let upgrade = request.headers().get(UPGRADE).cloned();
+    let incoming = upgrade.is_some().then(|| hyper::upgrade::on(&mut request));
+    let path = request.uri().path_and_query().cloned().unwrap_or_else(|| PathAndQuery::from_static("/"));
+    *request.uri_mut() = path.into();
+    *request.version_mut() = axum::http::Version::HTTP_11;
+    clean(request.headers_mut(), upgrade.as_ref(), target.port)?;
+    let mut response = sender.send_request(request).await?;
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS
+        && let Some(incoming) = incoming
+    {
+        let outgoing = hyper::upgrade::on(&mut response);
+        tokio::spawn(async move {
+            if let (Ok(a), Ok(b)) = tokio::join!(incoming, outgoing) {
+                tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await.ok();
+            }
+        });
+    }
+    Ok(response.map(Body::new))
+}
+
+/// Development servers often accept only their own name, and the VM must not learn the preview's code.
+fn clean(headers: &mut HeaderMap, upgrade: Option<&HeaderValue>, port: u16) -> Result<()> {
+    let cookies: Vec<String> = headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .map(|pair| pair.trim().to_owned())
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(COOKIE_NAME))
+        .collect();
+    headers.remove(COOKIE);
+    if !cookies.is_empty() {
+        headers.insert(COOKIE, HeaderValue::from_str(&cookies.join("; "))?);
+    }
+    let host = format!("localhost:{port}");
+    headers.insert(HOST, HeaderValue::from_str(&host)?);
+    if headers.contains_key("origin") {
+        headers.insert("origin", HeaderValue::from_str(&format!("http://{host}"))?);
+    }
+    headers.remove(CONNECTION);
+    if let Some(upgrade) = upgrade {
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(UPGRADE, upgrade.clone());
+    }
+    // Compressed answers are fine, but one connection is used for one request only.
+    headers.get(HOST).context("no host").map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_vm_never_sees_the_code() {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_static("a=1; robos_preview=secret; b=2"));
+        headers.insert("origin", HeaderValue::from_static("https://hub"));
+        assert_eq!(cookie(&headers), Some("secret"));
+        clean(&mut headers, None, 3000).unwrap();
+        assert_eq!(headers[COOKIE], "a=1; b=2");
+        assert_eq!(headers[HOST], "localhost:3000");
+        assert_eq!(headers["origin"], "http://localhost:3000");
+    }
+}

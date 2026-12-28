@@ -2,6 +2,8 @@
 mod client;
 mod db;
 mod files;
+mod live;
+mod preview;
 mod runner_link;
 mod turns;
 
@@ -35,7 +37,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt, stream};
 use robos_protocol::{
     AgentEvent, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner, Local, LocalHello,
-    NewProject, NewSession, ProjectInfo, Role, SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode,
+    NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode,
     encode,
 };
 use serde::Deserialize;
@@ -66,6 +68,8 @@ struct Hub {
     user: String,
     db: Db,
     files: Files,
+    /// Where previews are reachable from outside.
+    preview_port: u16,
     /// Connected devices by id.
     runners: watch::Sender<HashMap<String, Arc<Link>>>,
     bridge: watch::Sender<Option<mpsc::UnboundedSender<ToBridge>>>,
@@ -80,6 +84,7 @@ struct HubState {
     turns: HashMap<i64, mpsc::UnboundedSender<AgentEvent>>,
     /// Tokens of turns in progress. Removing one ends all commands opened with it.
     tokens: HashMap<String, (String, watch::Sender<()>)>,
+    previews: preview::Targets,
     syncs: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
@@ -135,10 +140,10 @@ fn device_code(data: &Path) -> Result<String> {
 }
 
 impl Hub {
-    fn new(code: String, db: Db, files: Files) -> Result<Arc<Self>> {
+    fn new(code: String, db: Db, files: Files, preview_port: u16) -> Result<Arc<Self>> {
         let user = db.first_user()?;
         let (runners, bridge) = (Default::default(), watch::Sender::new(None));
-        Ok(Arc::new(Self { code, user, db, files, runners, bridge, state: Default::default() }))
+        Ok(Arc::new(Self { code, user, db, files, preview_port, runners, bridge, state: Default::default() }))
     }
 
     /// Why the session cannot work right now, if its device is missing.
@@ -495,6 +500,14 @@ async fn stop(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) ->
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn open_preview(
+    State(hub): State<Arc<Hub>>,
+    UrlPath((session, port)): UrlPath<(String, u16)>,
+) -> Result<Json<Reply>, ApiError> {
+    let path = preview::open(&hub, &session, port)?;
+    Ok(Json(Reply::Preview { port: hub.preview_port, path }))
+}
+
 #[derive(Deserialize)]
 struct EventsQuery {
     #[serde(default)]
@@ -635,6 +648,7 @@ fn app(hub: Arc<Hub>) -> Router {
         .route("/api/projects", get(projects).post(create_project))
         .route("/api/diff/{session}", get(diff))
         .route("/api/import/{session}", post(import))
+        .route("/api/preview/{session}/{port}", post(open_preview))
         .route("/api/exec", post(exec))
         .route("/api/latency/{session}", get(latency))
         .route("/api/status", get(status))
@@ -675,7 +689,12 @@ async fn main() -> Result<()> {
     let data = PathBuf::from(env::var("ROBOS_DATA").context("set ROBOS_DATA to the hub's data folder")?);
     let socket = PathBuf::from(env::var("ROBOS_SOCKET").context("set ROBOS_SOCKET to the path of the local socket")?);
     let listen = env::var("ROBOS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8470".into());
-    let hub = Hub::new(device_code(&data)?, Db::open(&data.join("robos.db"))?, Files::new(&data.join("files"))?)?;
+    let preview_listen = env::var("ROBOS_PREVIEW_LISTEN").unwrap_or_else(|_| "127.0.0.1:8471".into());
+    let preview_port = match env::var("ROBOS_PREVIEW_PORT") {
+        Ok(port) => port.parse().context("ROBOS_PREVIEW_PORT")?,
+        Err(_) => preview_listen.rsplit(':').next().and_then(|port| port.parse().ok()).context("ROBOS_PREVIEW_LISTEN")?,
+    };
+    let hub = Hub::new(device_code(&data)?, Db::open(&data.join("robos.db"))?, Files::new(&data.join("files"))?, preview_port)?;
     let waiting = hub.db.recover()?;
 
     // A socket left over from the last run would block the new one.
@@ -687,14 +706,17 @@ async fn main() -> Result<()> {
     tokio::spawn(local_socket(hub.clone(), local));
 
     let listener = TcpListener::bind(&listen).await?;
+    let preview_listener = TcpListener::bind(&preview_listen).await.context("port for previews")?;
     tracing::info!("hub listens on {listen}");
     for session in waiting {
         turns::start(&hub, &session)?;
     }
     let web = env::var_os("ROBOS_WEB").map(PathBuf::from);
+    let previews = preview::app(hub.clone());
     let app = interface(app(hub), web.as_deref());
     tokio::select! {
         result = axum::serve(listener, app) => result?,
+        result = axum::serve(preview_listener, previews) => result?,
         () = stop_signal() => {}
     }
     Ok(())
@@ -708,7 +730,7 @@ mod tests {
 
     async fn start() -> (String, Arc<Hub>) {
         let folder = env::temp_dir().join(format!("robos-hub-{}", std::process::id()));
-        let hub = Hub::new("c".repeat(64), Db::memory(), Files::new(&folder).unwrap()).unwrap();
+        let hub = Hub::new("c".repeat(64), Db::memory(), Files::new(&folder).unwrap(), 0).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         tokio::spawn(axum::serve(listener, app(hub.clone())).into_future());

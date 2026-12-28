@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""The browser of this machine, for the agent and for people who watch it. Needs only the standard library."""
+import base64, json, os, socket, struct, subprocess, sys, threading, time, urllib.request
+
+PORT = 9222
+HELP = """browser open URL          open a page and wait until it is loaded
+browser text              title, address, visible text and the elements you can use, each with a number
+browser click N|TEXT      click element N, or the first one with this text
+browser type N TEXT       replace the content of field N
+browser key KEY           press a key, for example Enter, Tab, Escape or a letter
+browser scroll PIXELS     scroll down, or up with a negative number
+browser size W H          size of the page, for example 390 844 for a phone
+browser screenshot FILE   save a picture of the page as PNG
+browser eval CODE         run JavaScript in the page and print the result
+browser log               messages and errors of the page since it was opened
+
+The user sees the same page live. Servers in this machine are reachable at http://localhost:PORT."""
+
+
+class Page:
+    """A connection to the open page over the browser's debugging protocol."""
+
+    def __init__(self):
+        start()
+        pages = [p for p in fetch("/json") if p["type"] == "page"]
+        page = pages[0] if pages else fetch("/json/new?about:blank", "PUT")
+        path = page["webSocketDebuggerUrl"].split(str(PORT), 1)[1]
+        self.socket = socket.create_connection(("127.0.0.1", PORT))
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.socket.sendall(
+            f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+        )
+        self.input = self.socket.makefile("rb")
+        if b" 101 " not in self.input.readline():
+            sys.exit("the browser refused the connection")
+        while self.input.readline() not in (b"\r\n", b""):
+            pass
+        self.lock = threading.Lock()
+        self.last = 0
+        self.events = []
+
+    def frame(self, code, data):
+        size = len(data)
+        head = bytes([0x80 | code])
+        if size < 126:
+            head += bytes([0x80 | size])
+        elif size < 65536:
+            head += bytes([0x80 | 126]) + struct.pack(">H", size)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", size)
+        # The mask only matters for proxies between client and server; there are none here.
+        with self.lock:
+            self.socket.sendall(head + b"\0\0\0\0" + data)
+
+    def send(self, text):
+        self.frame(1, text.encode())
+
+    def receive(self):
+        """The next message as text, or None once the browser is gone."""
+        parts = b""
+        while True:
+            head = self.input.read(2)
+            if len(head) < 2:
+                return None
+            code, size = head[0] & 15, head[1] & 127
+            if size == 126:
+                size = struct.unpack(">H", self.input.read(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", self.input.read(8))[0]
+            data = self.input.read(size)
+            if code == 8:
+                return None
+            if code == 9:
+                self.frame(10, data)
+            elif code < 3:
+                parts += data
+                if head[0] & 0x80:
+                    return parts.decode("utf-8", "replace")
+
+    def call(self, method, **params):
+        self.last += 1
+        self.send(json.dumps({"id": self.last, "method": method, "params": params}))
+        while True:
+            text = self.receive()
+            if text is None:
+                sys.exit("the browser is gone")
+            message = json.loads(text)
+            if message.get("id") == self.last:
+                if "error" in message:
+                    sys.exit(message["error"]["message"])
+                return message["result"]
+            self.events.append(message)
+
+    def eval(self, code):
+        result = self.call("Runtime.evaluate", expression=code, returnByValue=True, awaitPromise=True, userGesture=True)
+        if "exceptionDetails" in result:
+            details = result["exceptionDetails"]
+            sys.exit(details.get("exception", {}).get("description") or details["text"])
+        return result["result"].get("value")
+
+    def settle(self):
+        """Waits until the page is loaded and quiet for a moment."""
+        end = time.time() + 15
+        time.sleep(0.2)
+        while time.time() < end:
+            if self.eval("document.readyState") == "complete":
+                time.sleep(0.3)
+                return
+            time.sleep(0.1)
+
+
+def fetch(path, method="GET"):
+    request = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", method=method)
+    # Never through a proxy from the environment.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return json.load(opener.open(request, timeout=5))
+
+
+def start():
+    try:
+        return fetch("/json/version")
+    except OSError:
+        pass
+    # The machine itself is the sandbox; the one of the browser needs rights that this user does not have.
+    subprocess.Popen(
+        ["chromium", "--headless=new", "--no-sandbox", f"--remote-debugging-port={PORT}", "--no-first-run",
+         "--user-data-dir=/home/agent/.browser", "--disable-dev-shm-usage", "--disable-gpu", "--window-size=1280,800",
+         "--disable-background-networking", "--disable-sync", "--hide-scrollbars", "about:blank"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    for _ in range(150):
+        time.sleep(0.1)
+        try:
+            return fetch("/json/version")
+        except OSError:
+            pass
+    sys.exit("the browser did not start")
+
+
+# Numbers stay valid until the next `text`.
+ELEMENTS = """(() => {
+  const all = document.querySelectorAll('a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[onclick],[contenteditable=true]');
+  const seen = [...all].filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; });
+  window.__robos = seen;
+  const name = e => (e.getAttribute('aria-label') || e.labels?.[0]?.innerText || e.innerText || e.placeholder || e.name || e.title || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
+  const list = seen.slice(0, 200).map((e, i) => {
+    const kind = e.tagName.toLowerCase() + (e.type ? ':' + e.type : '');
+    const value = e.type === 'password' ? '' : e.type === 'checkbox' || e.type === 'radio' ? (e.checked ? ' [checked]' : '') : e.value && e.tagName !== 'BUTTON' ? ' = ' + JSON.stringify(e.value.slice(0, 80)) : '';
+    return `[${i + 1}] ${kind} ${name(e)}${value}${e.disabled ? ' [disabled]' : ''}`;
+  });
+  return `${document.title}\\n${location.href}\\n\\n${(document.body?.innerText || '').slice(0, 15000)}\\n\\n${list.join('\\n')}`;
+})()"""
+
+FIND = """((wanted, focus) => {
+  let e = /^\\d+$/.test(wanted) ? (window.__robos || [])[wanted - 1] : null;
+  if (!e && !focus) {
+    const text = x => (x.getAttribute('aria-label') || x.innerText || x.value || '').trim().toLowerCase();
+    const all = [...document.querySelectorAll('a,button,input,label,summary,[role],[onclick],li,td,span,div')].filter(x => x.getClientRects().length);
+    const w = wanted.toLowerCase();
+    e = all.find(x => text(x) === w) || all.filter(x => text(x).includes(w)).sort((a, b) => text(a).length - text(b).length)[0];
+  }
+  if (!e || !e.isConnected) return null;
+  e.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+  if (focus) { e.focus(); if (e.select) e.select(); }
+  const r = e.getBoundingClientRect();
+  return [r.x + r.width / 2, r.y + r.height / 2];
+})"""
+
+KEYS = {"Enter": (13, "\r"), "Tab": (9, ""), "Escape": (27, ""), "Backspace": (8, ""), "Delete": (46, ""), "ArrowLeft": (37, ""),
+        "ArrowUp": (38, ""), "ArrowRight": (39, ""), "ArrowDown": (40, ""), "Home": (36, ""), "End": (35, ""),
+        "PageUp": (33, ""), "PageDown": (34, ""), "Space": (32, " ")}
+
+
+def find(page, wanted, focus=False):
+    place = page.eval(f"{FIND}({json.dumps(wanted)}, {json.dumps(focus)})")
+    if place is None:
+        sys.exit(f"there is no element {wanted}; run: browser text")
+    return place
+
+
+def pipe(page):
+    """Connects the standard streams with the page, one JSON message per line."""
+
+    def forward():
+        for line in sys.stdin:
+            page.send(line.rstrip("\n"))
+        os._exit(0)
+
+    threading.Thread(target=forward, daemon=True).start()
+    while (text := page.receive()) is not None:
+        # JSON has no raw line breaks, so one message is one line.
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+
+
+def main(args):
+    match args:
+        case ["pipe"]:
+            pipe(Page())
+        case ["open", url]:
+            page = Page()
+            if "://" not in url and not url.startswith(("about:", "data:")):
+                url = "http://" + url
+            result = page.call("Page.navigate", url=url)
+            if result.get("errorText"):
+                sys.exit(f"{url}: {result['errorText']}")
+            page.settle()
+            print(page.eval(ELEMENTS))
+        case ["text"]:
+            print(Page().eval(ELEMENTS))
+        case ["click", *words] if words:
+            page = Page()
+            x, y = find(page, " ".join(words))
+            for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                page.call("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", clickCount=1)
+            page.settle()
+            print(page.eval(ELEMENTS))
+        case ["type", number, *words]:
+            page = Page()
+            find(page, number, focus=True)
+            page.call("Input.insertText", text=" ".join(words))
+        case ["key", key]:
+            code, text = KEYS.get(key, (ord(key[0].upper()), key[0]))
+            page = Page()
+            values = {"key": key, "windowsVirtualKeyCode": code}
+            page.call("Input.dispatchKeyEvent", type="keyDown", **values, **({"text": text} if text else {}))
+            page.call("Input.dispatchKeyEvent", type="keyUp", **values)
+            page.settle()
+        case ["scroll", pixels]:
+            Page().eval(f"window.scrollBy({{top: {int(pixels)}, behavior: 'instant'}})")
+        case ["size", width, height]:
+            page = Page()
+            # The window keeps its size after this command ends.
+            window = page.call("Browser.getWindowForTarget")["windowId"]
+            page.call("Browser.setContentsSize", windowId=window, width=int(width), height=int(height))
+        case ["screenshot", path]:
+            data = Page().call("Page.captureScreenshot", format="png")["data"]
+            with open(path, "wb") as file:
+                file.write(base64.b64decode(data))
+            print(f"saved {path}")
+        case ["eval", *words] if words:
+            print(json.dumps(Page().eval(" ".join(words)), ensure_ascii=False, indent=2))
+        case ["log"]:
+            page = Page()
+            # The browser repeats earlier messages when these are switched on.
+            page.call("Runtime.enable")
+            page.call("Log.enable")
+            page.call("Runtime.evaluate", expression="0")
+            for event in page.events:
+                values = event.get("params", {})
+                if event.get("method") == "Runtime.consoleAPICalled":
+                    words = [str(a.get("value", a.get("description", ""))) for a in values["args"]]
+                    print(f"{values['type']}: {' '.join(words)}")
+                elif event.get("method") == "Runtime.exceptionThrown":
+                    details = values["exceptionDetails"]
+                    print(f"exception: {details.get('exception', {}).get('description', details['text'])}")
+                elif event.get("method") == "Log.entryAdded":
+                    print(f"{values['entry']['level']}: {values['entry']['text']} {values['entry'].get('url', '')}")
+        case _:
+            print(HELP)
+            sys.exit(0 if args in ([], ["help"], ["--help"]) else 2)
+
+
+main(sys.argv[1:])

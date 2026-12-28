@@ -38,7 +38,13 @@ fn hub() -> Command {
         ("ROBOS_DATA", "/data/hub"),
         ("ROBOS_SOCKET", SOCKET),
         ("ROBOS_LISTEN", "0.0.0.0:8470"),
+        ("ROBOS_PREVIEW_LISTEN", "0.0.0.0:8471"),
+        ("ROBOS_WEB", "/usr/local/share/robos/web"),
     ]);
+    // The owner of the container may publish the previews under another port.
+    if let Some(port) = std::env::var_os("ROBOS_PREVIEW_PORT") {
+        command.env("ROBOS_PREVIEW_PORT", port);
+    }
     command
 }
 

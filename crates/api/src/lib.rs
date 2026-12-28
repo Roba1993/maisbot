@@ -188,10 +188,83 @@ pub enum Call {
     Files {
         session: String,
     },
+    /// Shows the browser of the session's VM; see `FRAME`. Replaces the one shown before.
+    OpenBrowser {
+        session: String,
+        width: u32,
+        height: u32,
+    },
+    Browser(BrowserInput),
+    CloseBrowser,
+    /// Starts a shell in the session's VM; see `CONSOLE`. Replaces the one before.
+    OpenConsole {
+        session: String,
+        columns: u16,
+        rows: u16,
+    },
+    Console(ConsoleInput),
+    CloseConsole,
+    /// Makes a port of the VM reachable for this user's own browser.
+    Preview {
+        session: String,
+        port: u16,
+    },
     File {
         session: String,
         path: String,
     },
+}
+
+/// First byte of a binary message: the rest is a picture of the page as JPEG.
+pub const FRAME: u8 = 0;
+/// First byte of a binary message: the rest is output of the console.
+pub const CONSOLE: u8 = 1;
+
+/// Positions are in pixels of the page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowserInput {
+    Open {
+        url: String,
+    },
+    Back,
+    Forward,
+    Reload,
+    Move {
+        x: i32,
+        y: i32,
+        pressed: bool,
+    },
+    Button {
+        x: i32,
+        y: i32,
+        down: bool,
+        clicks: u32,
+    },
+    Wheel {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    /// A key by its browser name, for example `Enter`, with the bits Alt 1, Ctrl 2, Meta 4, Shift 8.
+    Key {
+        key: String,
+        code: u32,
+        modifiers: u32,
+    },
+    Text {
+        text: String,
+    },
+    Size {
+        width: u32,
+        height: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConsoleInput {
+    Text(String),
+    Size { columns: u16, rows: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +276,11 @@ pub enum Reply {
     Files(Vec<String>),
     /// Nothing if the file is no text or too large to show.
     File(Option<String>),
+    /// Port of the hub and path that open the preview.
+    Preview {
+        port: u16,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,5 +299,15 @@ pub enum ServerMessage {
     /// The hub has newer files of the followed session.
     FilesChanged {
         session: String,
+    },
+    /// The browser shows another address.
+    Page {
+        url: String,
+    },
+    BrowserClosed {
+        reason: String,
+    },
+    ConsoleClosed {
+        reason: String,
     },
 }

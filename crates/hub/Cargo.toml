@@ -11,7 +11,10 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23.1"
 futures-util.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 rand.workspace = true
 robos-protocol.workspace = true
 rusqlite = { version = "0.44.0", features = ["bundled"] }

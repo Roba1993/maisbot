@@ -28,9 +28,16 @@ pub struct Microsandbox {
 }
 
 const IMAGE: &str = "debian:13-slim";
-/// Change the number whenever base.sh changes.
-const BASE: &str = "robos-base-1";
+/// Change the number whenever base.sh or a file in guest/ changes.
+const BASE: &str = "robos-base-2";
 const PREFIX: &str = "robos-s-";
+
+/// The setup of the base VM with the programs that it installs.
+fn base_script() -> String {
+    include_str!("base.sh")
+        .replace("@browser@", include_str!("guest/browser.py"))
+        .replace("@console@", include_str!("guest/console.py"))
+}
 
 fn valid(name: &str) -> Result<String> {
     if name.is_empty() || name.len() > 40 || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
@@ -70,7 +77,7 @@ impl VmRuntime for Microsandbox {
         }
         tracing::info!("preparing the base VM, this takes a few minutes once");
         msb(&["create", "--name", BASE, "--replace", "--cpus", "4", "--memory", "2G", "--net", "public", IMAGE]).await?;
-        msb(&["exec", "-q", BASE, "--", "sh", "-c", include_str!("base.sh")]).await.context("base VM setup failed")?;
+        msb(&["exec", "-q", BASE, "--", "sh", "-c", &base_script()]).await.context("base VM setup failed")?;
         msb(&["stop", BASE]).await?;
         msb(&["snapshot", "create", BASE, "--sandbox", BASE, "--name", "ready"]).await?;
         tracing::info!("base VM is ready");

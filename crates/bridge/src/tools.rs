@@ -23,6 +23,8 @@ cat > "$new"
 mkdir -p -- "$(dirname -- "$1")"
 cat -- "$new" > "$1""#;
 
+const RUN: &str = include_str!("run.py");
+
 struct Vm {
     socket: PathBuf,
     token: String,
@@ -90,7 +92,7 @@ async fn call(vm: &Vm, name: &str, args: &Value) -> Result<String> {
         "Bash" => {
             let seconds = number(args, "timeout_seconds", 120).clamp(1, 600);
             let limit = seconds.to_string();
-            let spec = ExecSpec::new(["timeout", "-k", "5", &limit, "bash", "-c", text(args, "command")?]);
+            let spec = ExecSpec::new(["python3", "-c", RUN, "timeout", "-k", "5", &limit, "bash", "-c", text(args, "command")?]);
             let out = tokio::time::timeout(Duration::from_secs(seconds + 20), vm.run(spec, b"", SHOWN))
                 .await
                 .context("the machine did not answer in time")??;
@@ -133,6 +135,7 @@ fn tools() -> Value {
     let (s, i, b) = (json!({"type": "string"}), json!({"type": "integer"}), json!({"type": "boolean"}));
     let bash = format!(
         "Run a bash command in the project machine. Starts in {REPO_DIR}; each call is a new shell. \
+         Programs in the background (with &) keep running after the call. \
          Use it for tests, git, and searching with rg."
     );
     json!([

@@ -1,10 +1,13 @@
 //! The interface of robos, the same for app and browser.
 mod app;
+mod browser;
 mod changes;
 mod chat;
+mod console;
 mod files;
 mod platform;
 mod text;
+mod typing;
 
 use std::borrow::Cow;
 

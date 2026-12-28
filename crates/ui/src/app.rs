@@ -12,13 +12,15 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use robos_api::{
-    API_VERSION, Agent, Call, ClientMessage, Login, NewProject, NewSession, Overview, Reply, Role, ServerMessage, SessionInfo,
-    TurnRequest,
+    API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, Login, NewProject, NewSession, Overview,
+    Reply, Role, ServerMessage, SessionInfo, TurnRequest,
 };
 
 use crate::{
+    browser::{Browser, key_input},
     changes::{Changes, Range},
     chat::Chat,
+    console::Console,
     files::Files,
     platform::{self, Connection, Event, Settings},
     text::Language,
@@ -34,9 +36,12 @@ enum Tab {
     Chat,
     Changes,
     Files,
+    Browser,
+    Console,
 }
 
-const TABS: [(Tab, &str); 3] = [(Tab::Chat, "chat"), (Tab::Changes, "changes"), (Tab::Files, "files")];
+const TABS: [(Tab, &str); 5] =
+    [(Tab::Chat, "chat"), (Tab::Changes, "changes"), (Tab::Files, "files"), (Tab::Browser, "browser"), (Tab::Console, "console")];
 
 /// What to do with the answer to a call.
 enum Pending {
@@ -45,6 +50,7 @@ enum Pending {
     Diff { session: String },
     Files { session: String },
     File { session: String, path: String },
+    Preview,
     Nothing,
 }
 
@@ -73,6 +79,8 @@ pub struct Robos {
     pub chat: Option<Chat>,
     pub changes: Changes,
     pub files: Files,
+    pub browser: Browser,
+    pub console: Console,
     /// A diff is on its way, and whether the files changed again since.
     loading: Option<bool>,
     agent: Agent,
@@ -113,9 +121,9 @@ impl Robos {
                     this.submit_form(window, cx);
                 }
             }),
-            cx.subscribe_in(&code, window, move |this, _, event, _, cx| {
+            cx.subscribe_in(&code, window, move |this, _, event, window, cx| {
                 if enter(event) {
-                    this.log_in(cx);
+                    this.log_in(window, cx);
                 }
             }),
         ];
@@ -123,6 +131,8 @@ impl Robos {
             state: State::LoggedOut(None),
             changes: Changes::new(cx),
             files: Files::default(),
+            browser: Browser::new(window, cx),
+            console: Console::new(cx),
 
             settings,
             language,
@@ -146,16 +156,16 @@ impl Robos {
             _subscriptions: subscriptions,
         };
         if !this.settings.code.is_empty() {
-            this.connect(cx);
+            this.connect(window, cx);
         }
         this
     }
 
-    fn log_in(&mut self, cx: &mut Context<Self>) {
+    fn log_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.hub = self.hub.read(cx).value().trim().into();
         self.settings.code = self.code.read(cx).value().trim().into();
         if !self.settings.code.is_empty() {
-            self.connect(cx);
+            self.connect(window, cx);
         }
     }
 
@@ -173,24 +183,35 @@ impl Robos {
     }
 
     /// Keeps a connection open until the login is refused. After a loss it goes on where it was.
-    fn connect(&mut self, cx: &mut Context<Self>) {
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state = State::Connecting;
         cx.notify();
         let url = platform::socket_url(&self.settings.hub);
         let login = Login { version: API_VERSION, code: self.settings.code.clone() };
         let login = serde_json::to_string(&login).expect("login serializes");
-        self.connection = cx.spawn(async move |this, cx| {
+        self.connection = cx.spawn_in(window, async move |this, cx| {
             loop {
                 let Connection { send, mut events } = platform::connect(url.clone());
                 send.unbounded_send(login.clone()).ok();
-                while let Some(Event::Message(text)) = events.next().await {
-                    let Ok(message) = serde_json::from_str(&text) else { continue };
-                    if this.update(cx, |this, cx| this.receive(message, &send, cx)).is_err() {
+                loop {
+                    let alive = match events.next().await {
+                        Some(Event::Message(text)) => {
+                            let Ok(message) = serde_json::from_str(&text) else { continue };
+                            this.update_in(cx, |this, window, cx| this.receive(message, &send, window, cx))
+                        }
+                        Some(Event::Binary(data)) => {
+                            this.update_in(cx, |this, window, cx| this.receive_binary(&data, window, cx))
+                        }
+                        Some(Event::Closed) | None => break,
+                    };
+                    if alive.is_err() {
                         return;
                     }
                 }
-                let lost = this.update(cx, |this, cx| {
+                let lost = this.update_in(cx, |this, window, cx| {
                     this.send = None;
+                    this.browser.clear(window);
+                    this.console.open = false;
                     this.pending.clear();
                     this.loading = None;
                     this.state = State::Connecting;
@@ -213,7 +234,16 @@ impl Robos {
         }
     }
 
-    fn receive(&mut self, message: ServerMessage, send: &UnboundedSender<String>, cx: &mut Context<Self>) {
+    fn receive_binary(&mut self, data: &[u8], window: &mut Window, cx: &mut Context<Self>) {
+        match data.split_first() {
+            Some((&FRAME, jpeg)) if self.browser.open => self.browser.show(jpeg, window),
+            Some((&CONSOLE, output)) if self.console.open => self.console.print(output),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn receive(&mut self, message: ServerMessage, send: &UnboundedSender<String>, window: &mut Window, cx: &mut Context<Self>) {
         match message {
             ServerMessage::Refused(reason) => return self.log_out(Some(reason.into()), cx),
             ServerMessage::Overview(overview) => {
@@ -224,6 +254,7 @@ impl Robos {
                     self.send = Some(send.clone());
                     platform::save(&self.settings);
                     self.follow();
+                    self.show_view(window, cx);
                 }
                 if self.project.is_none() {
                     self.project = self.overview.projects.first().map(|project| project.id.clone());
@@ -242,12 +273,21 @@ impl Robos {
                     self.load_files();
                 }
             }
+            ServerMessage::Page { url } => self.browser.set_address(url, window, cx),
+            ServerMessage::BrowserClosed { reason } => {
+                self.browser.clear(window);
+                self.browser.closed = Some(reason.into());
+            }
+            ServerMessage::ConsoleClosed { reason } => {
+                self.console.open = false;
+                self.console.closed = Some(reason.into());
+            }
             ServerMessage::Answer { id, result } => match (self.pending.remove(&id), result) {
                 (Some(Pending::OpenProject), Ok(Reply::Created(id))) => {
                     self.project = Some(id);
                     self.form = Some(Form::Session);
                 }
-                (Some(Pending::OpenSession), Ok(Reply::Created(id))) => self.open(id, cx),
+                (Some(Pending::OpenSession), Ok(Reply::Created(id))) => self.open(id, window, cx),
                 (Some(Pending::Diff { session }), result) => {
                     let again = self.loading.take() == Some(true);
                     if self.chat.as_ref().is_some_and(|chat| chat.session == session) {
@@ -269,6 +309,12 @@ impl Robos {
                 (Some(Pending::File { session, path }), Ok(Reply::File(text))) => {
                     if self.shows(&session) {
                         self.files.show(path, text, cx);
+                    }
+                }
+                (Some(Pending::Preview), Ok(Reply::Preview { port, path })) => {
+                    match platform::preview_url(&self.settings.hub, port, &path) {
+                        Some(url) => cx.open_url(&url),
+                        None => self.error = Some(self.language.get("bad_address")),
                     }
                 }
                 (_, Err(error)) => self.error = Some(error.into()),
@@ -326,8 +372,9 @@ impl Robos {
         }
     }
 
-    fn open(&mut self, session: String, cx: &mut Context<Self>) {
+    fn open(&mut self, session: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.chat.as_ref().is_none_or(|chat| chat.session != session) {
+            self.close_views(window);
             self.chat = Some(Chat::new(session));
             self.changes.clear(cx);
             self.files = Files::default();
@@ -335,6 +382,7 @@ impl Robos {
         }
         self.error = None;
         self.menu = false;
+        self.show_view(window, cx);
         cx.notify();
     }
 
@@ -415,7 +463,7 @@ impl Robos {
                             Button::new("connect")
                                 .primary()
                                 .label(text("connect"))
-                                .on_click(cx.listener(|this, _, _, cx| this.log_in(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| this.log_in(window, cx))),
                         )
                         .child(self.language_button(cx)),
                 ),
@@ -482,7 +530,7 @@ impl Robos {
                     div().pl_4().child(
                         button
                             .label(format!("{sign}{}", info.title))
-                            .on_click(cx.listener(move |this, _, _, cx| this.open(id.clone(), cx))),
+                            .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx))),
                     )
                 }))
                 .when(open && project.role >= Role::Editor, |list| {
@@ -534,6 +582,96 @@ impl Robos {
         self.current().and_then(|info| info.saved).unwrap_or(0)
     }
 
+    pub fn browse(&mut self, input: BrowserInput) {
+        if self.browser.open {
+            self.tell(Call::Browser(input));
+        } else if let BrowserInput::Open { .. } = input {
+            // The browser was closed; opening it again takes a moment, so the address is sent after it.
+            self.open_browser();
+            self.tell(Call::Browser(input));
+        }
+    }
+
+    /// Sends a key that types nothing.
+    pub fn press(&mut self, key: &str) {
+        if let Some(input) = key_input(&Keystroke { key: key.into(), ..Default::default() }) {
+            self.browse(input);
+        }
+    }
+
+    /// Inputs come fast and nobody waits for their answer.
+    fn tell(&mut self, call: Call) {
+        self.call(call, Pending::Nothing);
+    }
+
+    fn open_browser(&mut self) {
+        let Some(session) = self.chat.as_ref().map(|chat| chat.session.clone()).filter(|_| self.may_edit()) else { return };
+        let (width, height) = self.browser.size();
+        self.browser.open = true;
+        self.browser.closed = None;
+        self.tell(Call::OpenBrowser { session, width, height });
+    }
+
+    pub fn browser_bounds(&mut self, bounds: Bounds<Pixels>) {
+        if let Some(input) = self.browser.resized(bounds) {
+            self.tell(Call::Browser(input));
+        }
+    }
+
+    pub fn preview(&mut self, cx: &mut Context<Self>) {
+        if let (Some(chat), Some(port)) = (&self.chat, self.browser.port(cx)) {
+            self.call(Call::Preview { session: chat.session.clone(), port }, Pending::Preview);
+        }
+    }
+
+    pub fn reopen_console(&mut self) {
+        let Some(session) = self.chat.as_ref().map(|chat| chat.session.clone()).filter(|_| self.may_edit()) else { return };
+        if !self.console.open && self.send.is_some() {
+            self.console.clear();
+            self.console.open = true;
+            let (columns, rows) = self.console.size();
+            self.tell(Call::OpenConsole { session, columns, rows });
+        }
+    }
+
+    pub fn console_size(&mut self, columns: u16, rows: u16, cx: &mut Context<Self>) {
+        if let Some(input) = self.console.resized(columns, rows) {
+            if self.console.open {
+                self.tell(Call::Console(input));
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn type_in_console(&mut self, text: String) {
+        if self.console.open {
+            self.console.scroll_down();
+            self.tell(Call::Console(ConsoleInput::Text(text)));
+        }
+    }
+
+    /// Starts what the open tab needs. Pictures of the page only come while somebody looks.
+    fn show_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tab();
+        if tab == Tab::Browser && !self.browser.open && self.send.is_some() {
+            self.open_browser();
+        } else if tab != Tab::Browser && self.browser.open {
+            self.browser.clear(window);
+            self.tell(Call::CloseBrowser);
+        }
+        if tab == Tab::Console {
+            self.reopen_console();
+            self.console.focus(window, cx);
+        }
+    }
+
+    fn close_views(&mut self, window: &mut Window) {
+        self.browser.clear(window);
+        self.console.clear();
+        self.tell(Call::CloseBrowser);
+        self.tell(Call::CloseConsole);
+    }
+
     fn tab(&self) -> Tab {
         self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)).copied().unwrap_or_default()
     }
@@ -545,12 +683,13 @@ impl Robos {
     }
 
     /// The tabs of the session and the view of the open one.
-    fn render_session(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+    fn render_session(&self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let open = self.tab();
         let tabs = TABS.iter().enumerate().map(|(ix, &(tab, key))| {
             let button = Button::new(("tab", ix)).small().ghost().label(self.language.get(key)).selected(tab == open);
-            button.on_click(cx.listener(move |this, _, _, cx| {
+            button.on_click(cx.listener(move |this, _, window, cx| {
                 this.show_tab(tab);
+                this.show_view(window, cx);
                 cx.notify();
             }))
         });
@@ -576,6 +715,8 @@ impl Robos {
             Tab::Chat => self.render_chat(cx).into_any_element(),
             Tab::Changes => self.changes.render(self.language, self.last_state(), narrow, cx),
             Tab::Files => self.files.render(self.language, cx),
+            Tab::Browser => self.browser.render(self.language, cx),
+            Tab::Console => self.console.render(self.language, window, cx),
         }))
     }
 
@@ -642,7 +783,7 @@ impl Render for Robos {
         let root = root.when(connecting, |root| root.child(self.hint(self.language.get("connecting"), cx).px_4().py_1()));
         let (narrow, border) = (window.viewport_size().width < px(NARROW), cx.theme().border);
         if narrow {
-            let view = if self.menu { self.render_sidebar(cx) } else { self.render_session(true, cx) };
+            let view = if self.menu { self.render_sidebar(cx) } else { self.render_session(true, window, cx) };
             return root.child(div().flex_1().min_h_0().w_full().child(view));
         }
         let column = || div().h_full().min_w_0();
@@ -653,7 +794,7 @@ impl Render for Robos {
                 .w_full()
                 .items_start()
                 .child(column().w(px(240.)).flex_none().border_r_1().border_color(border).child(self.render_sidebar(cx)))
-                .child(column().flex_1().child(self.render_session(false, cx))),
+                .child(column().flex_1().child(self.render_session(false, window, cx))),
         )
     }
 }

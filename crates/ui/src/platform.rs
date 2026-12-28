@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub enum Event {
     Message(String),
+    Binary(Vec<u8>),
     /// The connection could not be opened or is gone.
     Closed,
 }
@@ -32,6 +33,15 @@ pub fn socket_url(hub: &str) -> String {
     format!("{address}/client")
 }
 
+/// Previews have the host of the hub but their own port, so their pages cannot read this one's data.
+pub fn preview_url(hub: &str, port: u16, path: &str) -> Option<String> {
+    let (scheme, rest) = hub.trim().split_once("://").unwrap_or(("http", hub.trim()));
+    let host = rest.split('/').next()?;
+    // An IPv6 address has colons inside its brackets.
+    let end = host.rfind(':').filter(|colon| host.rfind(']').is_none_or(|bracket| bracket < *colon)).unwrap_or(host.len());
+    (!host[..end].is_empty()).then(|| format!("{scheme}://{}:{port}{path}", &host[..end]))
+}
+
 #[cfg(not(target_family = "wasm"))]
 mod native {
     use std::{env, fs, io::Write, path::PathBuf, time::Duration};
@@ -56,6 +66,7 @@ mod native {
                             // The hub pings, so a long silence means that the connection is dead.
                             message = tokio::time::timeout(Duration::from_secs(60), source.next()) => match message.ok()??.ok()? {
                                 Message::Text(text) => events_tx.unbounded_send(Event::Message(text.to_string())).ok()?,
+                                Message::Binary(data) => events_tx.unbounded_send(Event::Binary(data.to_vec())).ok()?,
                                 Message::Close(_) => return None::<()>,
                                 _ => {}
                             }
@@ -124,6 +135,7 @@ mod web {
             events_tx.unbounded_send(Event::Closed).ok();
             return Connection { send, events };
         };
+        socket.set_binary_type(web_sys::BinaryType::Arraybuffer);
         let (opened_tx, opened) = futures_channel::oneshot::channel::<()>();
         let opened_tx = Rc::new(RefCell::new(Some(opened_tx)));
         let on_open = Closure::<dyn FnMut()>::new(move || {
@@ -135,6 +147,8 @@ mod web {
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
             if let Some(text) = event.data().as_string() {
                 tx.unbounded_send(Event::Message(text)).ok();
+            } else if let Ok(data) = event.data().dyn_into::<js_sys::ArrayBuffer>() {
+                tx.unbounded_send(Event::Binary(js_sys::Uint8Array::new(&data).to_vec())).ok();
             }
         });
         let on_close = Closure::<dyn FnMut()>::new(move || drop(events_tx.unbounded_send(Event::Closed)));
@@ -195,5 +209,14 @@ mod tests {
         assert_eq!(socket_url("https://a.b/"), "wss://a.b/client");
         assert_eq!(socket_url("http://a:1"), "ws://a:1/client");
         assert_eq!(socket_url("a:1"), "ws://a:1/client");
+    }
+
+    #[test]
+    fn previews_open_on_their_own_port() {
+        let url = |hub| preview_url(hub, 8471, "/x");
+        assert_eq!(url("http://a.b:8470/").as_deref(), Some("http://a.b:8471/x"));
+        assert_eq!(url("https://a.b").as_deref(), Some("https://a.b:8471/x"));
+        assert_eq!(url("http://[::1]:8470").as_deref(), Some("http://[::1]:8471/x"));
+        assert_eq!(url("http://"), None);
     }
 }

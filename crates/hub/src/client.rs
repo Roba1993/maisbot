@@ -4,14 +4,17 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use robos_protocol::{API_VERSION, Call, ClientMessage, DeviceInfo, Login, Overview, Reply, Role, ServerMessage, TurnStarted};
+use robos_protocol::{
+    API_VERSION, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, Login, Overview, Reply, Role, ServerMessage,
+    TurnStarted,
+};
 use tokio::{
     sync::mpsc,
     task::JoinHandle,
     time::{sleep, timeout},
 };
 
-use crate::{ApiError, Hub, PING, bad_request, check_model, check_name, turns};
+use crate::{ApiError, Hub, PING, bad_request, check_model, check_name, live, preview, turns};
 
 /// Changes that come close together are sent as one.
 const GATHER: Duration = Duration::from_millis(100);
@@ -28,7 +31,7 @@ impl Drop for Guard {
     }
 }
 
-fn text(message: &ServerMessage) -> Message {
+pub fn text(message: &ServerMessage) -> Message {
     Message::Text(serde_json::to_string(message).expect("messages always serialize").into())
 }
 
@@ -46,14 +49,15 @@ pub async fn serve(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
         bail!(reason);
     }
 
-    let (to, mut outgoing) = mpsc::channel::<ServerMessage>(64);
+    let (to, mut outgoing) = mpsc::channel::<Message>(64);
     let _overview = Guard(tokio::spawn(send_overview(hub.clone(), to.clone())));
     let mut _following = None;
+    let mut views = Views { browser: None, console: None, to: to.clone() };
     let mut ping = tokio::time::interval(PING);
     let mut last_sign = tokio::time::Instant::now();
     loop {
         tokio::select! {
-            Some(message) = outgoing.recv() => sink.send(text(&message)).await?,
+            Some(message) = outgoing.recv() => sink.send(message).await?,
             _ = ping.tick() => {
                 if last_sign.elapsed() > PING * 3 {
                     bail!("client does not answer");
@@ -74,11 +78,63 @@ pub async fn serve(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
                         _following = Some(Guard(tokio::spawn(follow(hub.clone(), session, after, to.clone()))));
                         Reply::Nothing
                     }),
-                    call => answer(&hub, call).await,
+                    call => match views.handle(&hub, &call) {
+                        Some(result) => result,
+                        None => answer(&hub, call).await,
+                    },
                 };
                 sink.send(text(&ServerMessage::Answer { id, result: result.map_err(|error| error.1) })).await?;
             }
         }
+    }
+}
+
+/// The browser and the console that this client has open.
+struct Views {
+    browser: Option<(mpsc::Sender<BrowserInput>, Guard)>,
+    console: Option<(mpsc::Sender<ConsoleInput>, Guard)>,
+    to: mpsc::Sender<Message>,
+}
+
+impl Views {
+    /// Nothing if the call is for something else.
+    fn handle(&mut self, hub: &Arc<Hub>, call: &Call) -> Option<Result<Reply, ApiError>> {
+        match call {
+            Call::OpenBrowser { session, width, height } => {
+                self.browser = None;
+                if let Err(error) = hub.may_session(session, Role::Editor) {
+                    return Some(Err(error));
+                }
+                let (send, inputs) = mpsc::channel(256);
+                let view = live::browser(hub.clone(), session.clone(), (*width, *height), inputs, self.to.clone());
+                self.browser = Some((send, Guard(tokio::spawn(view))));
+            }
+            Call::Browser(input) => {
+                // A full queue means that the browser hangs; more clicks would not help.
+                if let Some((send, _)) = &self.browser {
+                    send.try_send(input.clone()).ok();
+                }
+            }
+            Call::CloseBrowser => self.browser = None,
+            Call::OpenConsole { session, columns, rows } => {
+                self.console = None;
+                if let Err(error) = hub.may_session(session, Role::Editor) {
+                    return Some(Err(error));
+                }
+                let (send, inputs) = mpsc::channel(256);
+                let view = live::console(hub.clone(), session.clone(), (*columns, *rows), inputs, self.to.clone());
+                self.console = Some((send, Guard(tokio::spawn(view))));
+            }
+            Call::Console(input) => {
+                let sent = self.console.as_ref().is_none_or(|(send, _)| send.try_send(input.clone()).is_ok());
+                if !sent {
+                    return Some(Err(bad_request("the console does not take more input right now")));
+                }
+            }
+            Call::CloseConsole => self.console = None,
+            _ => return None,
+        }
+        Some(Ok(Reply::Nothing))
     }
 }
 
@@ -126,7 +182,11 @@ async fn answer(hub: &Arc<Hub>, call: Call) -> Result<Reply, ApiError> {
                 None => None,
             })
         }
-        Call::Follow { .. } => unreachable!("handled by the connection"),
+        Call::Preview { session, port } => {
+            let path = preview::open(hub, &session, port)?;
+            Reply::Preview { port: hub.preview_port, path }
+        }
+        _ => unreachable!("handled by the connection"),
     })
 }
 
@@ -141,7 +201,7 @@ fn overview(hub: &Hub) -> Result<Overview> {
     })
 }
 
-async fn send_overview(hub: Arc<Hub>, to: mpsc::Sender<ServerMessage>) {
+async fn send_overview(hub: Arc<Hub>, to: mpsc::Sender<Message>) {
     let (mut data, mut runners, mut bridge) = (hub.db.changed.subscribe(), hub.runners.subscribe(), hub.bridge.subscribe());
     let mut sent = None;
     loop {
@@ -150,7 +210,7 @@ async fn send_overview(hub: Arc<Hub>, to: mpsc::Sender<ServerMessage>) {
         bridge.borrow_and_update();
         match overview(&hub) {
             Ok(now) if sent.as_ref() != Some(&now) => {
-                if to.send(ServerMessage::Overview(now.clone())).await.is_err() {
+                if to.send(text(&ServerMessage::Overview(now.clone()))).await.is_err() {
                     return;
                 }
                 sent = Some(now);
@@ -163,7 +223,7 @@ async fn send_overview(hub: Arc<Hub>, to: mpsc::Sender<ServerMessage>) {
     }
 }
 
-async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender<ServerMessage>) {
+async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender<Message>) {
     let (mut latest, mut data) = (hub.db.latest.subscribe(), hub.db.changed.subscribe());
     let mut files = None;
     loop {
@@ -176,14 +236,14 @@ async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender
             };
             let Some(last) = records.last() else { break };
             after = last.seq;
-            if to.send(ServerMessage::Records { session: session.clone(), records }).await.is_err() {
+            if to.send(text(&ServerMessage::Records { session: session.clone(), records })).await.is_err() {
                 return;
             }
         }
         let now = hub.db.live(&session).ok().flatten().map(|live| (live.commit, live.head));
         if now != files {
             files = now;
-            if to.send(ServerMessage::FilesChanged { session: session.clone() }).await.is_err() {
+            if to.send(text(&ServerMessage::FilesChanged { session: session.clone() })).await.is_err() {
                 return;
             }
         }

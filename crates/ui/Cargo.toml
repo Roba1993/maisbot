@@ -20,6 +20,9 @@ gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre
 robos-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+vt100 = "0.18"
+zune-jpeg = "0.5"
+image = { version = "0.25", default-features = false }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio.workspace = true
