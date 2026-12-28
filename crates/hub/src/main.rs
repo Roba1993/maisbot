@@ -1,4 +1,5 @@
 //! The central server: connects clients, the agent bridge and runners.
+mod client;
 mod db;
 mod files;
 mod runner_link;
@@ -23,7 +24,10 @@ use axum::{
         DefaultBodyLimit, Json, Path as UrlPath, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{StatusCode, header::AUTHORIZATION},
+    http::{
+        HeaderValue, StatusCode,
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS},
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -41,6 +45,8 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{interval, timeout},
 };
+use tower::ServiceBuilder;
+use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
 use db::Db;
 use files::{Files, Place, Saved};
@@ -251,6 +257,39 @@ impl Hub {
         }
     }
 
+    fn knows(&self, code: &str) -> bool {
+        code.as_bytes().ct_eq(self.code.as_bytes()).into()
+    }
+
+    fn create_session(&self, new: &NewSession) -> Result<String, ApiError> {
+        self.may_project(&new.project, Role::Editor)?;
+        check_name(&new.title)?;
+        if let Some(device) = &new.device
+            && !self.db.owns_device(&self.user, device)?
+        {
+            return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
+        }
+        Ok(self.db.create_session(&new.project, &new.title, new.device.as_deref())?)
+    }
+
+    /// Changes between two states; see `Call::Diff`.
+    async fn session_diff(&self, session: &str, from: Option<i64>, to: Option<i64>) -> Result<Vec<u8>, ApiError> {
+        self.may_session(session, Role::Viewer)?;
+        let numbered = |number| {
+            let found = self.db.numbered_snapshot(session, number)?;
+            found.map(|state| state.commit).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "there is no such state".into()))
+        };
+        let from = from.map_or_else(|| Ok(self.db.base(session)?), numbered)?;
+        let to = match to {
+            Some(number) => numbered(number)?,
+            None => match self.db.live(session)? {
+                Some(live) => live.commit,
+                None => return Ok(Vec::new()),
+            },
+        };
+        Ok(self.files.diff(&self.place(session)?, &from, &to).await?)
+    }
+
     /// Fails like for an unknown project if the user is no member.
     fn may_project(&self, project: &str, needed: Role) -> Result<(), ApiError> {
         allow(self.db.role_in_project(&self.user, project)?, needed)
@@ -272,7 +311,7 @@ fn allow(role: Option<Role>, needed: Role) -> Result<(), ApiError> {
 async fn require_code(State(hub): State<Arc<Hub>>, request: Request, next: Next) -> Response {
     let given = request.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     match given {
-        Some(code) if bool::from(code.as_bytes().ct_eq(hub.code.as_bytes())) => next.run(request).await,
+        Some(code) if hub.knows(code) => next.run(request).await,
         _ => StatusCode::UNAUTHORIZED.into_response(),
     }
 }
@@ -518,23 +557,20 @@ async fn sessions(State(hub): State<Arc<Hub>>) -> Result<Json<Vec<SessionInfo>>,
 }
 
 async fn create_session(State(hub): State<Arc<Hub>>, Json(request): Json<NewSession>) -> Result<Json<Created>, ApiError> {
-    hub.may_project(&request.project, Role::Editor)?;
-    check_name(&request.title)?;
-    if let Some(device) = &request.device
-        && !hub.db.owns_device(&hub.user, device)?
-    {
-        return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
-    }
-    Ok(Json(Created { id: hub.db.create_session(&request.project, &request.title, request.device.as_deref())? }))
+    Ok(Json(Created { id: hub.create_session(&request)? }))
 }
 
-/// All changes since the first stored state.
 async fn diff(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) -> Result<Vec<u8>, ApiError> {
-    hub.may_session(&session, Role::Viewer)?;
-    match (hub.db.first_snapshot(&session)?, hub.db.live(&session)?) {
-        (Some(first), Some(live)) => Ok(hub.files.diff(&hub.place(&session)?, &first, &live).await?),
-        _ => Err(ApiError(StatusCode::NOT_FOUND, "this session has no files".into())),
-    }
+    hub.session_diff(&session, None, None).await
+}
+
+/// The only route without the device code in its header: browsers cannot set one, so it is the first message.
+async fn client_socket(State(hub): State<Arc<Hub>>, upgrade: WebSocketUpgrade) -> Response {
+    upgrade.max_message_size(8 * 1024 * 1024).on_upgrade(async move |socket| {
+        if let Err(error) = client::serve(hub, socket).await {
+            tracing::info!("interface: {error:#}");
+        }
+    })
 }
 
 const IMPORT: &str = r#"set -e
@@ -553,6 +589,9 @@ async fn import(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>, 
         return Err(bad_request(String::from_utf8_lossy(&result.stderr).trim()));
     }
     hub.save_files(&link, &session, None).await?;
+    if let Some(live) = hub.db.live(&session)? {
+        hub.db.set_base(&session, &live.commit)?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -601,7 +640,25 @@ fn app(hub: Arc<Hub>) -> Router {
         .route("/api/status", get(status))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(hub.clone(), require_code))
+        .route("/client", get(client_socket))
         .with_state(hub)
+}
+
+/// The interface for browsers. It holds no secrets, so it needs no login.
+fn interface(app: Router, folder: Option<&Path>) -> Router {
+    let Some(folder) = folder else { return app };
+    // Only the hub itself may give this page code or receive data from it.
+    let policy = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; connect-src 'self'; \
+                  style-src 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; \
+                  frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+    let header = |name, value| SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value));
+    let files = ServiceBuilder::new()
+        .layer(header(CONTENT_SECURITY_POLICY, policy))
+        .layer(header(X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .layer(header(REFERRER_POLICY, "no-referrer"))
+        .layer(header(CACHE_CONTROL, "no-cache"))
+        .service(ServeDir::new(folder).precompressed_gzip());
+    app.fallback_service(files)
 }
 
 async fn stop_signal() {
@@ -634,8 +691,10 @@ async fn main() -> Result<()> {
     for session in waiting {
         turns::start(&hub, &session)?;
     }
+    let web = env::var_os("ROBOS_WEB").map(PathBuf::from);
+    let app = interface(app(hub), web.as_deref());
     tokio::select! {
-        result = axum::serve(listener, app(hub)) => result?,
+        result = axum::serve(listener, app) => result?,
         () = stop_signal() => {}
     }
     Ok(())
@@ -643,6 +702,8 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use robos_protocol::{API_VERSION, Agent, Call, ClientMessage, Login, ServerMessage};
+
     use super::*;
 
     async fn start() -> (String, Arc<Hub>) {
@@ -702,6 +763,50 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(hub.state.lock().unwrap().tokens.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interface_logs_in_and_follows_a_session() {
+        use tokio_tungstenite::{connect_async, tungstenite::Message as Ws};
+        let (address, hub) = start().await;
+        let connect = async |code: String| {
+            let (mut socket, _) = connect_async(format!("ws://{address}/client")).await.unwrap();
+            let login = serde_json::to_string(&Login { version: API_VERSION, code }).unwrap();
+            socket.send(Ws::Text(login.into())).await.unwrap();
+            socket
+        };
+        let mut wrong = connect("x".repeat(64)).await;
+        let answer = wrong.next().await.unwrap().unwrap().into_data();
+        assert!(matches!(serde_json::from_slice(&answer).unwrap(), ServerMessage::Refused(_)));
+
+        let mut socket = connect("c".repeat(64)).await;
+        let project = hub.db.create_project(&hub.user, "p").unwrap();
+        let session = hub.db.create_session(&project, "s", None).unwrap();
+        for (id, call) in [
+            Call::Follow { session: session.clone(), after: 0 },
+            Call::Send(TurnRequest { session: session.clone(), agent: Agent::Codex, model: None, prompt: "hi".into() }),
+            Call::Stop { session: "unknown".into() },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let message = serde_json::to_string(&ClientMessage { id: id as u64, call }).unwrap();
+            socket.send(Ws::Text(message.into())).await.unwrap();
+        }
+        let (mut entries, mut answers, mut working) = (0, Vec::new(), false);
+        while entries < 2 || answers.len() < 3 || !working {
+            let data = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+            if !data.is_text() {
+                continue;
+            }
+            match serde_json::from_slice(&data.into_data()).unwrap() {
+                ServerMessage::Records { records, .. } => entries += records.len(),
+                ServerMessage::Answer { id, result } => answers.push((id, result.is_ok())),
+                ServerMessage::Overview(overview) => working |= overview.sessions.iter().any(|s| s.working),
+                _ => {}
+            }
+        }
+        assert_eq!(answers, [(0, true), (1, true), (2, false)]);
     }
 
     #[test]

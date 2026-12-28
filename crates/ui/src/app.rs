@@ -1,0 +1,659 @@
+//! State and layout of the whole window.
+use std::{collections::HashMap, time::Duration};
+
+use futures_channel::mpsc::UnboundedSender;
+use futures_util::StreamExt;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    v_flex,
+};
+use gpui_kit::{prelude::*, *};
+use robos_api::{
+    API_VERSION, Agent, Call, ClientMessage, Login, NewProject, NewSession, Overview, Reply, Role, ServerMessage, SessionInfo,
+    TurnRequest,
+};
+
+use crate::{
+    changes::{Changes, Range},
+    chat::Chat,
+    files::Files,
+    platform::{self, Connection, Event, Settings},
+    text::Language,
+};
+
+/// Below this width the side bar and the session take turns.
+const NARROW: f32 = 860.;
+
+/// The views of a session. Only one is shown at a time, on every screen size.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Chat,
+    Changes,
+    Files,
+}
+
+const TABS: [(Tab, &str); 3] = [(Tab::Chat, "chat"), (Tab::Changes, "changes"), (Tab::Files, "files")];
+
+/// What to do with the answer to a call.
+enum Pending {
+    OpenProject,
+    OpenSession,
+    Diff { session: String },
+    Files { session: String },
+    File { session: String, path: String },
+    Nothing,
+}
+
+enum State {
+    /// Asks for address and code; with the reason if a login failed.
+    LoggedOut(Option<SharedString>),
+    Connecting,
+    Connected,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Project,
+    Session,
+}
+
+pub struct Robos {
+    settings: Settings,
+    language: Language,
+    state: State,
+    send: Option<UnboundedSender<String>>,
+    next_id: u64,
+    pending: HashMap<u64, Pending>,
+    overview: Overview,
+    project: Option<String>,
+    pub chat: Option<Chat>,
+    pub changes: Changes,
+    pub files: Files,
+    /// A diff is on its way, and whether the files changed again since.
+    loading: Option<bool>,
+    agent: Agent,
+    /// The open view of each session.
+    tabs: HashMap<String, Tab>,
+    /// Whether a narrow window shows the side bar.
+    menu: bool,
+    form: Option<Form>,
+    name: Entity<InputState>,
+    hub: Entity<InputState>,
+    code: Entity<InputState>,
+    message: Entity<TextareaState>,
+    error: Option<SharedString>,
+    connection: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Robos {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = platform::load();
+        let language = Language::find(&settings.language);
+        let name = cx.new(|cx| InputState::new(window, cx));
+        let hub = cx.new(|cx| InputState::new(window, cx).default_value(settings.hub.clone()));
+        let code = cx.new(|cx| InputState::new(window, cx).masked(true).default_value(settings.code.clone()));
+        let message = cx.new(|cx| {
+            let state = TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true);
+            state.placeholder(language.get("message_hint"))
+        });
+        let enter = |event: &InputEvent| matches!(event, InputEvent::PressEnter { shift: false, .. });
+        let subscriptions = vec![
+            cx.subscribe_in(&message, window, move |this, _, event, window, cx| {
+                if enter(event) {
+                    this.send_message(window, cx);
+                }
+            }),
+            cx.subscribe_in(&name, window, move |this, _, event, window, cx| {
+                if enter(event) {
+                    this.submit_form(window, cx);
+                }
+            }),
+            cx.subscribe_in(&code, window, move |this, _, event, _, cx| {
+                if enter(event) {
+                    this.log_in(cx);
+                }
+            }),
+        ];
+        let mut this = Self {
+            state: State::LoggedOut(None),
+            changes: Changes::new(cx),
+            files: Files::default(),
+
+            settings,
+            language,
+            send: None,
+            next_id: 0,
+            pending: HashMap::new(),
+            overview: Overview::default(),
+            project: None,
+            chat: None,
+            loading: None,
+            agent: Agent::Claude,
+            tabs: HashMap::new(),
+            menu: true,
+            form: None,
+            name,
+            hub,
+            code,
+            message,
+            error: None,
+            connection: Task::ready(()),
+            _subscriptions: subscriptions,
+        };
+        if !this.settings.code.is_empty() {
+            this.connect(cx);
+        }
+        this
+    }
+
+    fn log_in(&mut self, cx: &mut Context<Self>) {
+        self.settings.hub = self.hub.read(cx).value().trim().into();
+        self.settings.code = self.code.read(cx).value().trim().into();
+        if !self.settings.code.is_empty() {
+            self.connect(cx);
+        }
+    }
+
+    fn log_out(&mut self, reason: Option<SharedString>, cx: &mut Context<Self>) {
+        self.settings.code.clear();
+        platform::save(&self.settings);
+        self.connection = Task::ready(());
+        self.send = None;
+        self.overview = Overview::default();
+        self.chat = None;
+        self.project = None;
+        self.changes.clear(cx);
+        self.state = State::LoggedOut(reason);
+        cx.notify();
+    }
+
+    /// Keeps a connection open until the login is refused. After a loss it goes on where it was.
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        self.state = State::Connecting;
+        cx.notify();
+        let url = platform::socket_url(&self.settings.hub);
+        let login = Login { version: API_VERSION, code: self.settings.code.clone() };
+        let login = serde_json::to_string(&login).expect("login serializes");
+        self.connection = cx.spawn(async move |this, cx| {
+            loop {
+                let Connection { send, mut events } = platform::connect(url.clone());
+                send.unbounded_send(login.clone()).ok();
+                while let Some(Event::Message(text)) = events.next().await {
+                    let Ok(message) = serde_json::from_str(&text) else { continue };
+                    if this.update(cx, |this, cx| this.receive(message, &send, cx)).is_err() {
+                        return;
+                    }
+                }
+                let lost = this.update(cx, |this, cx| {
+                    this.send = None;
+                    this.pending.clear();
+                    this.loading = None;
+                    this.state = State::Connecting;
+                    cx.notify();
+                });
+                if lost.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    fn call(&mut self, call: Call, pending: Pending) {
+        let Some(send) = &self.send else { return };
+        self.next_id += 1;
+        let message = ClientMessage { id: self.next_id, call };
+        if send.unbounded_send(serde_json::to_string(&message).expect("calls serialize")).is_ok() {
+            self.pending.insert(self.next_id, pending);
+        }
+    }
+
+    fn receive(&mut self, message: ServerMessage, send: &UnboundedSender<String>, cx: &mut Context<Self>) {
+        match message {
+            ServerMessage::Refused(reason) => return self.log_out(Some(reason.into()), cx),
+            ServerMessage::Overview(overview) => {
+                self.overview = overview;
+                if !matches!(self.state, State::Connected) {
+                    // The first message after the login.
+                    self.state = State::Connected;
+                    self.send = Some(send.clone());
+                    platform::save(&self.settings);
+                    self.follow();
+                }
+                if self.project.is_none() {
+                    self.project = self.overview.projects.first().map(|project| project.id.clone());
+                }
+            }
+            ServerMessage::Records { session, records } => {
+                if let Some(chat) = self.chat.as_mut().filter(|chat| chat.session == session) {
+                    for record in records {
+                        chat.add(record, cx);
+                    }
+                }
+            }
+            ServerMessage::FilesChanged { session } => {
+                if self.chat.as_ref().is_some_and(|chat| chat.session == session) {
+                    self.load_changes();
+                    self.load_files();
+                }
+            }
+            ServerMessage::Answer { id, result } => match (self.pending.remove(&id), result) {
+                (Some(Pending::OpenProject), Ok(Reply::Created(id))) => {
+                    self.project = Some(id);
+                    self.form = Some(Form::Session);
+                }
+                (Some(Pending::OpenSession), Ok(Reply::Created(id))) => self.open(id, cx),
+                (Some(Pending::Diff { session }), result) => {
+                    let again = self.loading.take() == Some(true);
+                    if self.chat.as_ref().is_some_and(|chat| chat.session == session) {
+                        match result {
+                            Ok(Reply::Diff(patch)) => self.changes.set(patch, cx),
+                            Err(error) => self.error = Some(error.into()),
+                            Ok(_) => {}
+                        }
+                    }
+                    if again {
+                        self.load_changes();
+                    }
+                }
+                (Some(Pending::Files { session }), Ok(Reply::Files(paths))) => {
+                    if self.shows(&session) {
+                        self.files.set_paths(paths);
+                    }
+                }
+                (Some(Pending::File { session, path }), Ok(Reply::File(text))) => {
+                    if self.shows(&session) {
+                        self.files.show(path, text, cx);
+                    }
+                }
+                (_, Err(error)) => self.error = Some(error.into()),
+                _ => {}
+            },
+        }
+        cx.notify();
+    }
+
+    fn follow(&mut self) {
+        if let Some(chat) = &self.chat {
+            let call = Call::Follow { session: chat.session.clone(), after: chat.last };
+            self.call(call, Pending::Nothing);
+        }
+    }
+
+    /// One request at a time; what changes meanwhile is loaded right after it.
+    fn load_changes(&mut self) {
+        if let Some(again) = &mut self.loading {
+            *again = true;
+            return;
+        }
+        if let Some(chat) = &self.chat {
+            let session = chat.session.clone();
+            self.loading = Some(false);
+            let Range { from, to } = self.changes.range;
+            self.call(Call::Diff { session: session.clone(), from, to }, Pending::Diff { session });
+        }
+    }
+
+    fn shows(&self, session: &str) -> bool {
+        self.chat.as_ref().is_some_and(|chat| chat.session == session)
+    }
+
+    pub fn show_range(&mut self, range: Range, cx: &mut Context<Self>) {
+        self.changes.range = range;
+        self.load_changes();
+        cx.notify();
+    }
+
+    fn load_files(&mut self) {
+        let Some(chat) = &self.chat else { return };
+        let session = chat.session.clone();
+        self.call(Call::Files { session: session.clone() }, Pending::Files { session: session.clone() });
+        if let Some(path) = self.files.path().map(str::to_owned) {
+            self.call(Call::File { session: session.clone(), path: path.clone() }, Pending::File { session, path });
+        }
+    }
+
+    pub fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(chat) = &self.chat {
+            let session = chat.session.clone();
+            self.call(Call::File { session: session.clone(), path: path.clone() }, Pending::File { session, path });
+            cx.notify();
+        }
+    }
+
+    fn open(&mut self, session: String, cx: &mut Context<Self>) {
+        if self.chat.as_ref().is_none_or(|chat| chat.session != session) {
+            self.chat = Some(Chat::new(session));
+            self.changes.clear(cx);
+            self.files = Files::default();
+            self.follow();
+        }
+        self.error = None;
+        self.menu = false;
+        cx.notify();
+    }
+
+    fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match (self.form.take(), self.project.clone()) {
+            (Some(Form::Project), _) => self.call(Call::CreateProject(NewProject { name }), Pending::OpenProject),
+            (Some(Form::Session), Some(project)) => {
+                self.call(Call::CreateSession(NewSession { project, title: name, device: None }), Pending::OpenSession)
+            }
+            _ => {}
+        }
+        self.name.update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn open_form(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = if self.form == Some(form) { None } else { Some(form) };
+        self.name.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.message.read(cx).value().trim().to_string();
+        // Without a connection the text stays in the field.
+        if text.is_empty() || self.send.is_none() || !self.may_edit() {
+            return;
+        }
+        self.message.update(cx, |state, cx| state.set_value("", window, cx));
+        self.ask(text, cx);
+    }
+
+    pub fn ask(&mut self, prompt: String, cx: &mut Context<Self>) {
+        let Some(chat) = &self.chat else { return };
+        chat.scroll_to_end();
+        let request = TurnRequest { session: chat.session.clone(), agent: self.agent, model: None, prompt };
+        self.error = None;
+        self.show_tab(Tab::Chat);
+        self.call(Call::Send(request), Pending::Nothing);
+        cx.notify();
+    }
+
+    fn current(&self) -> Option<&SessionInfo> {
+        let session = &self.chat.as_ref()?.session;
+        self.overview.sessions.iter().find(|info| info.id == *session)
+    }
+
+    fn may_edit(&self) -> bool {
+        let Some(project) = self.current().map(|info| &info.project) else { return false };
+        self.overview.projects.iter().any(|p| p.id == *project && p.role >= Role::Editor)
+    }
+
+    fn render_login(&self, reason: Option<SharedString>, cx: &mut Context<Self>) -> Div {
+        let text = |key| self.language.get(key);
+        v_flex().size_full().items_center().justify_center().child(
+            v_flex()
+                .w(px(340.))
+                .max_w_full()
+                .p_4()
+                .gap_3()
+                .child(div().text_xl().child("robos"))
+                .when(cfg!(not(target_family = "wasm")), |form| {
+                    form.child(Input::new(&self.hub).aria_label(text("hub"))).child(self.hint(text("hub"), cx))
+                })
+                .child(Input::new(&self.code).aria_label(text("code")))
+                .child(self.hint(text("code"), cx))
+                .children(reason.map(|reason| div().text_color(cx.theme().danger).child(reason)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("connect")
+                                .primary()
+                                .label(text("connect"))
+                                .on_click(cx.listener(|this, _, _, cx| this.log_in(cx))),
+                        )
+                        .child(self.language_button(cx)),
+                ),
+        )
+    }
+
+    fn hint(&self, text: SharedString, cx: &Context<Self>) -> Div {
+        div().text_sm().text_color(cx.theme().muted_foreground).child(text)
+    }
+
+    fn language_button(&self, cx: &mut Context<Self>) -> Button {
+        let button = Button::new("language").ghost().small().label(self.language.get("language"));
+        button.on_click(cx.listener(|this, _, window, cx| {
+            this.language = this.language.next();
+            this.settings.language = this.language.code().into();
+            platform::save(&this.settings);
+            let hint = this.language.get("message_hint");
+            this.message.update(cx, |state, cx| state.set_placeholder(hint, window, cx));
+            cx.notify();
+        }))
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let text = |key| self.language.get(key);
+        let form = |form: Form| {
+            let (hint, shown) = match form {
+                Form::Project => (text("project_name"), self.form == Some(form)),
+                Form::Session => (text("session_name"), self.form == Some(form)),
+            };
+            shown.then(|| {
+                let submit = cx.listener(|this, _, window, cx| this.submit_form(window, cx));
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.name).small().aria_label(hint)))
+                    .child(Button::new("add").small().primary().label(text("add")).on_click(submit))
+            })
+        };
+        let (project_form, session_form) = (form(Form::Project), form(Form::Session));
+        let projects = self.overview.projects.iter().enumerate().map(|(ix, project)| {
+            let id = project.id.clone();
+            let open = self.project.as_ref() == Some(&project.id);
+            let sessions = self.overview.sessions.iter().enumerate().filter(|(_, info)| open && info.project == project.id);
+            v_flex()
+                .gap_1()
+                .items_start()
+                .child(Button::new(("project", ix)).ghost().selected(open).label(project.name.clone()).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.project = Some(id.clone());
+                        cx.notify();
+                    },
+                )))
+                .children(sessions.map(|(ix, info)| {
+                    let id = info.id.clone();
+                    let sign = if info.working {
+                        "● "
+                    } else if info.waiting > 0 {
+                        "… "
+                    } else {
+                        ""
+                    };
+                    let shown = self.chat.as_ref().is_some_and(|chat| chat.session == info.id);
+                    let button = Button::new(("session", ix)).small().ghost().selected(shown);
+                    div().pl_4().child(
+                        button
+                            .label(format!("{sign}{}", info.title))
+                            .on_click(cx.listener(move |this, _, _, cx| this.open(id.clone(), cx))),
+                    )
+                }))
+                .when(open && project.role >= Role::Editor, |list| {
+                    let button = Button::new("new-session").small().ghost().label(format!("+ {}", text("new_session")));
+                    list.child(
+                        div()
+                            .pl_4()
+                            .child(button.on_click(cx.listener(|this, _, window, cx| this.open_form(Form::Session, window, cx)))),
+                    )
+                })
+        });
+        let projects: Vec<_> = projects.collect();
+        let online = self.overview.devices.iter().filter(|device| device.online).map(|device| device.name.as_str());
+        let online = online.collect::<Vec<_>>().join(", ");
+        v_flex()
+            .size_full()
+            .p_2()
+            .gap_2()
+            .child(
+                v_flex()
+                    .id("projects")
+                    .flex_1()
+                    .min_h_0()
+                    .gap_2()
+                    .items_start()
+                    .overflow_y_scroll()
+                    .when(projects.is_empty(), |list| list.child(self.hint(text("no_projects"), cx)))
+                    .children(projects)
+                    .children(session_form)
+                    .child(
+                        Button::new("new-project")
+                            .small()
+                            .label(format!("+ {}", text("new_project")))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_form(Form::Project, window, cx))),
+                    )
+                    .children(project_form),
+            )
+            .child(self.hint(if online.is_empty() { text("no_device") } else { format!("● {online}").into() }, cx))
+            .when(!self.overview.agents, |bar| bar.child(self.hint(text("agents_starting"), cx)))
+            .child(h_flex().gap_2().child(self.language_button(cx)).child(
+                Button::new("logout").ghost().small().label(text("logout")).on_click(cx.listener(|this, _, window, cx| {
+                    this.code.update(cx, |state, cx| state.set_value("", window, cx));
+                    this.log_out(None, cx);
+                })),
+            ))
+    }
+
+    fn last_state(&self) -> i64 {
+        self.current().and_then(|info| info.saved).unwrap_or(0)
+    }
+
+    fn tab(&self) -> Tab {
+        self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)).copied().unwrap_or_default()
+    }
+
+    fn show_tab(&mut self, tab: Tab) {
+        if let Some(chat) = &self.chat {
+            self.tabs.insert(chat.session.clone(), tab);
+        }
+    }
+
+    /// The tabs of the session and the view of the open one.
+    fn render_session(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let open = self.tab();
+        let tabs = TABS.iter().enumerate().map(|(ix, &(tab, key))| {
+            let button = Button::new(("tab", ix)).small().ghost().label(self.language.get(key)).selected(tab == open);
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                this.show_tab(tab);
+                cx.notify();
+            }))
+        });
+        let tabs: Vec<_> = tabs.collect();
+        let title = self.current().map(|info| SharedString::from(info.title.clone())).filter(|_| narrow);
+        let bar = h_flex()
+            .w_full()
+            .p_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .when(narrow, |bar| {
+                bar.child(Button::new("menu").small().icon(IconName::Menu).tooltip(self.language.get("menu")).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.menu = true;
+                        cx.notify();
+                    }),
+                ))
+            })
+            .when(self.chat.is_some(), |bar| bar.children(tabs))
+            .children(title.map(|title| self.hint(title, cx).truncate()));
+        v_flex().size_full().min_w_0().child(bar).child(div().flex_1().min_h_0().w_full().child(match open {
+            Tab::Chat => self.render_chat(cx).into_any_element(),
+            Tab::Changes => self.changes.render(self.language, self.last_state(), narrow, cx),
+            Tab::Files => self.files.render(self.language, cx),
+        }))
+    }
+
+    fn render_chat(&self, cx: &mut Context<Self>) -> Div {
+        let text = |key| self.language.get(key);
+        let Some(chat) = &self.chat else {
+            return v_flex().size_full().items_center().justify_center().child(self.hint(text("pick_session"), cx));
+        };
+        let info = self.current();
+        let busy = info.is_some_and(|info| info.working || info.waiting > 0);
+        let agent = |id: &'static str, agent: Agent, cx: &mut Context<Self>| {
+            let button = Button::new(id).small().label(format!("{agent:?}")).selected(self.agent == agent);
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                this.agent = agent;
+                cx.notify();
+            }))
+        };
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .child(chat.render(self.language, cx))
+            .children(self.error.clone().map(|error| div().px_4().py_1().text_color(cx.theme().danger).child(error)))
+            .when(self.may_edit(), |view| {
+                view.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(Textarea::new(&self.message).aria_label(text("message")))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(agent("agent-claude", Agent::Claude, cx))
+                                .child(agent("agent-codex", Agent::Codex, cx))
+                                .child(div().flex_1())
+                                .when(busy, |row| {
+                                    let session = chat.session.clone();
+                                    row.child(Button::new("stop").small().danger().label(text("stop")).on_click(cx.listener(
+                                        move |this, _, _, _| this.call(Call::Stop { session: session.clone() }, Pending::Nothing),
+                                    )))
+                                })
+                                .child(
+                                    Button::new("send")
+                                        .small()
+                                        .primary()
+                                        .disabled(self.send.is_none())
+                                        .label(text("send"))
+                                        .on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx))),
+                                ),
+                        ),
+                )
+            })
+    }
+}
+
+impl Render for Robos {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = v_flex().size_full().bg(cx.theme().background).text_color(cx.theme().foreground);
+        if let State::LoggedOut(reason) = &self.state {
+            return root.child(self.render_login(reason.clone(), cx));
+        }
+        let connecting = matches!(self.state, State::Connecting);
+        let root = root.when(connecting, |root| root.child(self.hint(self.language.get("connecting"), cx).px_4().py_1()));
+        let (narrow, border) = (window.viewport_size().width < px(NARROW), cx.theme().border);
+        if narrow {
+            let view = if self.menu { self.render_sidebar(cx) } else { self.render_session(true, cx) };
+            return root.child(div().flex_1().min_h_0().w_full().child(view));
+        }
+        let column = || div().h_full().min_w_0();
+        root.child(
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_start()
+                .child(column().w(px(240.)).flex_none().border_r_1().border_color(border).child(self.render_sidebar(cx)))
+                .child(column().flex_1().child(self.render_session(false, cx))),
+        )
+    }
+}

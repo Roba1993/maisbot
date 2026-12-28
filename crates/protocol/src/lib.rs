@@ -2,6 +2,7 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+pub use robos_api::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_bytes::ByteBuf;
 use tokio::net::UnixStream;
@@ -96,13 +97,6 @@ pub enum FromRunner {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Agent {
-    Claude,
-    Codex,
-}
-
 /// One message for an agent. `token` opens commands in this session's VM only, until the turn ends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
@@ -152,128 +146,6 @@ pub struct ExecResult {
     pub code: i32,
     pub stdout: ByteBuf,
     pub stderr: ByteBuf,
-}
-
-/// Body of the hub's `/api/turn`, answered with `TurnStarted`. The turn runs without the client.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TurnRequest {
-    pub session: String,
-    pub agent: Agent,
-    pub model: Option<String>,
-    pub prompt: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TurnStarted {
-    pub turn: i64,
-    /// Number of the stored message; the turn's events follow after it.
-    pub seq: i64,
-}
-
-/// One line of a session's history.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Entry {
-    /// The user's message, stored before anything else happens.
-    User {
-        agent: Agent,
-        text: String,
-    },
-    /// The turn cannot start yet.
-    Waiting {
-        reason: String,
-    },
-    Text {
-        text: String,
-    },
-    Tool {
-        name: String,
-        detail: String,
-    },
-    /// The VM recorded a new state of the files.
-    Saved {
-        number: i64,
-        files: usize,
-    },
-    Note {
-        text: String,
-    },
-    Done {
-        usage: String,
-    },
-    Failed {
-        error: String,
-    },
-    Stopped,
-    /// Hub or agents went down during the turn.
-    Interrupted,
-}
-
-impl Entry {
-    /// Whether this entry ends its turn.
-    pub fn is_end(&self) -> bool {
-        matches!(self, Self::Done { .. } | Self::Failed { .. } | Self::Stopped | Self::Interrupted)
-    }
-}
-
-/// Body of the hub's `/api/sessions`. A session stays on its device, because its VM is there.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct NewSession {
-    pub project: String,
-    pub title: String,
-    /// Id of a device; without one the hub chooses.
-    pub device: Option<String>,
-}
-
-/// `seq` only grows, so a client continues after the last number it has seen.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Record {
-    pub seq: i64,
-    pub turn: Option<i64>,
-    /// Milliseconds since 1970.
-    pub at: i64,
-    pub entry: Entry,
-}
-
-/// What a member may do: a viewer only looks, an editor works, an owner also manages the project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Viewer,
-    Editor,
-    Owner,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectInfo {
-    pub id: String,
-    pub name: String,
-    pub role: Role,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionInfo {
-    pub id: String,
-    pub project: String,
-    pub title: String,
-    /// Name of the device that holds the session's VM.
-    pub device: Option<String>,
-    pub waiting: i64,
-    pub working: bool,
-    pub turns: i64,
-    /// Number of the newest stored state of the files.
-    pub saved: Option<i64>,
-}
-
-/// Answer to a request that created something.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Created {
-    pub id: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct NewProject {
-    pub name: String,
 }
 
 /// First message on the hub's local socket; it decides what the connection is for.

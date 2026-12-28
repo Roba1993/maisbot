@@ -322,9 +322,43 @@ impl Files {
         Ok(true)
     }
 
-    /// Changes between two snapshots as a patch.
-    pub async fn diff(&self, place: &Place, from: &Snapshot, to: &Snapshot) -> Result<Vec<u8>> {
-        finish(self.git(place, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", &from.commit, &to.commit]), b"").await
+    /// Changes between two commits as a patch. An empty `from` means that there were no files.
+    pub async fn diff(&self, place: &Place, from: &str, to: &str) -> Result<Vec<u8>> {
+        let nothing;
+        let from = if from.is_empty() {
+            let id = finish(self.git(place, &["hash-object", "-t", "tree", "--stdin"]), b"").await?;
+            nothing = String::from_utf8_lossy(&id).trim().to_owned();
+            &nothing
+        } else {
+            from
+        };
+        finish(self.git(place, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", from, to]), b"").await
+    }
+
+    pub async fn list(&self, place: &Place, commit: &str) -> Result<Vec<String>> {
+        let names = finish(self.git(place, &["ls-tree", "-r", "--name-only", "-z", commit]), b"").await?;
+        Ok(names.split(|b| *b == 0).filter(|n| !n.is_empty()).map(|n| String::from_utf8_lossy(n).into_owned()).collect())
+    }
+
+    /// The text of a file, or nothing if it is no text or larger than `limit`.
+    pub async fn read(&self, place: &Place, commit: &str, path: &str, limit: usize) -> Result<Option<String>> {
+        // The name goes through the standard input, so it cannot be taken for an option.
+        // Git takes names that start with a dot folder relative to a working folder, which does not exist.
+        if path.contains('\n') || path.starts_with("./") || path.starts_with("../") {
+            return Ok(None);
+        }
+        let name = format!("{commit}:{path}\n");
+        let found =
+            finish(self.git(place, &["cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)"]), name.as_bytes());
+        let found = found.await?;
+        let found = String::from_utf8_lossy(&found);
+        let mut words = found.split_whitespace();
+        let (Some("blob"), Some(size), Some(id)) = (words.next(), words.next(), words.next()) else { return Ok(None) };
+        if size.parse::<usize>()? > limit {
+            return Ok(None);
+        }
+        let data = finish(self.git(place, &["cat-file", "blob", id]), b"").await?;
+        Ok(String::from_utf8(data).ok().filter(|text| !text.contains('\0')))
     }
 }
 
@@ -347,5 +381,26 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn files_are_compared_and_read_without_a_checkout() {
+        let folder = std::env::temp_dir().join(format!("robos-files-{}", std::process::id()));
+        let files = Files::new(&folder).unwrap();
+        let place = Place { project: "p".into(), session: "s".into() };
+        let run = async |args: &[&str], input: &[u8]| {
+            String::from_utf8(finish(files.git(&place, args), input).await.unwrap()).unwrap().trim().to_owned()
+        };
+        run(&["init", "-q", "--bare"], b"").await;
+        let text = run(&["hash-object", "-w", "--stdin"], "größer\n".as_bytes()).await;
+        let binary = run(&["hash-object", "-w", "--stdin"], b"a\0b").await;
+        let tree = run(&["mktree"], format!("100644 blob {text}\t--a b.txt\n100644 blob {binary}\tb\n").as_bytes()).await;
+        assert_eq!(files.list(&place, &tree).await.unwrap(), ["--a b.txt", "b"]);
+        assert_eq!(files.read(&place, &tree, "--a b.txt", 100).await.unwrap().as_deref(), Some("größer\n"));
+        for (path, limit) in [("--a b.txt", 3), ("b", 100), ("missing", 100), ("../x", 100)] {
+            assert_eq!(files.read(&place, &tree, path, limit).await.unwrap(), None, "{path}");
+        }
+        assert!(String::from_utf8(files.diff(&place, "", &tree).await.unwrap()).unwrap().contains("+größer"));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

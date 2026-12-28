@@ -1,0 +1,192 @@
+//! The connection of an interface: one WebSocket with JSON messages, the same for app and browser.
+use std::{sync::Arc, time::Duration};
+
+use anyhow::{Context, Result, bail};
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use robos_protocol::{API_VERSION, Call, ClientMessage, DeviceInfo, Login, Overview, Reply, Role, ServerMessage, TurnStarted};
+use tokio::{
+    sync::mpsc,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+use crate::{ApiError, Hub, PING, bad_request, check_model, check_name, turns};
+
+/// Changes that come close together are sent as one.
+const GATHER: Duration = Duration::from_millis(100);
+const PAGE: u32 = 200;
+const PATCH_LIMIT: usize = 10 * 1024 * 1024;
+const FILE_LIMIT: usize = 1024 * 1024;
+
+/// Ends its task when the client goes away or follows something else.
+struct Guard(JoinHandle<()>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn text(message: &ServerMessage) -> Message {
+    Message::Text(serde_json::to_string(message).expect("messages always serialize").into())
+}
+
+pub async fn serve(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
+    let (mut sink, mut source) = socket.split();
+    let first = timeout(Duration::from_secs(10), source.next()).await?.context("closed before login")??;
+    let refused = match serde_json::from_slice::<Login>(&first.into_data()) {
+        Ok(login) if !hub.knows(&login.code) => Some("wrong device code"),
+        Ok(login) if login.version != API_VERSION => Some("the interface and the hub have different versions"),
+        Ok(_) => None,
+        Err(_) => Some("unreadable login"),
+    };
+    if let Some(reason) = refused {
+        sink.send(text(&ServerMessage::Refused(reason.into()))).await?;
+        bail!(reason);
+    }
+
+    let (to, mut outgoing) = mpsc::channel::<ServerMessage>(64);
+    let _overview = Guard(tokio::spawn(send_overview(hub.clone(), to.clone())));
+    let mut _following = None;
+    let mut ping = tokio::time::interval(PING);
+    let mut last_sign = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            Some(message) = outgoing.recv() => sink.send(text(&message)).await?,
+            _ = ping.tick() => {
+                if last_sign.elapsed() > PING * 3 {
+                    bail!("client does not answer");
+                }
+                sink.send(Message::Ping(Default::default())).await?;
+            }
+            message = source.next() => {
+                last_sign = tokio::time::Instant::now();
+                let data = match message {
+                    Some(Ok(Message::Text(data))) => data,
+                    Some(Ok(Message::Close(_))) | None => return Ok(()),
+                    Some(Ok(_)) => continue,
+                    Some(Err(error)) => return Err(error.into()),
+                };
+                let ClientMessage { id, call } = serde_json::from_str(&data).context("unreadable message")?;
+                let result = match call {
+                    Call::Follow { session, after } => hub.may_session(&session, Role::Viewer).map(|()| {
+                        _following = Some(Guard(tokio::spawn(follow(hub.clone(), session, after, to.clone()))));
+                        Reply::Nothing
+                    }),
+                    call => answer(&hub, call).await,
+                };
+                sink.send(text(&ServerMessage::Answer { id, result: result.map_err(|error| error.1) })).await?;
+            }
+        }
+    }
+}
+
+async fn answer(hub: &Arc<Hub>, call: Call) -> Result<Reply, ApiError> {
+    Ok(match call {
+        Call::CreateProject(new) => {
+            check_name(&new.name)?;
+            Reply::Created(hub.db.create_project(&hub.user, &new.name)?)
+        }
+        Call::CreateSession(new) => Reply::Created(hub.create_session(&new)?),
+        Call::Send(new) => {
+            hub.may_session(&new.session, Role::Editor)?;
+            new.model.as_deref().map_or(Ok(()), check_model)?;
+            if new.prompt.trim().is_empty() {
+                return Err(bad_request("the message is empty"));
+            }
+            let (turn, seq) = hub.db.queue_turn(&new.session, new.agent, new.model.as_deref(), &new.prompt)?;
+            turns::start(hub, &new.session)?;
+            Reply::Started(TurnStarted { turn, seq })
+        }
+        Call::Stop { session } => {
+            hub.may_session(&session, Role::Editor)?;
+            hub.db.stop_waiting(&session)?;
+            turns::stop(hub, &session);
+            Reply::Nothing
+        }
+        Call::Diff { session, from, to } => {
+            let patch = hub.session_diff(&session, from, to).await?;
+            if patch.len() > PATCH_LIMIT {
+                return Err(bad_request("the changes are too large to show"));
+            }
+            Reply::Diff(String::from_utf8_lossy(&patch).into_owned())
+        }
+        Call::Files { session } => {
+            hub.may_session(&session, Role::Viewer)?;
+            Reply::Files(match hub.db.live(&session)? {
+                Some(live) => hub.files.list(&hub.place(&session)?, &live.commit).await?,
+                None => Vec::new(),
+            })
+        }
+        Call::File { session, path } => {
+            hub.may_session(&session, Role::Viewer)?;
+            Reply::File(match hub.db.live(&session)? {
+                Some(live) => hub.files.read(&hub.place(&session)?, &live.commit, &path, FILE_LIMIT).await?,
+                None => None,
+            })
+        }
+        Call::Follow { .. } => unreachable!("handled by the connection"),
+    })
+}
+
+fn overview(hub: &Hub) -> Result<Overview> {
+    let online = hub.runners.borrow();
+    let device = |(id, name): (String, String)| DeviceInfo { online: online.contains_key(&id), id, name };
+    Ok(Overview {
+        projects: hub.db.projects(&hub.user)?,
+        sessions: hub.db.sessions(&hub.user)?,
+        devices: hub.db.devices(&hub.user)?.into_iter().map(device).collect(),
+        agents: hub.bridge.borrow().is_some(),
+    })
+}
+
+async fn send_overview(hub: Arc<Hub>, to: mpsc::Sender<ServerMessage>) {
+    let (mut data, mut runners, mut bridge) = (hub.db.changed.subscribe(), hub.runners.subscribe(), hub.bridge.subscribe());
+    let mut sent = None;
+    loop {
+        data.borrow_and_update();
+        runners.borrow_and_update();
+        bridge.borrow_and_update();
+        match overview(&hub) {
+            Ok(now) if sent.as_ref() != Some(&now) => {
+                if to.send(ServerMessage::Overview(now.clone())).await.is_err() {
+                    return;
+                }
+                sent = Some(now);
+            }
+            Ok(_) => {}
+            Err(error) => tracing::error!("overview: {error:#}"),
+        }
+        sleep(GATHER).await;
+        tokio::select! { _ = data.changed() => {}, _ = runners.changed() => {}, _ = bridge.changed() => {} }
+    }
+}
+
+async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender<ServerMessage>) {
+    let (mut latest, mut data) = (hub.db.latest.subscribe(), hub.db.changed.subscribe());
+    let mut files = None;
+    loop {
+        latest.borrow_and_update();
+        data.borrow_and_update();
+        loop {
+            let records = match hub.db.events(&session, after, PAGE) {
+                Ok(records) => records,
+                Err(error) => return tracing::error!("history: {error:#}"),
+            };
+            let Some(last) = records.last() else { break };
+            after = last.seq;
+            if to.send(ServerMessage::Records { session: session.clone(), records }).await.is_err() {
+                return;
+            }
+        }
+        let now = hub.db.live(&session).ok().flatten().map(|live| (live.commit, live.head));
+        if now != files {
+            files = now;
+            if to.send(ServerMessage::FilesChanged { session: session.clone() }).await.is_err() {
+                return;
+            }
+        }
+        tokio::select! { _ = latest.changed() => {}, _ = data.changed() => sleep(GATHER / 4).await }
+    }
+}

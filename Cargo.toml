@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The interface is large; it is built on its own with `-p robos-ui`.
+default-members = ["crates/api", "crates/bridge", "crates/cli", "crates/hub", "crates/init", "crates/protocol", "crates/runner", "crates/vm"]
 exclude = ["spike"]
 
 [workspace.package]
@@ -10,6 +12,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
+robos-api = { path = "crates/api" }
 robos-protocol = { path = "crates/protocol" }
 robos-vm = { path = "crates/vm" }
 anyhow = "1"
@@ -32,3 +35,15 @@ unsafe_code = "forbid"
 [profile.release]
 strip = "symbols"
 lto = "thin"
+
+[profile.dev]
+debug = "limited"
+
+[profile.dev.package.gpui-component]
+opt-level = 2
+
+# The interface for the browser: small, because it is downloaded.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+codegen-units = 4

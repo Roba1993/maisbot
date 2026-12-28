@@ -154,14 +154,17 @@ Passkeys hängen fest an der Adresse. Wähle sie deshalb vor der Einrichtung end
 
 ## 8. Oberfläche
 
-| Bereich | Inhalt |
-|---|---|
-| **Links** | Projekte und Sessions mit Status: arbeitet, wartet, fertig, Fehler |
-| **Mitte** | Chat mit einlaufender Antwort, Werkzeugaufrufe zugeklappt, Stopp-Knopf |
-| **Rechts** | Dateien und Diff: letzte Antwort, gesamte Session oder zwei frei gewählte Stände |
-| **Einstellungen** | Geräte, Grenzen, Netzregeln, KI-Logins, Verbrauch |
+Links steht ein Baum aus Projekten und Sessions mit Status: arbeitet, wartet, fertig, Fehler. Rechts ist immer genau eine Ansicht offen. Jede Session hat eigene Tabs, weil jede ihre eigene VM hat, und merkt sich den offenen:
 
-Auf schmalen Bildschirmen werden daraus Reiter. Aus Test 2 übernehmen wir:
+| Tab | Inhalt |
+|---|---|
+| **Chat** | Einlaufende Antwort, Werkzeugaufrufe zugeklappt, Stopp-Knopf |
+| **Änderungen** | Diff: letzte Antwort, ganze Session oder zwei frei gewählte Stände, mit Zeilenkommentaren |
+| **Dateien** | Alle Dateien der Session zum Lesen |
+| **Browser** | Der Browser der VM zum Zusehen und Bedienen |
+| **Konsole** | Eine Shell in der VM |
+
+Einstellungen (Geräte, Grenzen, Netzregeln, KI-Logins, Verbrauch) sind eine eigene Ansicht. Auf schmalen Bildschirmen wechseln sich Baum und Session ab. Aus Test 2 übernehmen wir:
 
 - Syntaxfarben im Browser nur bis zu einer Größengrenze, sonst hängt die Oberfläche.
 - Schmal immer einspaltig, Kommentar durch Antippen der Zeile.

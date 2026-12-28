@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Result, bail};
 use robos_protocol::{Agent, Entry, ProjectInfo, Record, Role, SessionInfo};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use tokio::sync::watch;
 
 const SCHEMA: &str = "
@@ -44,7 +44,9 @@ CREATE TABLE sessions (
     project TEXT NOT NULL REFERENCES projects,
     title TEXT NOT NULL,
     created INTEGER NOT NULL,
-    device TEXT REFERENCES devices
+    device TEXT REFERENCES devices,
+    -- Commit that changes are compared with; empty if the session started without files.
+    base TEXT NOT NULL
 ) STRICT;
 CREATE INDEX sessions_project ON sessions (project);
 CREATE TABLE threads (
@@ -94,6 +96,8 @@ pub struct Db {
     connection: Mutex<Connection>,
     /// Number of the newest event, for clients that follow a session.
     pub latest: watch::Sender<i64>,
+    /// Changes with every write, for clients that show an overview.
+    pub changed: watch::Sender<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,14 +171,14 @@ impl Db {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
         let tx = connection.transaction()?;
         match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 3;"))?,
-            3 => {}
-            1 | 2 => bail!("the database comes from an early test version; start with an empty data folder"),
+            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 4;"))?,
+            4 => {}
+            1..=3 => bail!("the database comes from an early test version; start with an empty data folder"),
             newer => bail!("the database has version {newer}; it needs a newer robos"),
         }
         let latest = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |row| row.get(0))?;
         tx.commit()?;
-        Ok(Self { connection: Mutex::new(connection), latest: watch::Sender::new(latest) })
+        Ok(Self { connection: Mutex::new(connection), latest: watch::Sender::new(latest), changed: watch::Sender::new(0) })
     }
 
     #[cfg(test)]
@@ -198,6 +202,7 @@ impl Db {
             *current = latest.max(*current);
             newer
         });
+        self.changed.send_modify(|count| *count += 1);
         Ok(result)
     }
 
@@ -356,7 +361,7 @@ impl Db {
     pub fn create_session(&self, project: &str, title: &str, device: Option<&str>) -> Result<String> {
         self.write(|tx| {
             let id = new_id();
-            tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?3, ?4, ?5)", params![id, project, title, now(), device])?;
+            tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?3, ?4, ?5, '')", params![id, project, title, now(), device])?;
             Ok(id)
         })
     }
@@ -413,22 +418,33 @@ impl Db {
         })
     }
 
-    pub fn first_snapshot(&self, session: &str) -> Result<Option<Snapshot>> {
-        self.snapshot(session, "ASC")
-    }
-
     pub fn last_snapshot(&self, session: &str) -> Result<Option<Snapshot>> {
-        self.snapshot(session, "DESC")
+        let sql = "SELECT number, commit_id, head, branch FROM states WHERE session = ?1 ORDER BY number DESC LIMIT 1";
+        self.snapshot(sql, params![session])
     }
 
-    fn snapshot(&self, session: &str, order: &str) -> Result<Option<Snapshot>> {
+    pub fn numbered_snapshot(&self, session: &str, number: i64) -> Result<Option<Snapshot>> {
+        let sql = "SELECT number, commit_id, head, branch FROM states WHERE session = ?1 AND number = ?2";
+        self.snapshot(sql, params![session, number])
+    }
+
+    fn snapshot(&self, sql: &str, values: &[&dyn ToSql]) -> Result<Option<Snapshot>> {
         self.read(|connection| {
-            let sql =
-                format!("SELECT number, commit_id, head, branch FROM states WHERE session = ?1 ORDER BY number {order} LIMIT 1");
-            let snapshot = connection.query_row(&sql, [session], |row| {
+            let snapshot = connection.query_row(sql, values, |row| {
                 Ok(Snapshot { number: row.get(0)?, commit: row.get(1)?, head: row.get(2)?, branch: row.get(3)? })
             });
             Ok(snapshot.optional()?)
+        })
+    }
+
+    pub fn base(&self, session: &str) -> Result<String> {
+        self.read(|connection| Ok(connection.query_row("SELECT base FROM sessions WHERE id = ?1", [session], |row| row.get(0))?))
+    }
+
+    pub fn set_base(&self, session: &str, commit: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE sessions SET base = ?2 WHERE id = ?1", [session, commit])?;
+            Ok(())
         })
     }
 
@@ -472,6 +488,14 @@ impl Db {
                 bail!("this device belongs to another user");
             }
             Ok(())
+        })
+    }
+
+    /// Id and name of the user's devices.
+    pub fn devices(&self, user: &str) -> Result<Vec<(String, String)>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare_cached("SELECT id, name FROM devices WHERE owner = ?1 ORDER BY name, id")?;
+            Ok(statement.query_map([user], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?)
         })
     }
 
@@ -529,7 +553,7 @@ mod tests {
         let project = db.create_project(&user, "p").unwrap();
         for id in sessions {
             db.write(|tx| {
-                tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?1, 0, NULL)", [*id, &project])?;
+                tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?1, 0, NULL, '')", [*id, &project])?;
                 Ok(())
             })
             .unwrap();

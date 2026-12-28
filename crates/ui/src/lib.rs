@@ -1,0 +1,50 @@
+//! The interface of robos, the same for app and browser.
+mod app;
+mod changes;
+mod chat;
+mod files;
+mod platform;
+mod text;
+
+use std::borrow::Cow;
+
+use gpui_kit::{component::theme::Theme, prelude::*, *};
+
+gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu]);
+
+pub fn launch(cx: &mut App) {
+    gpui_kit::init(cx);
+    cx.text_system()
+        .add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-Regular.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/JetBrainsMono-Regular.ttf").as_slice()),
+        ])
+        .expect("fonts load");
+    Theme::update(cx, |theme| {
+        theme.font_family = "IBM Plex Sans".into();
+        theme.mono_font_family = "JetBrains Mono".into();
+    });
+    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| app::Robos::new(window, cx)))
+        .detach_and_log_err(cx);
+    cx.activate(true);
+}
+
+#[cfg(target_family = "wasm")]
+pub mod web {
+    use std::cell::RefCell;
+
+    use gpui_kit::web::{CanvasFontFallback, WebBackendPreference, WebPlatform};
+
+    thread_local! {
+        static APP: RefCell<Option<gpui_kit::ApplicationHandle>> = const { RefCell::new(None) };
+    }
+
+    pub fn run() {
+        console_error_panic_hook::set_once();
+        gpui_kit::platform::web_init();
+        let fallback = CanvasFontFallback::EmojiAndCjk;
+        let platform = WebPlatform::new_with_backend_and_font_fallback(false, WebBackendPreference::Auto, fallback);
+        let app = gpui_kit::Application::with_platform(std::rc::Rc::new(platform)).with_assets(super::Icons);
+        APP.with(|slot| *slot.borrow_mut() = Some(app.run_embedded(super::launch)));
+    }
+}
