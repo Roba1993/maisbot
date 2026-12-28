@@ -13,6 +13,7 @@ pub enum Event {
 pub const WEB: bool = cfg!(target_family = "wasm");
 
 /// How far the app is with getting its key.
+#[cfg_attr(target_family = "wasm", expect(dead_code, reason = "browsers log in with a passkey"))]
 pub enum Paired {
     Code(String),
     Key(String),
