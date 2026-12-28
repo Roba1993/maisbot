@@ -1,0 +1,130 @@
+//! Runs the turns of all sessions: one at a time per session, independent of any client.
+use std::{sync::Arc, time::Duration};
+
+use anyhow::{Context, Result};
+use robos_protocol::{AgentEvent, Entry, ToBridge, Turn};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::{Hub, db::TurnRow, random_code, runner_link::Link};
+
+/// A cancelled command gets 2 s to end; only then the files are final.
+const COMMANDS_END: Duration = Duration::from_secs(3);
+
+/// Starts the next waiting turn of the session unless one is running.
+pub fn start(hub: &Arc<Hub>, session: &str) -> Result<()> {
+    let mut state = hub.state.lock().unwrap();
+    if state.working.contains_key(session) {
+        return Ok(());
+    }
+    if let Some(turn) = hub.db.start_next(session)? {
+        let (stop, stopped) = oneshot::channel();
+        state.working.insert(session.into(), stop);
+        tokio::spawn(run(hub.clone(), turn, stopped));
+    }
+    Ok(())
+}
+
+pub fn stop(hub: &Hub, session: &str) {
+    // The entry stays until the turn has cleaned up, so the next one cannot overlap.
+    if let Some(stop) = hub.state.lock().unwrap().working.get_mut(session) {
+        std::mem::replace(stop, oneshot::channel().0).send(()).ok();
+    }
+}
+
+async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
+    let end = tokio::select! {
+        result = work(&hub, &turn) => result.unwrap_or_else(|error| Entry::Failed { error: format!("{error:#}") }),
+        _ = stopped => Entry::Stopped,
+    };
+    // The answer is safe before anything else can go wrong.
+    if let Err(error) = hub.db.end_turn(&turn.session, turn.id, &end) {
+        tracing::error!(turn = turn.id, "could not store the end of the turn: {error:#}");
+    }
+    if !matches!(end, Entry::Done { .. }) {
+        tokio::time::sleep(COMMANDS_END).await;
+    }
+    let link = hub.runner.borrow().clone();
+    if let Some(link) = link
+        && *link.ready(&turn.session).lock().await
+    {
+        save(&hub, &link, &turn.session, Some(turn.id)).await;
+    }
+    hub.state.lock().unwrap().working.remove(&turn.session);
+    if let Err(error) = start(&hub, &turn.session) {
+        tracing::error!(session = turn.session, "could not start the next turn: {error:#}");
+    }
+}
+
+/// Files that cannot be stored are no reason to stop working, but the user must know.
+async fn save(hub: &Hub, link: &Arc<Link>, session: &str, turn: Option<i64>) {
+    if let Err(error) = hub.save_files(link, session, turn).await {
+        tracing::warn!(session, "files not stored: {error:#}");
+        let text = format!("the files could not be stored: {error:#}");
+        hub.db.append(session, turn, &Entry::Note { text }).ok();
+    }
+}
+
+/// What a turn holds while it runs. Dropping it takes the agent's access to the VM away.
+struct Access<'a> {
+    hub: &'a Hub,
+    turn: i64,
+    token: String,
+    bridge: mpsc::UnboundedSender<ToBridge>,
+}
+
+impl Drop for Access<'_> {
+    fn drop(&mut self) {
+        let mut state = self.hub.state.lock().unwrap();
+        state.tokens.remove(&self.token);
+        state.turns.remove(&self.turn);
+        // For a finished turn this does nothing.
+        self.bridge.send(ToBridge::Cancel { turn: self.turn }).ok();
+    }
+}
+
+async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
+    let record = |entry: Entry| hub.db.append(&turn.session, Some(turn.id), &entry);
+    if hub.runner.borrow().is_none() {
+        record(Entry::Waiting { reason: "no device is connected".into() })?;
+    }
+    let link = hub.machine(&turn.session, true).await?;
+    // Changes that are not stored yet, for example of a turn that was cut off, get their own state.
+    save(hub, &link, &turn.session, None).await;
+    if hub.bridge.borrow().is_none() {
+        record(Entry::Waiting { reason: "the agents are starting".into() })?;
+    }
+    let bridge = hub.bridge.subscribe().wait_for(Option::is_some).await?.clone().context("no agents")?;
+
+    let token = random_code();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    {
+        let mut state = hub.state.lock().unwrap();
+        state.turns.insert(turn.id, tx);
+        state.tokens.insert(token.clone(), (turn.session.clone(), watch::Sender::new(())));
+    }
+    let _access = Access { hub, turn: turn.id, token: token.clone(), bridge: bridge.clone() };
+    let message = Turn {
+        id: turn.id,
+        session: turn.session.clone(),
+        token,
+        agent: turn.agent,
+        model: turn.model.clone(),
+        thread: hub.db.thread(&turn.session, turn.agent)?,
+        prompt: turn.prompt.clone(),
+    };
+    if bridge.send(ToBridge::Turn(message)).is_err() {
+        return Ok(Entry::Interrupted);
+    }
+    while let Some(event) = events.recv().await {
+        match event {
+            AgentEvent::Thread { id } => hub.db.set_thread(&turn.session, turn.agent, Some(&id))?,
+            AgentEvent::ThreadLost => hub.db.set_thread(&turn.session, turn.agent, None)?,
+            AgentEvent::Text { text } => drop(record(Entry::Text { text })?),
+            AgentEvent::Tool { name, detail } => drop(record(Entry::Tool { name, detail })?),
+            AgentEvent::Done { usage } => return Ok(Entry::Done { usage }),
+            AgentEvent::Failed { error } => return Ok(Entry::Failed { error }),
+        }
+    }
+    // The agents went away in the middle of the turn.
+    Ok(Entry::Interrupted)
+}

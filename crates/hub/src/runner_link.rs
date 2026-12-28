@@ -10,7 +10,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FromRunner, ToRunner};
 use serde_bytes::ByteBuf;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::{mpsc, oneshot},
+};
 
 /// Unread output of one command, in messages of up to 32 KiB.
 const OUTPUT_QUEUE: usize = 1024;
@@ -20,6 +23,8 @@ pub struct Link {
     to: mpsc::Sender<ToRunner>,
     next: AtomicU32,
     waiting: Mutex<Waiting>,
+    /// Sessions whose VM was prepared over this connection.
+    ready: Mutex<HashMap<String, Arc<tokio::sync::Mutex<bool>>>>,
 }
 
 #[derive(Default)]
@@ -31,7 +36,15 @@ struct Waiting {
 
 impl Link {
     pub fn new(device: String, to: mpsc::Sender<ToRunner>) -> Arc<Self> {
-        Arc::new(Self { device, to, next: AtomicU32::new(1), waiting: Default::default() })
+        Arc::new(Self { device, to, next: AtomicU32::new(1), waiting: Default::default(), ready: Default::default() })
+    }
+
+    pub fn ready(&self, session: &str) -> Arc<tokio::sync::Mutex<bool>> {
+        self.ready.lock().unwrap().entry(session.into()).or_default().clone()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.waiting.lock().unwrap().closed
     }
 
     pub async fn ensure_vm(&self, session: &str) -> Result<()> {
@@ -110,14 +123,26 @@ impl Exec {
         Input { to: self.link.to.clone(), stream: self.stream }
     }
 
+    /// Sends all input at once.
+    pub async fn feed(&self, stdin: impl AsyncRead + Unpin) -> Result<()> {
+        Self::feed_to(self.input(), stdin).await
+    }
+
+    async fn feed_to(input: Input, mut stdin: impl AsyncRead + Unpin) -> Result<()> {
+        let mut buffer = vec![0; CHUNK];
+        loop {
+            match stdin.read(&mut buffer).await? {
+                0 => return input.send(ExecInput::End).await,
+                n => input.send(ExecInput::Data(ByteBuf::from(&buffer[..n]))).await?,
+            }
+        }
+    }
+
     /// Feeds `stdin`, then collects at most `limit` bytes of output.
-    pub async fn collect(mut self, stdin: Vec<u8>, limit: usize) -> Result<ExecResult> {
+    pub async fn collect(mut self, stdin: impl AsyncRead + Unpin, limit: usize) -> Result<ExecResult> {
         let input = self.input();
         let feed = async {
-            for chunk in stdin.chunks(CHUNK) {
-                input.send(ExecInput::Data(ByteBuf::from(chunk))).await?;
-            }
-            input.send(ExecInput::End).await?;
+            Self::feed_to(input, stdin).await?;
             // Only the output side decides when the command is over.
             std::future::pending::<Result<()>>().await
         };

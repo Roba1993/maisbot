@@ -5,31 +5,27 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::Path,
     process::{Command, Stdio, exit},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{Agent, AgentEvent, ExecRequest, ExecResult, ExecSpec, TurnRequest, decode, encode};
+use robos_protocol::{
+    Agent, Entry, ExecRequest, ExecResult, ExecSpec, Record, SessionInfo, TurnRequest, TurnStarted, decode, encode,
+};
 use serde_bytes::ByteBuf;
 
 const HELP: &str = "robos status
+robos sessions                                        list all sessions
 robos import <session> <folder>                       copy a folder into the session's VM
-robos turn <session> claude|codex [--model M] <text>  give the agent a task
-robos diff <session>                                  show all changes since the import
+robos turn <session> claude|codex [--model M] <text>  give the agent a task and watch it
+robos log <session> [--follow]                        show the stored history
+robos stop <session>                                  stop the current and all waiting tasks
+robos diff <session>                                  show all stored changes since the import
 robos exec <session> <command> [arguments]            run a command in the VM
 robos latency <session>                               measure hub to VM and back
 
-Set ROBOS_HUB (for example http://synology:8470) and ROBOS_TOKEN (the device code).";
-
-const IMPORT: &str = r#"set -e
-[ -z "$(ls -A)" ] || { echo "the session already holds files" >&2; exit 1; }
-tar -xzf - --no-same-owner
-git init -q
-git add -A
-git commit -q --allow-empty -m Import
-git tag robos-import"#;
-
-/// `git add -N` lets new files show up without staging their content.
-const DIFF: &str = "git add -AN && git diff robos-import";
+A task goes on if this program ends. Set ROBOS_HUB (for example http://synology:8470) and
+ROBOS_TOKEN (the device code).";
 
 struct Hub {
     url: String,
@@ -106,6 +102,48 @@ fn show(result: ExecResult) -> Result<()> {
     Ok(())
 }
 
+fn print(record: &Record) {
+    match &record.entry {
+        Entry::User { agent, text } => println!("[{}] to {agent:?}: {text}\n", record.seq),
+        Entry::Text { text } => println!("{text}\n"),
+        Entry::Tool { name, detail } => println!("  > {name} {detail}"),
+        Entry::Waiting { reason } => println!("[waiting] {reason}"),
+        Entry::Saved { number, files } => println!("[saved] state {number}, {files} files changed"),
+        Entry::Note { text } => println!("[note] {text}"),
+        Entry::Done { usage } => println!("[done] {usage}"),
+        Entry::Failed { error } => println!("[failed] {error}"),
+        Entry::Stopped => println!("[stopped]"),
+        Entry::Interrupted => println!("[interrupted] the hub or the agents were restarted; send a message to go on"),
+    }
+}
+
+/// Prints what comes after `after`, until `done` says so. Finds its place again if the hub restarts.
+fn follow(hub: &Hub, session: &str, mut after: i64, done: impl Fn(&Record) -> bool) -> Result<Entry> {
+    let mut failures = 0;
+    loop {
+        if let Ok(answer) = hub.send(&format!("/api/events/{session}?follow=true&after={after}"), None) {
+            failures = 0;
+            for line in BufReader::new(answer).lines() {
+                let Ok(line) = line else { break };
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(record) = serde_json::from_str::<Record>(&line) else { break };
+                after = record.seq;
+                print(&record);
+                if done(&record) {
+                    return Ok(record.entry);
+                }
+            }
+        }
+        failures += 1;
+        if failures > 30 {
+            bail!("the hub is gone; the task may still run, see: robos log {session}");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 fn turn(hub: &Hub, session: &str, agent: &str, rest: &[String]) -> Result<()> {
     let agent = match agent {
         "claude" => Agent::Claude,
@@ -121,19 +159,22 @@ fn turn(hub: &Hub, session: &str, agent: &str, rest: &[String]) -> Result<()> {
     }
     let request = TurnRequest { session: session.into(), agent, model, prompt: words.join(" ") };
     let answer = hub.send("/api/turn", Some(("application/json", serde_json::to_vec(&request)?)))?;
-    for line in BufReader::new(answer).lines() {
-        match serde_json::from_str(&line?)? {
-            AgentEvent::Thread { .. } => {}
-            AgentEvent::Text { text } => println!("{text}\n"),
-            AgentEvent::Tool { name, detail } => println!("  > {name} {detail}"),
-            AgentEvent::Done { usage } => {
-                println!("[done] {usage}");
-                return Ok(());
-            }
-            AgentEvent::Failed { error } => bail!("the agent failed: {error}"),
-        }
+    let started: TurnStarted = serde_json::from_reader(answer)?;
+    let end = follow(hub, session, started.seq, |record| record.turn == Some(started.turn) && record.entry.is_end())?;
+    if !matches!(end, Entry::Done { .. }) {
+        exit(1);
     }
-    bail!("the connection ended before the agent was done")
+    Ok(())
+}
+
+fn log(hub: &Hub, session: &str) -> Result<i64> {
+    let mut last = 0;
+    for line in BufReader::new(hub.send(&format!("/api/events/{session}"), None)?).lines() {
+        let record: Record = serde_json::from_str(&line?)?;
+        print(&record);
+        last = record.seq;
+    }
+    Ok(last)
 }
 
 fn main() -> Result<()> {
@@ -153,9 +194,29 @@ fn main() -> Result<()> {
             println!();
             Ok(())
         }
-        ["import", session, folder] => show(hub.exec(session, ExecSpec::sh(IMPORT, []), pack(Path::new(folder))?)?),
+        ["sessions"] => {
+            for info in serde_json::from_reader::<_, Vec<SessionInfo>>(hub.send("/api/sessions", None)?)? {
+                let state = if info.working { "working" } else { "idle" };
+                let saved = info.saved.map_or("no files".into(), |number| format!("state {number}"));
+                println!("{}: {state}, {} tasks, {} waiting, {saved}", info.session, info.turns, info.waiting);
+            }
+            Ok(())
+        }
+        ["import", session, folder] => {
+            hub.send(&format!("/api/import/{session}"), Some(("application/gzip", pack(Path::new(folder))?)))?;
+            Ok(())
+        }
+        ["log", session] => log(&hub, session).map(drop),
+        ["log", session, "--follow"] => {
+            let last = log(&hub, session)?;
+            follow(&hub, session, last, |_| false).map(drop)
+        }
+        ["stop", session] => hub.send(&format!("/api/stop/{session}"), Some(("application/json", Vec::new()))).map(drop),
         ["turn", session, agent, ..] => turn(&hub, session, agent, &args[3..]),
-        ["diff", session] => show(hub.exec(session, ExecSpec::sh(DIFF, []), Vec::new())?),
+        ["diff", session] => {
+            std::io::copy(&mut hub.send(&format!("/api/diff/{session}"), None)?, &mut std::io::stdout())?;
+            Ok(())
+        }
         ["exec", session, _, ..] => show(hub.exec(session, ExecSpec::new(args[2..].to_vec()), Vec::new())?),
         ["latency", session] => {
             let mut times: Vec<f64> = serde_json::from_reader(hub.send(&format!("/api/latency/{session}"), None)?)?;

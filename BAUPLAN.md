@@ -195,7 +195,15 @@ Bis Meilenstein 3 fertig ist, läuft robos nur im Heimnetz, nur mit Testprojekte
 - Ein kleinster Aufruf vom Hub in die VM und zurück dauert im Mittel 18 bis 20 ms, ohne Heimnetz dazwischen.
 - Codex bekommt standardmäßig die verbundenen Apps des ChatGPT-Kontos. robos schaltet sie, Plugins, Browser und Websuche ab. Bei jedem Codex-Update die Werkzeugliste neu prüfen.
 - Codex behält eine VM-Verbindung unter ihrer Kennung. Deshalb bekommt jede Runde eine neue Kennung.
-- Chat-Kennungen liegen noch im Arbeitsspeicher des Hubs und sind nach seinem Neustart weg. Das löst Meilenstein 2.
+
+**Stand Meilenstein 2 (2026-12-28):** Verlauf, Sessions und Dateistände liegen dauerhaft im Hub (`data/hub/robos.db`, `data/hub/files`).
+
+- Eine Aufgabe läuft weiter, auch wenn der Client weg ist. Weitere Nachrichten an dieselbe Session warten, bis sie an der Reihe sind.
+- Mit beiden KIs geprüft: Hub, Agenten, Runner und VM mitten in der Arbeit beendet, VM ganz gelöscht, Aufgabe gestoppt. Abgeschlossene Antworten, Chat und gesicherte Dateien blieben erhalten.
+- Wird der Hub oder der Agentenbereich beendet, gilt die laufende Aufgabe als unterbrochen und wird nicht von selbst wiederholt. Wartende Nachrichten starten danach von selbst.
+- Fällt nur der Runner oder die VM kurz aus, arbeitet die KI nach bis zu 60 Sekunden Wartezeit weiter. Der gerade laufende Befehl schlägt fehl.
+- Nach jeder Aufgabe sichert der Hub alle Dateien samt Branches und Tags. Nicht gesichert werden Dateien aus `.gitignore` und Git-Repos innerhalb des Projekts, Letztere werden im Verlauf genannt.
+- Noch nicht umgesetzt: Projekte als eigene Ebene über den Sessions (kommt mit der Oberfläche), Aufräumen alter Stände, Grenze für gleichzeitige Agenten (Meilenstein 7).
 
 ## 11. Größte Risiken
 

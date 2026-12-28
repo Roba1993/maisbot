@@ -21,14 +21,29 @@ pub struct Settings {
 }
 
 pub struct Events {
-    session: String,
+    turn: i64,
     to: mpsc::UnboundedSender<FromBridge>,
 }
 
 impl Events {
     fn send(&self, event: AgentEvent) {
-        self.to.send(FromBridge { session: self.session.clone(), event }).ok();
+        self.to.send(FromBridge { turn: self.turn, event }).ok();
     }
+
+    fn fail(&self, error: String) {
+        if is_thread_lost(&error) {
+            self.send(AgentEvent::ThreadLost);
+            let error = "the agent no longer has this chat; the next message starts a new one, the files are unchanged";
+            self.send(AgentEvent::Failed { error: error.into() });
+        } else {
+            self.send(AgentEvent::Failed { error });
+        }
+    }
+}
+
+/// What Claude Code and Codex say when they no longer have a chat.
+fn is_thread_lost(error: &str) -> bool {
+    error.contains("No conversation found with session ID") || error.contains("no rollout found for thread")
 }
 
 /// First line, at most 160 characters.
@@ -47,7 +62,7 @@ async fn run(settings: Settings, codex: Arc<codex::Codex>, turn: Turn, events: E
         Agent::Codex => codex.turn(&turn, &events).await,
     };
     if let Err(error) = result {
-        events.send(AgentEvent::Failed { error: format!("{error:#}") });
+        events.fail(format!("{error:#}"));
     }
 }
 
@@ -66,13 +81,12 @@ async fn serve(settings: &Settings, codex: &Arc<codex::Codex>) -> Result<()> {
             Some(_) = tasks.join_next() => {}
             message = rx.next::<ToBridge>() => match message?.context("the hub closed the connection")? {
                 ToBridge::Turn(turn) => {
-                    let events = Events { session: turn.session.clone(), to: to.clone() };
-                    let session = turn.session.clone();
-                    let task = tasks.spawn(run(settings.clone(), codex.clone(), turn, events));
-                    running.insert(session, task);
+                    let (id, events) = (turn.id, Events { turn: turn.id, to: to.clone() });
+                    running.insert(id, tasks.spawn(run(settings.clone(), codex.clone(), turn, events)));
+                    running.retain(|_, task| !task.is_finished());
                 }
-                ToBridge::Cancel { session } => {
-                    if let Some(task) = running.remove(&session) {
+                ToBridge::Cancel { turn } => {
+                    if let Some(task) = running.remove(&turn) {
                         task.abort();
                     }
                 }

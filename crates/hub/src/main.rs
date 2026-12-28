@@ -1,8 +1,11 @@
 //! The central server: connects clients, the agent bridge and runners.
+mod db;
+mod files;
 mod runner_link;
+mod turns;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     env, fs,
     io::Write,
@@ -17,7 +20,7 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::{
-        DefaultBodyLimit, Json, Path as UrlPath, Request, State, WebSocketUpgrade,
+        DefaultBodyLimit, Json, Path as UrlPath, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{StatusCode, header::AUTHORIZATION},
@@ -27,38 +30,44 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt, stream};
 use robos_protocol::{
-    Agent, AgentEvent, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner, Local, LocalHello, ToBridge,
-    ToRunner, Turn, TurnRequest, VERSION, decode, encode,
+    AgentEvent, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner, Local, LocalHello, SessionInfo,
+    ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
 };
+use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, UnixListener, UnixStream},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::{interval, timeout},
 };
 
+use db::{Db, Snapshot};
+use files::{Files, Saved};
 use runner_link::Link;
 
 const OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
 const BODY_LIMIT: usize = 256 * 1024 * 1024;
 const PING: Duration = Duration::from_secs(20);
+/// How long a command of a running turn waits for a device that just went away.
+const RUNNER_BACK: Duration = Duration::from_secs(60);
 
-#[derive(Default)]
 struct Hub {
     code: String,
+    db: Db,
+    files: Files,
+    runner: watch::Sender<Option<Arc<Link>>>,
+    bridge: watch::Sender<Option<mpsc::UnboundedSender<ToBridge>>>,
     state: Mutex<HubState>,
 }
 
 #[derive(Default)]
 struct HubState {
-    runner: Option<Arc<Link>>,
-    bridge: Option<mpsc::UnboundedSender<ToBridge>>,
-    /// Turns in progress by session.
-    turns: HashMap<String, mpsc::UnboundedSender<AgentEvent>>,
+    /// Sessions that run a turn; sending or dropping ends it.
+    working: HashMap<String, oneshot::Sender<()>>,
+    /// Where the events of the agents go, by turn.
+    turns: HashMap<i64, mpsc::UnboundedSender<AgentEvent>>,
     /// Tokens of turns in progress. Removing one ends all commands opened with it.
     tokens: HashMap<String, (String, watch::Sender<()>)>,
-    /// The agents' own chat ids. Kept in memory until milestone 2.
-    threads: HashMap<(String, Agent), String>,
 }
 
 struct ApiError(StatusCode, String);
@@ -113,8 +122,71 @@ fn device_code(data: &Path) -> Result<String> {
 }
 
 impl Hub {
-    fn runner(&self) -> Result<Arc<Link>> {
-        self.state.lock().unwrap().runner.clone().context("no runner is connected")
+    fn new(code: String, db: Db, files: Files) -> Arc<Self> {
+        Arc::new(Self {
+            code,
+            db,
+            files,
+            runner: watch::Sender::new(None),
+            bridge: watch::Sender::new(None),
+            state: Default::default(),
+        })
+    }
+
+    /// The device with the session's VM running and its files in place. Waits until one is connected.
+    async fn machine(&self, session: &str, wake: bool) -> Result<Arc<Link>> {
+        loop {
+            let link = self.runner.subscribe().wait_for(Option::is_some).await?.clone().context("no device")?;
+            let ready = link.ready(session);
+            let mut ready = ready.lock().await;
+            if *ready && !wake {
+                return Ok(link);
+            }
+            let prepare = async {
+                link.ensure_vm(session).await?;
+                if let Some(snapshot) = self.db.last_snapshot(session)?
+                    && self.files.restore(&link, session, &snapshot).await?
+                {
+                    let text = format!("the files were restored from state {} into a new VM", snapshot.number);
+                    self.db.append(session, None, &Entry::Note { text })?;
+                }
+                anyhow::Ok(())
+            };
+            match prepare.await {
+                Ok(()) => {
+                    *ready = true;
+                    return Ok(link.clone());
+                }
+                // The device went away meanwhile; wait for it again.
+                Err(_) if link.is_closed() => tokio::time::sleep(Duration::from_millis(200)).await,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// For requests that should fail rather than wait for a device.
+    async fn machine_now(&self, session: &str) -> Result<Arc<Link>> {
+        if self.runner.borrow().is_none() {
+            bail!("no device is connected");
+        }
+        timeout(RUNNER_BACK, self.machine(session, true)).await.context("the device does not answer")?
+    }
+
+    /// Stores the files of the session if they changed since the last time.
+    async fn save_files(&self, link: &Arc<Link>, session: &str, turn: Option<i64>) -> Result<()> {
+        let last = self.db.last_snapshot(session)?;
+        let Some(Saved { snapshot, files, skipped }) = self.files.save(link, session, last.as_ref()).await? else {
+            return Ok(());
+        };
+        let state = |s: &Snapshot| (s.commit.clone(), s.head.clone(), s.branch.clone());
+        if last.as_ref().map(state) != Some(state(&snapshot)) {
+            self.db.add_snapshot(session, turn, &snapshot, files)?;
+            if !skipped.is_empty() {
+                let text = format!("not stored, because they are Git repositories of their own: {}", skipped.join(", "));
+                self.db.append(session, turn, &Entry::Note { text })?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -147,7 +219,7 @@ async fn serve_runner(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
     let (to, mut outgoing) = mpsc::channel(64);
     let link = Link::new(device, to);
     tracing::info!(device = link.device, "runner connected");
-    if let Some(old) = hub.state.lock().unwrap().runner.replace(link.clone()) {
+    if let Some(old) = hub.runner.send_replace(Some(link.clone())) {
         old.close();
     }
 
@@ -174,10 +246,13 @@ async fn serve_runner(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
     };
     let result: Result<()> = tokio::select! { r = write => r, r = read => r };
     link.close();
-    let mut state = hub.state.lock().unwrap();
-    if state.runner.as_ref().is_some_and(|current| Arc::ptr_eq(current, &link)) {
-        state.runner = None;
-    }
+    hub.runner.send_if_modified(|current| {
+        let ours = current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &link));
+        if ours {
+            *current = None;
+        }
+        ours
+    });
     result
 }
 
@@ -208,14 +283,14 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                 bail!("bridge speaks protocol {version}, hub {VERSION}");
             }
             let (to, mut outgoing) = mpsc::unbounded_channel();
-            hub.state.lock().unwrap().bridge = Some(to.clone());
+            hub.bridge.send_replace(Some(to.clone()));
             tracing::info!("agent bridge connected");
             let result: Result<()> = loop {
                 tokio::select! {
                     Some(message) = outgoing.recv() => if let Err(error) = tx.send(&message).await { break Err(error) },
                     message = rx.next::<FromBridge>() => match message {
-                        Ok(Some(FromBridge { session, event })) => {
-                            if let Some(turn) = hub.state.lock().unwrap().turns.get(&session) {
+                        Ok(Some(FromBridge { turn, event })) => {
+                            if let Some(turn) = hub.state.lock().unwrap().turns.get(&turn) {
                                 turn.send(event).ok();
                             }
                         }
@@ -224,11 +299,16 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                     }
                 }
             };
-            let mut state = hub.state.lock().unwrap();
-            if state.bridge.as_ref().is_some_and(|current| current.same_channel(&to)) {
-                state.bridge = None;
-                // Dropping the senders ends all waiting turns.
-                state.turns.clear();
+            let ours = hub.bridge.send_if_modified(|current| {
+                let ours = current.as_ref().is_some_and(|c| c.same_channel(&to));
+                if ours {
+                    *current = None;
+                }
+                ours
+            });
+            if ours {
+                // Dropping the senders ends all turns in progress.
+                hub.state.lock().unwrap().turns.clear();
             }
             tracing::warn!("agent bridge disconnected");
             result
@@ -238,12 +318,16 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
             let Some((session, mut alive)) = grant else {
                 return tx.send(&ExecOutput::Failed("this turn is over".into())).await;
             };
-            let mut exec = match hub.runner() {
-                Ok(link) => match link.open(&session, spec).await {
+            let open = async {
+                let link = timeout(RUNNER_BACK, hub.machine(&session, false)).await.context("the device is not connected")??;
+                link.open(&session, spec).await
+            };
+            let mut exec = tokio::select! {
+                exec = open => match exec {
                     Ok(exec) => exec,
                     Err(error) => return tx.send(&ExecOutput::Failed(format!("{error:#}"))).await,
                 },
-                Err(error) => return tx.send(&ExecOutput::Failed(format!("{error:#}"))).await,
+                _ = alive.changed() => return Ok(()),
             };
             let input = exec.input();
             let feed = async {
@@ -268,108 +352,130 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
     }
 }
 
-/// Reserves the session for one turn; cleans up however the turn ends.
-struct ActiveTurn {
-    hub: Arc<Hub>,
-    session: String,
-    agent: Agent,
-    token: String,
-    finished: bool,
-}
-
-impl Drop for ActiveTurn {
-    fn drop(&mut self) {
-        let mut state = self.hub.state.lock().unwrap();
-        state.tokens.remove(&self.token);
-        state.turns.remove(&self.session);
-        if !self.finished
-            && let Some(bridge) = &state.bridge
-        {
-            bridge.send(ToBridge::Cancel { session: self.session.clone() }).ok();
-        }
-    }
-}
-
-/// Runs one turn. The turn ends when the client disconnects.
-async fn turn(State(hub): State<Arc<Hub>>, Json(request): Json<TurnRequest>) -> Result<Response, ApiError> {
+/// Stores the message and starts its turn, or queues it behind the current one.
+async fn turn(State(hub): State<Arc<Hub>>, Json(request): Json<TurnRequest>) -> Result<Json<TurnStarted>, ApiError> {
     check_session(&request.session)?;
     request.model.as_deref().map_or(Ok(()), check_model)?;
-    let (events_tx, events) = mpsc::unbounded_channel();
-    let active = {
-        let mut state = hub.state.lock().unwrap();
-        if state.turns.contains_key(&request.session) {
-            return Err(ApiError(StatusCode::CONFLICT, "this session is already working".into()));
-        }
-        state.turns.insert(request.session.clone(), events_tx);
-        let token = random_code();
-        state.tokens.insert(token.clone(), (request.session.clone(), watch::Sender::new(())));
-        ActiveTurn { hub: hub.clone(), session: request.session.clone(), agent: request.agent, token, finished: false }
-    };
-    hub.runner()?.ensure_vm(&request.session).await?;
-    {
-        let state = hub.state.lock().unwrap();
-        let bridge = state.bridge.as_ref().context("the agent bridge is not connected")?;
-        bridge
-            .send(ToBridge::Turn(Turn {
-                thread: state.threads.get(&(request.session.clone(), request.agent)).cloned(),
-                token: active.token.clone(),
-                session: request.session,
-                agent: request.agent,
-                model: request.model,
-                prompt: request.prompt,
-            }))
-            .context("the agent bridge is gone")?;
-    }
-    let lines = stream::unfold((active, events), async |(mut active, mut events)| {
-        if active.finished {
-            return None;
-        }
-        let event = events.recv().await.unwrap_or_else(|| AgentEvent::Failed { error: "the agent bridge stopped".into() });
-        match &event {
-            AgentEvent::Thread { id } => {
-                let key = (active.session.clone(), active.agent);
-                active.hub.state.lock().unwrap().threads.insert(key, id.clone());
+    let (turn, seq) = hub.db.queue_turn(&request.session, request.agent, request.model.as_deref(), &request.prompt)?;
+    turns::start(&hub, &request.session)?;
+    Ok(Json(TurnStarted { turn, seq }))
+}
+
+/// Stops the current turn and everything that waits behind it.
+async fn stop(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) -> Result<StatusCode, ApiError> {
+    check_session(&session)?;
+    hub.db.stop_waiting(&session)?;
+    turns::stop(&hub, &session);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    after: i64,
+    #[serde(default)]
+    follow: bool,
+}
+
+/// The history from a number on, one JSON record per line. With `follow` it goes on with new ones.
+async fn events(
+    State(hub): State<Arc<Hub>>,
+    UrlPath(session): UrlPath<String>,
+    Query(query): Query<EventsQuery>,
+) -> Result<Response, ApiError> {
+    check_session(&session)?;
+    let latest = hub.db.latest.subscribe();
+    let start = (query.after, latest, VecDeque::new());
+    let lines = stream::unfold(start, move |(mut after, mut latest, mut page)| {
+        let (hub, session) = (hub.clone(), session.clone());
+        async move {
+            loop {
+                if let Some(record) = page.pop_front() {
+                    let mut line = serde_json::to_string(&record).expect("records always serialize");
+                    line.push('\n');
+                    return Some((Ok::<_, Infallible>(line), (after, latest, page)));
+                }
+                latest.borrow_and_update();
+                match hub.db.events(&session, after, 200) {
+                    Ok(records) => page = records.into(),
+                    Err(error) => {
+                        tracing::error!("history: {error:#}");
+                        return None;
+                    }
+                }
+                if let Some(record) = page.back() {
+                    after = record.seq;
+                } else if !query.follow {
+                    return None;
+                } else if timeout(PING, latest.changed()).await.is_err() {
+                    // An empty line shows both sides that the connection still stands.
+                    return Some((Ok("\n".into()), (after, latest, page)));
+                }
             }
-            AgentEvent::Done { .. } | AgentEvent::Failed { .. } => active.finished = true,
-            _ => {}
         }
-        let mut line = serde_json::to_string(&event).expect("events always serialize");
-        line.push('\n');
-        Some((Ok::<_, Infallible>(line), (active, events)))
     });
     Ok(([("content-type", "application/x-ndjson")], Body::from_stream(lines)).into_response())
+}
+
+async fn sessions(State(hub): State<Arc<Hub>>) -> Result<Json<Vec<SessionInfo>>, ApiError> {
+    Ok(Json(hub.db.sessions()?))
+}
+
+/// All changes since the first stored state, from the hub's own copy. Works without the device.
+async fn diff(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) -> Result<Vec<u8>, ApiError> {
+    check_session(&session)?;
+    match (hub.db.first_snapshot(&session)?, hub.db.last_snapshot(&session)?) {
+        (Some(first), Some(last)) => Ok(hub.files.diff(&session, &first, &last).await?),
+        _ => Err(ApiError(StatusCode::NOT_FOUND, "no files are stored for this session".into())),
+    }
+}
+
+const IMPORT: &str = r#"set -e
+[ -z "$(ls -A)" ] || { echo "the session already holds files" >&2; exit 1; }
+tar -xzf - --no-same-owner
+git init -q
+git add -A
+git commit -q --allow-empty -m Import"#;
+
+/// Unpacks a `tar.gz` into the empty project folder of the session.
+async fn import(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>, body: Bytes) -> Result<StatusCode, ApiError> {
+    check_session(&session)?;
+    let link = hub.machine_now(&session).await?;
+    let result = link.open(&session, ExecSpec::sh(IMPORT, [])).await?.collect(&body[..], OUTPUT_LIMIT).await?;
+    if result.code != 0 {
+        return Err(bad_request(String::from_utf8_lossy(&result.stderr).trim()));
+    }
+    hub.save_files(&link, &session, None).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn exec(State(hub): State<Arc<Hub>>, body: Bytes) -> Result<Vec<u8>, ApiError> {
     let ExecRequest { session, spec, stdin } = decode(&body).map_err(|_| bad_request("unreadable request"))?;
     check_session(&session)?;
-    let link = hub.runner()?;
-    link.ensure_vm(&session).await?;
-    let result = link.open(&session, spec).await?.collect(stdin.into_vec(), OUTPUT_LIMIT).await?;
+    let link = hub.machine_now(&session).await?;
+    let result = link.open(&session, spec).await?.collect(&stdin[..], OUTPUT_LIMIT).await?;
     Ok(encode(&result))
 }
 
 /// Time for a minimal command from the hub to the VM and back, in milliseconds.
 async fn latency(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) -> Result<Json<Vec<f64>>, ApiError> {
     check_session(&session)?;
-    let link = hub.runner()?;
-    link.ensure_vm(&session).await?;
+    let link = hub.machine_now(&session).await?;
     let mut times = Vec::new();
     for _ in 0..30 {
         let start = Instant::now();
-        link.open(&session, ExecSpec::new(["true"])).await?.collect(Vec::new(), 1024).await?;
+        link.open(&session, ExecSpec::new(["true"])).await?.collect(&[][..], 1024).await?;
         times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
     Ok(Json(times))
 }
 
 async fn status(State(hub): State<Arc<Hub>>) -> Json<serde_json::Value> {
-    let state = hub.state.lock().unwrap();
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "runner": state.runner.as_ref().map(|r| &r.device),
-        "agents": state.bridge.is_some(),
-        "working": state.turns.keys().collect::<Vec<_>>(),
+        "runner": hub.runner.borrow().as_ref().map(|r| r.device.clone()),
+        "agents": hub.bridge.borrow().is_some(),
+        "working": hub.state.lock().unwrap().working.keys().collect::<Vec<_>>(),
     }))
 }
 
@@ -377,6 +483,11 @@ fn app(hub: Arc<Hub>) -> Router {
     Router::new()
         .route("/runner", get(runner_socket))
         .route("/api/turn", post(turn))
+        .route("/api/stop/{session}", post(stop))
+        .route("/api/events/{session}", get(events))
+        .route("/api/sessions", get(sessions))
+        .route("/api/diff/{session}", get(diff))
+        .route("/api/import/{session}", post(import))
         .route("/api/exec", post(exec))
         .route("/api/latency/{session}", get(latency))
         .route("/api/status", get(status))
@@ -399,7 +510,8 @@ async fn main() -> Result<()> {
     let data = PathBuf::from(env::var("ROBOS_DATA").context("set ROBOS_DATA to the hub's data folder")?);
     let socket = PathBuf::from(env::var("ROBOS_SOCKET").context("set ROBOS_SOCKET to the path of the local socket")?);
     let listen = env::var("ROBOS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8470".into());
-    let hub = Arc::new(Hub { code: device_code(&data)?, ..Default::default() });
+    let hub = Hub::new(device_code(&data)?, Db::open(&data.join("robos.db"))?, Files::new(&data.join("files"))?);
+    let waiting = hub.db.recover()?;
 
     // A socket left over from the last run would block the new one.
     if fs::symlink_metadata(&socket).is_ok() {
@@ -411,6 +523,9 @@ async fn main() -> Result<()> {
 
     let listener = TcpListener::bind(&listen).await?;
     tracing::info!("hub listens on {listen}");
+    for session in waiting {
+        turns::start(&hub, &session)?;
+    }
     tokio::select! {
         result = axum::serve(listener, app(hub)) => result?,
         () = stop_signal() => {}
@@ -423,7 +538,8 @@ mod tests {
     use super::*;
 
     async fn start() -> (String, Arc<Hub>) {
-        let hub = Arc::new(Hub { code: "c".repeat(64), ..Default::default() });
+        let folder = env::temp_dir().join(format!("robos-hub-{}", std::process::id()));
+        let hub = Hub::new("c".repeat(64), Db::memory(), Files::new(&folder).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         tokio::spawn(axum::serve(listener, app(hub.clone())).into_future());
@@ -440,22 +556,39 @@ mod tests {
         answer.lines().next().unwrap().into()
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn every_route_needs_the_device_code() {
         let (address, _hub) = start().await;
-        for path in ["/runner", "/api/status", "/api/latency/a", "/api/turn", "/api/exec"] {
+        for path in [
+            "/runner",
+            "/api/status",
+            "/api/sessions",
+            "/api/events/a",
+            "/api/diff/a",
+            "/api/latency/a",
+            "/api/turn",
+            "/api/exec",
+        ] {
             assert!(first_line(&address, path, "wrong").await.contains("401"), "{path}");
         }
         assert!(first_line(&address, "/api/status", &"c".repeat(64)).await.contains("200"));
     }
 
-    #[tokio::test]
-    async fn a_token_ends_with_its_turn() {
-        let hub = Arc::new(Hub::default());
-        let (alive, mut watching) = watch::channel(());
-        hub.state.lock().unwrap().tokens.insert("t".into(), ("a".into(), alive));
-        drop(ActiveTurn { hub: hub.clone(), session: "a".into(), agent: Agent::Claude, token: "t".into(), finished: true });
-        assert!(watching.changed().await.is_err());
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_turn_ends_its_token_and_frees_the_session() {
+        let (_, hub) = start().await;
+        hub.db.queue_turn("a", robos_protocol::Agent::Claude, None, "x").unwrap();
+        turns::start(&hub, "a").unwrap();
+        // No device is connected, so the turn waits visibly.
+        let entries = async || hub.db.events("a", 0, 10).unwrap().into_iter().map(|r| r.entry).collect::<Vec<_>>();
+        while entries().await.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(matches!(entries().await[1], Entry::Waiting { .. }));
+        turns::stop(&hub, "a");
+        while entries().await.last() != Some(&Entry::Stopped) || !hub.state.lock().unwrap().working.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(hub.state.lock().unwrap().tokens.is_empty());
     }
 

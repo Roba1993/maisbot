@@ -35,7 +35,7 @@ fn events(message: &Value) -> Vec<AgentEvent> {
                 .collect()
         }
         Some("result") => {
-            let text = message["result"].as_str().unwrap_or_default();
+            let text = message["result"].as_str().or(message["errors"][0].as_str()).unwrap_or_default();
             vec![if message["is_error"] == true || message["subtype"] != "success" {
                 let kind = message["subtype"].as_str().unwrap_or("error");
                 AgentEvent::Failed { error: if text.is_empty() { kind.into() } else { text.into() } }
@@ -98,7 +98,10 @@ pub async fn turn(settings: &Settings, turn: &Turn, send: &Events) -> Result<()>
         };
         for event in events(&message) {
             let last = matches!(event, AgentEvent::Done { .. } | AgentEvent::Failed { .. });
-            send.send(event);
+            match event {
+                AgentEvent::Failed { error } => send.fail(error),
+                event => send.send(event),
+            }
             if last {
                 // Give Claude a moment to store the chat before `child` is dropped.
                 tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await.ok();

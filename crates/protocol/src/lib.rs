@@ -8,7 +8,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -94,6 +94,7 @@ pub enum Agent {
 /// One message for an agent. `token` opens commands in this session's VM only, until the turn ends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
+    pub id: i64,
     pub session: String,
     pub token: String,
     pub agent: Agent,
@@ -106,11 +107,24 @@ pub struct Turn {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
-    Thread { id: String },
-    Text { text: String },
-    Tool { name: String, detail: String },
-    Done { usage: String },
-    Failed { error: String },
+    Thread {
+        id: String,
+    },
+    /// The agent no longer knows the chat; the next turn has to start a new one.
+    ThreadLost,
+    Text {
+        text: String,
+    },
+    Tool {
+        name: String,
+        detail: String,
+    },
+    Done {
+        usage: String,
+    },
+    Failed {
+        error: String,
+    },
 }
 
 /// Body of the hub's `/api/exec`, answered with `ExecResult`.
@@ -128,13 +142,86 @@ pub struct ExecResult {
     pub stderr: ByteBuf,
 }
 
-/// Body of the hub's `/api/turn`, answered with one JSON `AgentEvent` per line.
+/// Body of the hub's `/api/turn`, answered with `TurnStarted`. The turn runs without the client.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TurnRequest {
     pub session: String,
     pub agent: Agent,
     pub model: Option<String>,
     pub prompt: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TurnStarted {
+    pub turn: i64,
+    /// Number of the stored message; the turn's events follow after it.
+    pub seq: i64,
+}
+
+/// One line of a session's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Entry {
+    /// The user's message, stored before anything else happens.
+    User {
+        agent: Agent,
+        text: String,
+    },
+    /// The turn cannot start yet.
+    Waiting {
+        reason: String,
+    },
+    Text {
+        text: String,
+    },
+    Tool {
+        name: String,
+        detail: String,
+    },
+    /// The files of the session were stored in the hub.
+    Saved {
+        number: i64,
+        files: usize,
+    },
+    Note {
+        text: String,
+    },
+    Done {
+        usage: String,
+    },
+    Failed {
+        error: String,
+    },
+    Stopped,
+    /// Hub or agents went down during the turn.
+    Interrupted,
+}
+
+impl Entry {
+    /// Whether this entry ends its turn.
+    pub fn is_end(&self) -> bool {
+        matches!(self, Self::Done { .. } | Self::Failed { .. } | Self::Stopped | Self::Interrupted)
+    }
+}
+
+/// `seq` only grows, so a client continues after the last number it has seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub seq: i64,
+    pub turn: Option<i64>,
+    /// Milliseconds since 1970.
+    pub at: i64,
+    pub entry: Entry,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session: String,
+    pub waiting: i64,
+    pub working: bool,
+    pub turns: i64,
+    /// Number of the newest stored state of the files.
+    pub saved: Option<i64>,
 }
 
 /// First message on the hub's local socket; it decides what the connection is for.
@@ -153,12 +240,12 @@ pub enum LocalHello {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToBridge {
     Turn(Turn),
-    Cancel { session: String },
+    Cancel { turn: i64 },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FromBridge {
-    pub session: String,
+    pub turn: i64,
     pub event: AgentEvent,
 }
 
