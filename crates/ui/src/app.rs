@@ -12,8 +12,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use robos_api::{
-    API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, Login, NewProject, NewSession, Overview,
-    Reply, Role, ServerMessage, SessionInfo, TurnRequest,
+    API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, FolderPlace, Login, NewProject,
+    NewSession, Overview, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
 };
 
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
     chat::Chat,
     console::Console,
     files::Files,
+    folders::{Picker, Plan, last_name},
     platform::{self, Connection, Event, Settings},
     text::Language,
 };
@@ -51,6 +52,10 @@ enum Pending {
     Files { session: String },
     File { session: String, path: String },
     Preview,
+    Folders,
+    Folder { path: String },
+    FolderProject,
+    Apply { session: String },
     Nothing,
 }
 
@@ -81,6 +86,11 @@ pub struct Robos {
     pub files: Files,
     pub browser: Browser,
     pub console: Console,
+    /// Open while the folder for a new project is chosen.
+    pub picker: Option<Picker>,
+    /// Shown instead of the changes while they are written to the folder.
+    pub plan: Option<Plan>,
+    writing: bool,
     /// A diff is on its way, and whether the files changed again since.
     loading: Option<bool>,
     agent: Agent,
@@ -133,7 +143,9 @@ impl Robos {
             files: Files::default(),
             browser: Browser::new(window, cx),
             console: Console::new(cx),
-
+            picker: None,
+            plan: None,
+            writing: false,
             settings,
             language,
             send: None,
@@ -317,7 +329,44 @@ impl Robos {
                         None => self.error = Some(self.language.get("bad_address")),
                     }
                 }
-                (_, Err(error)) => self.error = Some(error.into()),
+                (Some(Pending::Folders), Ok(Reply::Folders(list))) => {
+                    if let Some(picker) = &mut self.picker {
+                        picker.list = Some(list);
+                    }
+                }
+                (Some(Pending::Folder { path }), Ok(Reply::Folder(info))) => {
+                    if let Some(picker) = &mut self.picker {
+                        let name = last_name(&path).to_owned();
+                        picker.name.update(cx, |state, cx| state.set_value(name, window, cx));
+                        (picker.busy, picker.chosen) = (false, Some((path, info)));
+                    }
+                }
+                (Some(Pending::FolderProject), Ok(Reply::Created(id))) => {
+                    self.picker = None;
+                    self.menu = true;
+                    self.project = Some(id);
+                    self.open_form(Form::Session, window, cx);
+                }
+                (Some(Pending::Apply { session }), result) => {
+                    self.writing = false;
+                    match result {
+                        Ok(Reply::Plan { plan, commit }) if self.shows(&session) => {
+                            self.plan = Some(Plan { plan, commit: Some(commit) });
+                        }
+                        Ok(Reply::Undone(plan)) if self.shows(&session) => self.plan = Some(Plan { plan, commit: None }),
+                        Err(error) => {
+                            self.plan = None;
+                            self.error = Some(error.into());
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                (_, Err(error)) => {
+                    if let Some(picker) = &mut self.picker {
+                        picker.busy = false;
+                    }
+                    self.error = Some(error.into());
+                }
                 _ => {}
             },
         }
@@ -378,10 +427,12 @@ impl Robos {
             self.chat = Some(Chat::new(session));
             self.changes.clear(cx);
             self.files = Files::default();
+            (self.plan, self.writing) = (None, false);
             self.follow();
         }
         self.error = None;
         self.menu = false;
+        self.picker = None;
         self.show_view(window, cx);
         cx.notify();
     }
@@ -392,7 +443,7 @@ impl Robos {
             return;
         }
         match (self.form.take(), self.project.clone()) {
-            (Some(Form::Project), _) => self.call(Call::CreateProject(NewProject { name }), Pending::OpenProject),
+            (Some(Form::Project), _) => self.call(Call::CreateProject(NewProject { name, folder: None }), Pending::OpenProject),
             (Some(Form::Session), Some(project)) => {
                 self.call(Call::CreateSession(NewSession { project, title: name, device: None }), Pending::OpenSession)
             }
@@ -566,7 +617,13 @@ impl Robos {
                             .label(format!("+ {}", text("new_project")))
                             .on_click(cx.listener(|this, _, window, cx| this.open_form(Form::Project, window, cx))),
                     )
-                    .children(project_form),
+                    .children(project_form)
+                    .child(
+                        Button::new("folder-project")
+                            .small()
+                            .label(format!("+ {}", text("project_from_folder")))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx))),
+                    ),
             )
             .child(self.hint(if online.is_empty() { text("no_device") } else { format!("● {online}").into() }, cx))
             .when(!self.overview.agents, |bar| bar.child(self.hint(text("agents_starting"), cx)))
@@ -576,6 +633,84 @@ impl Robos {
                     this.log_out(None, cx);
                 })),
             ))
+    }
+
+    pub fn browse_folders(&mut self, device: String, path: Option<String>, cx: &mut Context<Self>) {
+        if let Some(picker) = &mut self.picker {
+            (picker.device, picker.list) = (Some(device.clone()), None);
+            self.error = None;
+            self.call(Call::Folders { device, path }, Pending::Folders);
+            cx.notify();
+        }
+    }
+
+    pub fn scan_folder(&mut self, place: FolderPlace, cx: &mut Context<Self>) {
+        if let Some(picker) = &mut self.picker {
+            picker.busy = true;
+            self.error = None;
+            let path = place.path.clone();
+            self.call(Call::ScanFolder(place), Pending::Folder { path });
+            cx.notify();
+        }
+    }
+
+    pub fn create_from_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.picker else { return };
+        let (Some(device), Some((path, _))) = (picker.device.clone(), &picker.chosen) else { return };
+        let name = picker.name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let folder = Some(FolderPlace { device, path: path.clone() });
+        picker.busy = true;
+        self.error = None;
+        self.call(Call::CreateProject(NewProject { name, folder }), Pending::FolderProject);
+        cx.notify();
+    }
+
+    fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = Some(Picker::new(window, cx));
+        (self.menu, self.form, self.error) = (false, None, None);
+        let online: Vec<_> = self.overview.devices.iter().filter(|device| device.online).map(|d| d.id.clone()).collect();
+        if let [device] = &online[..] {
+            self.browse_folders(device.clone(), None, cx);
+        }
+        cx.notify();
+    }
+
+    /// Shows what happens in the folder; with the commit from there it is done.
+    pub fn apply(&mut self, commit: Option<String>, cx: &mut Context<Self>) {
+        self.change_folder(|session| Call::Apply { session, commit }, cx);
+    }
+
+    fn change_folder(&mut self, call: impl FnOnce(String) -> Call, cx: &mut Context<Self>) {
+        let Some(session) = self.chat.as_ref().map(|chat| chat.session.clone()) else { return };
+        (self.writing, self.error) = (true, None);
+        self.call(call(session.clone()), Pending::Apply { session });
+        cx.notify();
+    }
+
+    /// The buttons for the project's folder, if it has one.
+    fn folder_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let info = self.current().filter(|_| self.may_edit())?;
+        let folder = self.overview.projects.iter().find(|project| project.id == info.project)?.folder.as_ref()?;
+        let write = Button::new("folder-apply").small().label(self.language.get("to_folder")).tooltip(folder.path.clone());
+        let undo = Button::new("folder-undo").small().ghost().label(self.language.get("undo_folder"));
+        Some(
+            h_flex()
+                .w_full()
+                .p_2()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(write.disabled(self.writing).on_click(cx.listener(|this, _, _, cx| this.apply(None, cx))))
+                .when(info.applied, |bar| {
+                    let undo = undo.disabled(self.writing);
+                    bar.child(undo.on_click(cx.listener(|this, _, _, cx| {
+                        this.change_folder(|session| Call::Undo { session }, cx);
+                    })))
+                }),
+        )
     }
 
     fn last_state(&self) -> i64 {
@@ -709,15 +844,41 @@ impl Robos {
                     }),
                 ))
             })
-            .when(self.chat.is_some(), |bar| bar.children(tabs))
+            .when(self.chat.is_some() && self.picker.is_none(), |bar| bar.children(tabs))
             .children(title.map(|title| self.hint(title, cx).truncate()));
-        v_flex().size_full().min_w_0().child(bar).child(div().flex_1().min_h_0().w_full().child(match open {
+        let view = match open {
+            _ if self.picker.is_some() => {
+                let picker = self.picker.as_ref().map(|picker| picker.render(&self.overview.devices, self.language, cx));
+                div().size_full().children(picker).into_any_element()
+            }
             Tab::Chat => self.render_chat(cx).into_any_element(),
-            Tab::Changes => self.changes.render(self.language, self.last_state(), narrow, cx),
+            Tab::Changes => {
+                let view = match &self.plan {
+                    Some(plan) => plan.render(self.language, self.writing, cx),
+                    None => self.changes.render(self.language, self.last_state(), narrow, cx),
+                };
+                let view = div().flex_1().min_h_0().w_full().child(view);
+                v_flex().size_full().children(self.folder_bar(cx)).child(view).into_any_element()
+            }
             Tab::Files => self.files.render(self.language, cx),
             Tab::Browser => self.browser.render(self.language, cx),
             Tab::Console => self.console.render(self.language, window, cx),
-        }))
+        };
+        let error = self.error.clone().map(|error| {
+            let close = Button::new("error-close").small().ghost().label(self.language.get("close"));
+            h_flex()
+                .w_full()
+                .px_4()
+                .py_1()
+                .gap_2()
+                .child(div().flex_1().min_w_0().text_color(cx.theme().danger).child(error))
+                .child(close.on_click(cx.listener(|this, _, _, cx| {
+                    this.error = None;
+                    cx.notify();
+                })))
+        });
+        let view = div().flex_1().min_h_0().w_full().child(view);
+        v_flex().size_full().min_w_0().child(bar).children(error).child(view)
     }
 
     fn render_chat(&self, cx: &mut Context<Self>) -> Div {
@@ -734,42 +895,37 @@ impl Robos {
                 cx.notify();
             }))
         };
-        v_flex()
-            .size_full()
-            .min_w_0()
-            .child(chat.render(self.language, cx))
-            .children(self.error.clone().map(|error| div().px_4().py_1().text_color(cx.theme().danger).child(error)))
-            .when(self.may_edit(), |view| {
-                view.child(
-                    v_flex()
-                        .p_3()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(Textarea::new(&self.message).aria_label(text("message")))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(agent("agent-claude", Agent::Claude, cx))
-                                .child(agent("agent-codex", Agent::Codex, cx))
-                                .child(div().flex_1())
-                                .when(busy, |row| {
-                                    let session = chat.session.clone();
-                                    row.child(Button::new("stop").small().danger().label(text("stop")).on_click(cx.listener(
-                                        move |this, _, _, _| this.call(Call::Stop { session: session.clone() }, Pending::Nothing),
-                                    )))
-                                })
-                                .child(
-                                    Button::new("send")
-                                        .small()
-                                        .primary()
-                                        .disabled(self.send.is_none())
-                                        .label(text("send"))
-                                        .on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx))),
-                                ),
-                        ),
-                )
-            })
+        v_flex().size_full().min_w_0().child(chat.render(self.language, cx)).when(self.may_edit(), |view| {
+            view.child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(Textarea::new(&self.message).aria_label(text("message")))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(agent("agent-claude", Agent::Claude, cx))
+                            .child(agent("agent-codex", Agent::Codex, cx))
+                            .child(div().flex_1())
+                            .when(busy, |row| {
+                                let session = chat.session.clone();
+                                row.child(Button::new("stop").small().danger().label(text("stop")).on_click(cx.listener(
+                                    move |this, _, _, _| this.call(Call::Stop { session: session.clone() }, Pending::Nothing),
+                                )))
+                            })
+                            .child(
+                                Button::new("send")
+                                    .small()
+                                    .primary()
+                                    .disabled(self.send.is_none())
+                                    .label(text("send"))
+                                    .on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx))),
+                            ),
+                    ),
+            )
+        })
     }
 }
 

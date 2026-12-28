@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use crate::{
     Hub,
     client::text,
-    runner_link::{Exec, Input},
+    runner_link::{Exec, Input, Link},
 };
 
 /// One message of the browser, mainly a picture.
@@ -194,7 +194,15 @@ async fn watch(
 }
 
 pub async fn console(hub: Arc<Hub>, session: String, size: (u16, u16), mut inputs: mpsc::Receiver<ConsoleInput>, client: Client) {
-    let reason = match shell(&hub, &session, size, &mut inputs, &client).await {
+    let shell = async {
+        let link = hub.machine_now(&session).await?;
+        // What people do in the console counts like the work of an agent.
+        tokio::select! {
+            result = shell(&link, &session, size, &mut inputs, &client) => result,
+            () = hub.follow_files(&link, &session) => Ok(()),
+        }
+    };
+    let reason = match shell.await {
         Ok(()) => String::new(),
         Err(error) => format!("{error:#}"),
     };
@@ -202,14 +210,13 @@ pub async fn console(hub: Arc<Hub>, session: String, size: (u16, u16), mut input
 }
 
 async fn shell(
-    hub: &Hub,
+    link: &Arc<Link>,
     session: &str,
     (columns, rows): (u16, u16),
     inputs: &mut mpsc::Receiver<ConsoleInput>,
     client: &Client,
 ) -> Result<()> {
     let size = |columns: u16, rows: u16| json!({"size": [columns.clamp(10, 500), rows.clamp(2, 300)]});
-    let link = hub.machine_now(session).await?;
     let mut exec = link.open(session, ExecSpec::new(["robos-console"])).await?;
     let to = exec.input();
     write(&to, &size(columns, rows)).await?;

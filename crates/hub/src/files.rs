@@ -11,13 +11,16 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{ExecOutput, ExecSpec};
+use robos_protocol::{Blob, Change, ExecOutput, ExecSpec, FolderState};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
 
-use crate::{db::Snapshot, runner_link::Link};
+use crate::{
+    db::Snapshot,
+    runner_link::{Exec, Link},
+};
 
 const MAX_PACK: usize = 1024 * 1024 * 1024;
 const MAX_REFS: usize = 5000;
@@ -107,6 +110,19 @@ fn is_id(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn check_refs(refs: &[(String, String)]) -> Result<()> {
+    if refs.len() > MAX_REFS {
+        bail!("more than {MAX_REFS} branches and tags");
+    }
+    for (id, name) in refs {
+        let known = name.starts_with("refs/heads/") || name.starts_with("refs/tags/");
+        if !is_id(id) || !known || name.contains(|c: char| c.is_whitespace() || c.is_control()) {
+            bail!("unexpected branch or tag");
+        }
+    }
+    Ok(())
+}
+
 /// Reads the answer of `SNAPSHOT`. It comes from the VM, so only expected values pass.
 fn parse(text: &str) -> Result<State> {
     let mut state = State { snapshot: Snapshot::default(), skipped: Vec::new(), refs: Vec::new() };
@@ -119,10 +135,6 @@ fn parse(text: &str) -> Result<State> {
             "skipped" => state.skipped.push(value.into()),
             "ref" => {
                 let (id, name) = value.split_once(' ').context("unreadable ref")?;
-                let known = name.starts_with("refs/heads/") || name.starts_with("refs/tags/");
-                if !is_id(id) || !known || name.contains(|c: char| c.is_whitespace() || c.is_control()) {
-                    bail!("unexpected ref in the VM");
-                }
                 state.refs.push((id.into(), name.into()));
             }
             _ => bail!("unexpected answer from the VM"),
@@ -131,9 +143,7 @@ fn parse(text: &str) -> Result<State> {
     if state.snapshot.commit.is_empty() {
         bail!("the VM named no commit");
     }
-    if state.refs.len() > MAX_REFS {
-        bail!("more than {MAX_REFS} branches and tags");
-    }
+    check_refs(&state.refs)?;
     Ok(state)
 }
 
@@ -194,7 +204,9 @@ impl Files {
         ids.sort_unstable();
         ids.dedup();
         let ids = ids.join("\n") + "\n";
-        self.receive(link, place, &last.commit, &ids).await?;
+        let pack = link.open(&place.session, ExecSpec::sh(PACK, [last.commit.as_str()])).await?;
+        pack.feed(ids.as_bytes()).await?;
+        self.receive(pack, &[], place, &ids).await?;
         self.point(place, "live", &snapshot, &refs).await?;
         Ok(Some(Saved { snapshot, skipped }))
     }
@@ -243,10 +255,8 @@ impl Files {
         refs.lines().map(split).collect()
     }
 
-    /// Copies missing objects from the VM and makes sure that nothing is broken or left out.
-    async fn receive(&self, link: &Arc<Link>, place: &Place, last: &str, ids: &str) -> Result<()> {
-        let mut pack = link.open(&place.session, ExecSpec::sh(PACK, [last])).await?;
-        pack.feed(ids.as_bytes()).await?;
+    /// Takes in a pack that begins with `start` and makes sure that nothing is broken or left out.
+    async fn receive(&self, mut pack: Exec, start: &[u8], place: &Place, ids: &str) -> Result<()> {
         let mut child = self
             .git(place, &["index-pack", "--stdin", "--fix-thin", "--strict"])
             .stdin(Stdio::piped())
@@ -255,7 +265,8 @@ impl Files {
             .spawn()
             .context("git is not installed")?;
         let mut input = child.stdin.take().context("no stdin")?;
-        let (mut size, mut errors) = (0, Vec::new());
+        input.write_all(start).await.ok();
+        let (mut size, mut errors) = (start.len(), Vec::new());
         loop {
             match pack.next().await {
                 ExecOutput::Stdout(data) => {
@@ -269,7 +280,7 @@ impl Files {
                 }
                 ExecOutput::Stderr(data) => errors.extend_from_slice(&data[..data.len().min(4096)]),
                 ExecOutput::Exit(0) => break,
-                ExecOutput::Exit(_) => bail!("the VM could not pack its files: {}", String::from_utf8_lossy(&errors).trim()),
+                ExecOutput::Exit(_) => bail!("the files could not be packed: {}", String::from_utf8_lossy(&errors).trim()),
                 ExecOutput::Failed(error) => bail!(error),
             }
         }
@@ -322,12 +333,116 @@ impl Files {
         Ok(true)
     }
 
+    /// Takes in the answer to `FolderCall::Read`.
+    pub async fn take_in(&self, mut exec: Exec, place: &Place) -> Result<FolderState> {
+        let mut data = Vec::new();
+        let end = loop {
+            match exec.next().await {
+                ExecOutput::Stdout(part) => {
+                    let end = part.iter().position(|b| *b == b'\n').map(|end| data.len() + end);
+                    data.extend_from_slice(&part);
+                    if let Some(end) = end {
+                        break end;
+                    }
+                }
+                ExecOutput::Stderr(_) => {}
+                ExecOutput::Exit(_) => bail!("the device sent no files"),
+                ExecOutput::Failed(error) => bail!(error),
+            }
+            if data.len() > 64 * 1024 * 1024 {
+                bail!("the device sent an unreadable list of files");
+            }
+        };
+        let state: FolderState = serde_json::from_slice(&data[..end]).context("unreadable answer of the device")?;
+        check_refs(&state.refs)?;
+        if !is_id(&state.commit) || !(state.head.is_empty() || is_id(&state.head)) || state.branch.starts_with('-') {
+            bail!("unexpected answer of the device");
+        }
+        finish(self.git(place, &["init", "-q", "--bare"]), b"").await?;
+        let ids: String = state.refs.iter().map(|(id, _)| id).chain([&state.commit]).map(|id| format!("{id}\n")).collect();
+        self.receive(exec, &data[end + 1..], place, &ids).await?;
+        let snapshot =
+            Snapshot { number: 0, commit: state.commit.clone(), head: state.head.clone(), branch: state.branch.clone() };
+        self.point(place, "live", &snapshot, &state.refs).await?;
+        Ok(state)
+    }
+
+    /// Commits that the hub has from this place.
+    pub async fn known(&self, place: &Place) -> Result<Vec<String>> {
+        let mut ids: Vec<String> = self.refs(place, "live").await?.into_iter().map(|(id, _)| id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    pub async fn tree(&self, place: &Place, commit: &str) -> Result<String> {
+        let tree = finish(self.git(place, &["rev-parse", &format!("{commit}^{{tree}}")]), b"").await?;
+        Ok(String::from_utf8_lossy(&tree).trim().to_owned())
+    }
+
+    /// Gives another session of the project the same files.
+    pub async fn copy(&self, from: &Place, to: &Place, snapshot: &Snapshot) -> Result<()> {
+        let refs = self.refs(from, "live").await?;
+        let refs: Vec<_> = refs.into_iter().filter(|(_, name)| name != "refs/snapshot").collect();
+        self.point(to, "live", snapshot, &refs).await
+    }
+
+    /// The changed files between two commits. An empty `from` means that there were no files.
+    pub async fn changes(&self, place: &Place, from: &str, to: &str) -> Result<Vec<Change>> {
+        let from = if from.is_empty() { self.empty(place).await? } else { from.to_owned() };
+        let output = finish(self.git(place, &["diff-tree", "-r", "-z", "--no-renames", &from, to]), b"").await?;
+        let mut words = output.split(|b| *b == 0).filter(|word| !word.is_empty());
+        let mut changes = Vec::new();
+        while let Some(head) = words.next() {
+            // :100644 100644 <old id> <new id> M
+            let head = std::str::from_utf8(head)?.trim_start_matches(':');
+            let [old_mode, new_mode, old, new, _] = head.split(' ').collect::<Vec<_>>()[..] else {
+                bail!("unreadable list of changes")
+            };
+            let path = String::from_utf8(words.next().context("unreadable list of changes")?.to_vec())
+                .context("a file name in the session is not UTF-8")?;
+            // Other repositories are only named in Git; their files are not here.
+            let blob =
+                |mode: &str, id: &str| (mode != "000000" && mode != "160000").then(|| Blob { mode: mode.into(), id: id.into() });
+            let change = Change { path, old: blob(old_mode, old), new: blob(new_mode, new) };
+            if change.old.is_some() || change.new.is_some() {
+                changes.push(change);
+            }
+        }
+        Ok(changes)
+    }
+
+    /// The contents of the changed files as a Git pack.
+    pub fn pack(&self, place: &Place, changes: &[Change]) -> Result<impl AsyncRead + Unpin + use<>> {
+        let ids: String = changes.iter().flat_map(|c| [&c.old, &c.new]).flatten().map(|blob| format!("{}\n", blob.id)).collect();
+        let mut child = self
+            .git(place, &["pack-objects", "-q", "--stdout"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("git is not installed")?;
+        let (mut input, output) = (child.stdin.take().context("no stdin")?, child.stdout.take().context("no stdout")?);
+        tokio::spawn(async move {
+            input.write_all(ids.as_bytes()).await.ok();
+            drop(input);
+            // An incomplete pack is noticed by its reader.
+            child.wait().await.ok();
+        });
+        Ok(output)
+    }
+
+    /// The id of the tree without files.
+    async fn empty(&self, place: &Place) -> Result<String> {
+        let id = finish(self.git(place, &["hash-object", "-w", "-t", "tree", "--stdin"]), b"").await?;
+        Ok(String::from_utf8_lossy(&id).trim().to_owned())
+    }
+
     /// Changes between two commits as a patch. An empty `from` means that there were no files.
     pub async fn diff(&self, place: &Place, from: &str, to: &str) -> Result<Vec<u8>> {
         let nothing;
         let from = if from.is_empty() {
-            let id = finish(self.git(place, &["hash-object", "-t", "tree", "--stdin"]), b"").await?;
-            nothing = String::from_utf8_lossy(&id).trim().to_owned();
+            nothing = self.empty(place).await?;
             &nothing
         } else {
             from

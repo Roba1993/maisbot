@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use robos_protocol::{Agent, Entry, ProjectInfo, Record, Role, SessionInfo};
+use robos_protocol::{Agent, Entry, FolderPlace, ProjectInfo, Record, Role, SessionInfo};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use tokio::sync::watch;
 
@@ -49,6 +49,25 @@ CREATE TABLE sessions (
     base TEXT NOT NULL
 ) STRICT;
 CREATE INDEX sessions_project ON sessions (project);
+-- The folder that a project comes from, with its files as they were read last.
+CREATE TABLE folders (
+    project TEXT PRIMARY KEY REFERENCES projects,
+    device TEXT NOT NULL REFERENCES devices,
+    path TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    commit_id TEXT NOT NULL,
+    head TEXT NOT NULL,
+    branch TEXT NOT NULL
+) STRICT;
+-- States of a session that were written to the folder.
+CREATE TABLE applies (
+    id TEXT PRIMARY KEY,
+    session TEXT NOT NULL REFERENCES sessions,
+    at INTEGER NOT NULL,
+    commit_id TEXT NOT NULL,
+    undone INTEGER NOT NULL
+) STRICT;
+CREATE INDEX applies_session ON applies (session);
 CREATE TABLE threads (
     session TEXT NOT NULL REFERENCES sessions,
     agent TEXT NOT NULL,
@@ -137,6 +156,18 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+fn set_live(tx: &Transaction, session: &str, new: &Snapshot) -> Result<()> {
+    let values = params![session, now(), new.commit, new.head, new.branch];
+    tx.execute("INSERT OR REPLACE INTO live VALUES (?1, ?2, ?3, ?4, ?5)", values)?;
+    Ok(())
+}
+
+fn add_project(tx: &Transaction, user: &str, id: &str, name: &str) -> Result<()> {
+    tx.execute("INSERT INTO projects SELECT ?1, id, ?2, ?3 FROM hub", params![id, name, now()])?;
+    tx.execute("INSERT INTO members VALUES (?1, ?2, 'owner')", [id, user])?;
+    Ok(())
+}
+
 fn append(tx: &Transaction, session: &str, turn: Option<i64>, entry: &Entry) -> Result<i64> {
     let entry = serde_json::to_string(entry)?;
     tx.prepare_cached("INSERT INTO events (session, turn, at, entry) VALUES (?1, ?2, ?3, ?4)")?.execute(params![
@@ -171,9 +202,9 @@ impl Db {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
         let tx = connection.transaction()?;
         match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 4;"))?,
-            4 => {}
-            1..=3 => bail!("the database comes from an early test version; start with an empty data folder"),
+            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 5;"))?,
+            5 => {}
+            1..=4 => bail!("the database comes from an early test version; start with an empty data folder"),
             newer => bail!("the database has version {newer}; it needs a newer robos"),
         }
         let latest = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |row| row.get(0))?;
@@ -319,8 +350,7 @@ impl Db {
     pub fn create_project(&self, user: &str, name: &str) -> Result<String> {
         self.write(|tx| {
             let id = new_id();
-            tx.execute("INSERT INTO projects SELECT ?1, id, ?2, ?3 FROM hub", params![id, name, now()])?;
-            tx.execute("INSERT INTO members VALUES (?1, ?2, 'owner')", [&id, user])?;
+            add_project(tx, user, &id, name)?;
             Ok(id)
         })
     }
@@ -329,15 +359,18 @@ impl Db {
     pub fn projects(&self, user: &str) -> Result<Vec<ProjectInfo>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT p.id, p.name, m.role FROM projects p JOIN members m ON m.project = p.id
+                "SELECT p.id, p.name, m.role, f.device, f.path
+                 FROM projects p JOIN members m ON m.project = p.id LEFT JOIN folders f ON f.project = p.id
                  WHERE m.user = ?1 ORDER BY p.created, p.id",
             )?;
-            let rows = statement.query_map([user], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)))?;
-            rows.map(|row| {
-                let (id, name, role_name) = row?;
-                Ok(ProjectInfo { id, name, role: role(&role_name)? })
-            })
-            .collect()
+            let mut rows = statement.query([user])?;
+            let mut all = Vec::new();
+            while let Some(row) = rows.next()? {
+                let place = (row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?);
+                let folder = if let (Some(device), Some(path)) = place { Some(FolderPlace { device, path }) } else { None };
+                all.push(ProjectInfo { id: row.get(0)?, name: row.get(1)?, role: role(&row.get::<_, String>(2)?)?, folder });
+            }
+            Ok(all)
         })
     }
 
@@ -358,11 +391,79 @@ impl Db {
         })
     }
 
-    pub fn create_session(&self, project: &str, title: &str, device: Option<&str>) -> Result<String> {
+    /// `files`: an id for the session and the files that it starts with.
+    pub fn create_session(
+        &self,
+        project: &str,
+        title: &str,
+        device: Option<&str>,
+        files: Option<(&str, &Snapshot)>,
+    ) -> Result<String> {
         self.write(|tx| {
-            let id = new_id();
-            tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?3, ?4, ?5, '')", params![id, project, title, now(), device])?;
+            let id = files.map_or_else(new_id, |(id, _)| id.into());
+            let base = files.map_or("", |(_, files)| &files.commit);
+            tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, project, title, now(), device, base])?;
+            if let Some((_, files)) = files {
+                set_live(tx, &id, files)?;
+            }
             Ok(id)
+        })
+    }
+
+    pub fn create_project_from(&self, user: &str, id: &str, name: &str, folder: &FolderPlace, files: &Snapshot) -> Result<()> {
+        self.write(|tx| {
+            add_project(tx, user, id, name)?;
+            let Snapshot { commit, head, branch, .. } = files;
+            tx.execute(
+                "INSERT INTO folders VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, folder.device, folder.path, now(), commit, head, branch],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The project's folder and its files as they were read last.
+    pub fn folder(&self, project: &str) -> Result<Option<(FolderPlace, Snapshot)>> {
+        self.read(|connection| {
+            let sql = "SELECT device, path, commit_id, head, branch FROM folders WHERE project = ?1";
+            let read = |row: &rusqlite::Row| {
+                let place = FolderPlace { device: row.get(0)?, path: row.get(1)? };
+                Ok((place, Snapshot { number: 0, commit: row.get(2)?, head: row.get(3)?, branch: row.get(4)? }))
+            };
+            Ok(connection.query_row(sql, [project], read).optional()?)
+        })
+    }
+
+    pub fn set_folder(&self, project: &str, files: &Snapshot) -> Result<()> {
+        self.write(|tx| {
+            let Snapshot { commit, head, branch, .. } = files;
+            tx.execute(
+                "UPDATE folders SET at = ?2, commit_id = ?3, head = ?4, branch = ?5 WHERE project = ?1",
+                params![project, now(), commit, head, branch],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn add_apply(&self, session: &str, id: &str, commit: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("INSERT INTO applies VALUES (?1, ?2, ?3, ?4, 0)", params![id, session, now(), commit])?;
+            Ok(())
+        })
+    }
+
+    /// Id and commit of the newest state that is in the folder.
+    pub fn last_apply(&self, session: &str) -> Result<Option<(String, String)>> {
+        self.read(|connection| {
+            let sql = "SELECT id, commit_id FROM applies WHERE session = ?1 AND NOT undone ORDER BY rowid DESC LIMIT 1";
+            Ok(connection.query_row(sql, [session], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+        })
+    }
+
+    pub fn undo_apply(&self, id: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE applies SET undone = 1 WHERE id = ?1", [id])?;
+            Ok(())
         })
     }
 
@@ -381,7 +482,8 @@ impl Db {
                     (SELECT count(*) FROM turns WHERE session = s.id AND state = 'queued'),
                     EXISTS (SELECT 1 FROM turns WHERE session = s.id AND state = 'running'),
                     (SELECT count(*) FROM turns WHERE session = s.id),
-                    (SELECT max(number) FROM states WHERE session = s.id)
+                    (SELECT max(number) FROM states WHERE session = s.id),
+                    EXISTS (SELECT 1 FROM applies WHERE session = s.id AND NOT undone)
                  FROM sessions s JOIN members m ON m.project = s.project
                  WHERE m.user = ?1 ORDER BY s.created, s.id",
             )?;
@@ -395,6 +497,7 @@ impl Db {
                     working: row.get(5)?,
                     turns: row.get(6)?,
                     saved: row.get(7)?,
+                    applied: row.get(8)?,
                 })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -441,13 +544,6 @@ impl Db {
         self.read(|connection| Ok(connection.query_row("SELECT base FROM sessions WHERE id = ?1", [session], |row| row.get(0))?))
     }
 
-    pub fn set_base(&self, session: &str, commit: &str) -> Result<()> {
-        self.write(|tx| {
-            tx.execute("UPDATE sessions SET base = ?2 WHERE id = ?1", [session, commit])?;
-            Ok(())
-        })
-    }
-
     pub fn add_snapshot(&self, session: &str, turn: Option<i64>, new: &Snapshot, files: usize) -> Result<()> {
         self.write(|tx| {
             let values = params![session, new.number, turn, now(), new.commit, new.head, new.branch];
@@ -469,11 +565,7 @@ impl Db {
     }
 
     pub fn set_live(&self, session: &str, new: &Snapshot) -> Result<()> {
-        self.write(|tx| {
-            let values = params![session, now(), new.commit, new.head, new.branch];
-            tx.execute("INSERT OR REPLACE INTO live VALUES (?1, ?2, ?3, ?4, ?5)", values)?;
-            Ok(())
-        })
+        self.write(|tx| set_live(tx, session, new))
     }
 
     /// Remembers a connected device under its current name. A device never changes its owner this way.

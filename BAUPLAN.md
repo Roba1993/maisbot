@@ -224,6 +224,12 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Nach jeder Aufgabe hält robos den Stand in der VM fest. Nicht darin enthalten sind Dateien aus `.gitignore` und Git-Repos innerhalb des Projekts, Letztere werden im Verlauf genannt.
 - Noch nicht umgesetzt: Projekte als eigene Ebene über den Sessions (kommt mit der Oberfläche), Aufräumen alter Stände, Grenze für gleichzeitige Agenten (Meilenstein 6).
 
+**Stand Meilenstein 5 (2026-12-28):** Projekte entstehen aus freigegebenen Ordnern, Änderungen gehen auf Klick zurück.
+
+- Die Freigabe passiert nur auf dem Gerät selbst: `robos-runner allow <Ordner>`. Alles andere lehnt der Runner ab.
+- Mit einem echten Ablauf geprüft, mit und ohne Git: eigene Änderung an anderer Stelle wird zusammengeführt, an derselben Stelle als Konflikt gezeigt, Rückgängig stellt den Ordner wieder her.
+- Neue Sessions lesen den Ordner frisch ein.
+
 ## 11. Größte Risiken
 
 | Risiko | Wann geklärt | Ausweg |

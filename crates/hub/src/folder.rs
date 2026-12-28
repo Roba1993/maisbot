@@ -1,0 +1,165 @@
+//! Projects that come from a folder of a device, and the way back into it.
+use anyhow::{Context, Result};
+use axum::http::StatusCode;
+use robos_protocol::{
+    Entry, FileState, FolderCall, FolderInfo, FolderList, FolderPlace, FolderPlan, FolderState, LastState, NewSession, Role,
+};
+use serde::de::DeserializeOwned;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::{
+    ApiError, Hub, bad_request, check_name,
+    db::{Snapshot, new_id},
+    files::Place,
+};
+
+const ANSWER_LIMIT: usize = 64 * 1024 * 1024;
+/// Has the place of a session in the project's files. Real sessions have longer names.
+const FOLDER: &str = "folder";
+
+impl Hub {
+    /// Only the owner of a device may look into its folders or change them.
+    async fn folder<T: DeserializeOwned>(
+        &self,
+        device: &str,
+        call: FolderCall,
+        input: impl AsyncRead + Unpin,
+    ) -> Result<T, ApiError> {
+        if !self.db.owns_device(&self.user, device)? {
+            return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
+        }
+        let link = self.runners.borrow().get(device).cloned();
+        let link = link.ok_or_else(|| bad_request("the device of the folder is not connected"))?;
+        let answer = link.folder(call).await?.collect(input, ANSWER_LIMIT).await?;
+        Ok(serde_json::from_slice(&answer.stdout).context("unreadable answer of the device")?)
+    }
+
+    pub async fn list_folders(&self, device: &str, path: Option<String>) -> Result<FolderList, ApiError> {
+        self.folder(device, FolderCall::List { path }, &[][..]).await
+    }
+
+    pub async fn scan_folder(&self, place: FolderPlace) -> Result<FolderInfo, ApiError> {
+        self.folder(&place.device, FolderCall::Scan { path: place.path }, &[][..]).await
+    }
+
+    pub async fn create_project(&self, name: &str, folder: Option<&FolderPlace>) -> Result<String, ApiError> {
+        check_name(name)?;
+        let Some(folder) = folder else { return Ok(self.db.create_project(&self.user, name)?) };
+        if !self.db.owns_device(&self.user, &folder.device)? {
+            return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
+        }
+        // The project appears only after its files have arrived.
+        let project = new_id();
+        let state = self.read_folder(&project, folder, None).await?;
+        self.db.create_project_from(&self.user, &project, name, folder, &snapshot(&state))?;
+        Ok(project)
+    }
+
+    async fn read_folder(&self, project: &str, folder: &FolderPlace, last: Option<&Snapshot>) -> Result<FolderState> {
+        let place = Place { project: project.into(), session: FOLDER.into() };
+        let known = if last.is_some() { self.files.known(&place).await? } else { Vec::new() };
+        let last = match last {
+            Some(last) => {
+                let tree = self.files.tree(&place, &last.commit).await?;
+                Some(LastState { commit: last.commit.clone(), head: last.head.clone(), tree })
+            }
+            None => None,
+        };
+        let link = self.runners.borrow().get(&folder.device).cloned().context("the device of the folder is not connected")?;
+        let exec = link.folder(FolderCall::Read { path: folder.path.clone(), known, last }).await?;
+        self.files.take_in(exec, &place).await
+    }
+
+    /// Creates a session with the files that the folder of the project has now.
+    pub async fn create_session(&self, new: &NewSession) -> Result<String, ApiError> {
+        self.may_project(&new.project, Role::Editor)?;
+        check_name(&new.title)?;
+        if let Some(device) = &new.device
+            && !self.db.owns_device(&self.user, device)?
+        {
+            return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
+        }
+        let Some((folder, last)) = self.db.folder(&new.project)? else {
+            return Ok(self.db.create_session(&new.project, &new.title, new.device.as_deref(), None)?);
+        };
+        let lock = self.sync_lock(&new.project);
+        let _only = lock.lock().await;
+        let mut notes = Vec::new();
+        let state = match self.read_folder(&new.project, &folder, Some(&last)).await {
+            Ok(state) => {
+                let now = snapshot(&state);
+                self.db.set_folder(&new.project, &now)?;
+                let left_out = [&state.info.secrets[..], &state.info.skipped].concat();
+                if !left_out.is_empty() {
+                    notes.push(format!("not copied from the folder: {}", left_out.join(", ")));
+                }
+                now
+            }
+            Err(error) => {
+                notes.push(format!("the folder could not be read, so the session starts with its last known files: {error:#}"));
+                last
+            }
+        };
+        let id = new_id();
+        let from = Place { project: new.project.clone(), session: FOLDER.into() };
+        self.files.copy(&from, &Place { session: id.clone(), ..from.clone() }, &state).await?;
+        self.db.create_session(&new.project, &new.title, new.device.as_deref(), Some((&id, &state)))?;
+        for text in notes {
+            self.db.append(&id, None, &Entry::Note { text })?;
+        }
+        Ok(id)
+    }
+
+    /// Brings the changes of a session into the project's folder. `commit` is the state that the user has seen;
+    /// without it nothing is written. Returns what happens to each file, and that state.
+    pub async fn apply(&self, session: &str, commit: Option<String>) -> Result<(FolderPlan, String), ApiError> {
+        self.may_session(session, Role::Editor)?;
+        let place = self.place(session)?;
+        let (folder, _) = self.db.folder(&place.project)?.ok_or_else(|| bad_request("this project has no folder"))?;
+        let live = self.db.live(session)?.ok_or_else(|| bad_request("the session has no files yet"))?;
+        if commit.as_ref().is_some_and(|commit| *commit != live.commit) {
+            return Err(ApiError(StatusCode::CONFLICT, "the files of the session have changed; look at them again".into()));
+        }
+        let lock = self.sync_lock(&place.project);
+        let _only = lock.lock().await;
+        // What was applied before is in the folder already, perhaps together with the user's own changes.
+        let base = match self.db.last_apply(session)? {
+            Some((_, commit)) => commit,
+            None => self.db.base(session)?,
+        };
+        let changes = self.files.changes(&place, &base, &live.commit).await?;
+        let mut header = serde_json::to_vec(&changes).context("list of changes")?;
+        header.push(b'\n');
+        let (id, write) = (new_id(), commit.is_some());
+        let pack = self.files.pack(&place, &changes)?;
+        let call = FolderCall::Apply { path: folder.path, id: id.clone(), write };
+        let plan: FolderPlan = self.folder(&folder.device, call, header.chain(pack)).await?;
+        if plan.written {
+            self.db.add_apply(session, &id, &live.commit)?;
+            let count = plan.files.iter().filter(|file| file.state != FileState::Same).count();
+            self.db.append(session, None, &Entry::Note { text: format!("written to the folder: {count} files") })?;
+        }
+        Ok((plan, live.commit))
+    }
+
+    /// Takes back the last `apply` of the session.
+    pub async fn undo(&self, session: &str, write: bool) -> Result<FolderPlan, ApiError> {
+        self.may_session(session, Role::Editor)?;
+        let project = self.db.project_of(session)?;
+        let (folder, _) = self.db.folder(&project)?.ok_or_else(|| bad_request("this project has no folder"))?;
+        let lock = self.sync_lock(&project);
+        let _only = lock.lock().await;
+        let (id, _) = self.db.last_apply(session)?.ok_or_else(|| bad_request("there is nothing to take back"))?;
+        let call = FolderCall::Undo { path: folder.path, id: id.clone(), write };
+        let plan: FolderPlan = self.folder(&folder.device, call, &[][..]).await?;
+        if plan.written {
+            self.db.undo_apply(&id)?;
+            self.db.append(session, None, &Entry::Note { text: "taken back from the folder".into() })?;
+        }
+        Ok(plan)
+    }
+}
+
+fn snapshot(state: &FolderState) -> Snapshot {
+    Snapshot { number: 0, commit: state.commit.clone(), head: state.head.clone(), branch: state.branch.clone() }
+}

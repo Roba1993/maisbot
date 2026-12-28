@@ -1,15 +1,18 @@
 //! Runs on a device, connects to the hub and executes commands in session VMs.
+mod folder;
+
 use std::{
     collections::HashMap,
     env, fs,
-    io::ErrorKind,
-    path::PathBuf,
+    io::{BufWriter, ErrorKind, Write},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
+use folder::Folders;
 use futures_util::{SinkExt, StreamExt};
 use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, ToRunner, VERSION, decode, encode};
 use robos_vm::{Limits, Microsandbox, VmRuntime};
@@ -28,6 +31,7 @@ const PING: Duration = Duration::from_secs(20);
 
 struct Runner {
     vms: Box<dyn VmRuntime>,
+    folders: Folders,
     max_vms: usize,
     /// Last use and open commands per session, for stopping idle VMs.
     usage: Mutex<HashMap<String, (Instant, usize)>>,
@@ -135,6 +139,51 @@ async fn exec(
     to.send(FromRunner::Output { stream, output }).await.ok();
 }
 
+/// Lets blocking code read what the hub sends.
+struct Incoming {
+    input: mpsc::UnboundedReceiver<ExecInput>,
+    rest: Vec<u8>,
+    done: usize,
+}
+
+impl std::io::Read for Incoming {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        while self.done == self.rest.len() {
+            match self.input.blocking_recv() {
+                Some(ExecInput::Data(data)) => (self.rest, self.done) = (data.into_vec(), 0),
+                Some(ExecInput::End) => self.input.close(),
+                None => return Ok(0),
+            }
+        }
+        let count = buffer.len().min(self.rest.len() - self.done);
+        buffer[..count].copy_from_slice(&self.rest[self.done..self.done + count]);
+        self.done += count;
+        Ok(count)
+    }
+}
+
+struct Outgoing {
+    stream: u32,
+    to: mpsc::Sender<FromRunner>,
+    kill: oneshot::Receiver<()>,
+}
+
+impl std::io::Write for Outgoing {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let part = &data[..data.len().min(CHUNK)];
+        let output = ExecOutput::Stdout(ByteBuf::from(part));
+        let cancelled = matches!(self.kill.try_recv(), Ok(()) | Err(oneshot::error::TryRecvError::Closed));
+        if cancelled || self.to.blocking_send(FromRunner::Output { stream: self.stream, output }).is_err() {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        Ok(part.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Open {
     input: mpsc::UnboundedSender<ExecInput>,
     _kill: oneshot::Sender<()>,
@@ -191,6 +240,25 @@ async fn serve(runner: &Arc<Runner>, url: &str, token: &str, device: &Device, lo
                         open.insert(stream, Open { input, _kill: kill });
                         tokio::spawn(exec(runner.clone(), session, spec, stream, input_rx, kill_rx, to.clone()));
                     }
+                    ToRunner::Folder { stream, call } => {
+                        let (input, input_rx) = mpsc::unbounded_channel();
+                        let (kill, kill_rx) = oneshot::channel();
+                        open.insert(stream, Open { input, _kill: kill });
+                        let (runner, to) = (runner.clone(), to.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let input = Incoming { input: input_rx, rest: Vec::new(), done: 0 };
+                            let mut output = BufWriter::with_capacity(CHUNK, Outgoing { stream, to: to.clone(), kill: kill_rx });
+                            let result = runner.folders.run(call, input, &mut output);
+                            let result = result.and_then(|()| Ok(output.flush()?));
+                            // What is left would otherwise be written after an error.
+                            drop(output.into_parts());
+                            let output = match result {
+                                Ok(()) => ExecOutput::Exit(0),
+                                Err(error) => ExecOutput::Failed(format!("{error:#}")),
+                            };
+                            to.blocking_send(FromRunner::Output { stream, output }).ok();
+                        });
+                    }
                     ToRunner::Input { stream, input } => {
                         if let Some(open) = open.get(&stream) {
                             open.input.send(input).ok();
@@ -203,6 +271,13 @@ async fn serve(runner: &Arc<Runner>, url: &str, token: &str, device: &Device, lo
     }
 }
 
+fn data_folder() -> Result<PathBuf> {
+    Ok(match env::var_os("ROBOS_RUNNER_DATA") {
+        Some(folder) => std::path::absolute(folder)?,
+        None => env::home_dir().context("no home folder; set ROBOS_RUNNER_DATA")?.join(".robos/runner"),
+    })
+}
+
 struct Device {
     id: String,
     name: String,
@@ -210,17 +285,13 @@ struct Device {
 
 impl Device {
     /// The id is created once, so the hub finds the device and its VMs again after any restart or rename.
-    fn load() -> Result<Self> {
-        let folder = match env::var_os("ROBOS_RUNNER_DATA") {
-            Some(folder) => PathBuf::from(folder),
-            None => env::home_dir().context("no home folder; set ROBOS_RUNNER_DATA")?.join(".robos/runner"),
-        };
+    fn load(folder: &Path) -> Result<Self> {
         let file = folder.join("device-id");
         let id = match fs::read_to_string(&file) {
             Ok(id) => id.trim().to_owned(),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let id: String = rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect();
-                fs::create_dir_all(&folder)?;
+                fs::create_dir_all(folder)?;
                 fs::write(&file, &id)?;
                 id
             }
@@ -241,12 +312,24 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
         .init();
+    let data = data_folder()?;
+    let folders = Folders::new(data.clone());
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["allow", folder] => {
+            println!("robos may now read and change {}", folders.allow(folder.as_ref())?.display());
+            return Ok(());
+        }
+        _ => bail!("usage: robos-runner, or robos-runner allow <folder>"),
+    }
     let url = env::var("ROBOS_HUB_URL").context("set ROBOS_HUB_URL, for example wss://robos.example.com/runner")?;
     let token = env::var("ROBOS_TOKEN").context("set ROBOS_TOKEN to the hub's device code")?;
-    let device = Device::load()?;
+    let device = Device::load(&data)?;
     let limits = Limits { cpus: setting("ROBOS_VM_CPUS", "2").parse()?, memory: setting("ROBOS_VM_MEMORY", "2G") };
     let runner = Arc::new(Runner {
         vms: Box::new(Microsandbox { limits }),
+        folders,
         max_vms: setting("ROBOS_MAX_VMS", "4").parse()?,
         usage: Default::default(),
         changes: Default::default(),

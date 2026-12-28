@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -37,6 +37,54 @@ impl ExecSpec {
         self.cwd = cwd.into();
         self
     }
+}
+
+/// The only things that the hub can do outside of VMs. The device allows them in chosen folders only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FolderCall {
+    /// Prints a `FolderList`.
+    List { path: Option<String> },
+    /// Prints a `FolderInfo`.
+    Scan { path: String },
+    /// Prints a `FolderState` in one line, then a Git pack without what `known` reaches.
+    Read { path: String, known: Vec<String>, last: Option<LastState> },
+    /// Reads a list of `Change` in one line, then a Git pack with their contents. Prints a `FolderPlan`.
+    Apply { path: String, id: String, write: bool },
+    /// Takes back an `Apply` with the same id. Prints a `FolderPlan`.
+    Undo { path: String, id: String, write: bool },
+}
+
+/// What the hub got from the folder last time. The commit is used again if nothing changed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastState {
+    pub commit: String,
+    pub head: String,
+    pub tree: String,
+}
+
+/// The files of a folder as a Git commit, with the history that belongs to it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderState {
+    pub commit: String,
+    pub head: String,
+    pub branch: String,
+    /// Id and name of branches and tags.
+    pub refs: Vec<(String, String)>,
+    pub info: FolderInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blob {
+    /// As in Git: 100644, 100755 or 120000.
+    pub mode: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Change {
+    pub path: String,
+    pub old: Option<Blob>,
+    pub new: Option<Blob>,
 }
 
 /// Input for a running command.
@@ -68,6 +116,11 @@ pub enum ToRunner {
         stream: u32,
         session: String,
         spec: ExecSpec,
+    },
+    /// Works on a folder of the device itself. Answered like a command.
+    Folder {
+        stream: u32,
+        call: FolderCall,
     },
     Input {
         stream: u32,

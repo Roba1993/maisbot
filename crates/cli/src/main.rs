@@ -2,16 +2,14 @@
 use std::{
     env,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::ffi::OsStrExt,
-    path::Path,
-    process::{Command, Stdio, exit},
+    process::exit,
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use robos_protocol::{
-    Agent, Created, Entry, ExecRequest, ExecResult, ExecSpec, NewProject, NewSession, ProjectInfo, Record, Reply, SessionInfo,
-    TurnRequest, TurnStarted, decode, encode,
+    Agent, Call, Created, Entry, ExecRequest, ExecResult, ExecSpec, FolderPlace, FolderPlan, NewProject, NewSession, ProjectInfo,
+    Record, Reply, SessionInfo, TurnRequest, TurnStarted, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_bytes::ByteBuf;
@@ -19,13 +17,16 @@ use serde_bytes::ByteBuf;
 const HELP: &str = "robos status
 robos sessions                                        list all sessions
 robos projects                                        list all projects
-robos project <name>                                  create a project
+robos project <name> [<device> <folder>]              create a project, if wanted from a folder of a device
+robos folders <device> [folder]                       list folders that the device allows
+robos scan <device> <folder>                          show what a project from this folder would copy
 robos new <project> <session> [device]                create a session, if wanted on a certain device
-robos import <session> <folder>                       copy a folder into the session's VM
 robos turn <session> claude|codex [--model M] <text>  give the agent a task and watch it
 robos log <session> [--follow]                        show the stored history
 robos stop <session>                                  stop the current and all waiting tasks
-robos diff <session>                                  show all changes since the import
+robos diff <session>                                  show all changes since the start
+robos apply <session> [--write]                       show what would change in the project's folder, or change it
+robos undo <session>                                  take back the last change of the folder
 robos preview <session> <port>                        open a port of the VM through the hub
 robos exec <session> <command> [arguments]            run a command in the VM
 robos latency <session>                               measure hub to VM and back
@@ -73,6 +74,11 @@ impl Hub {
         Ok(())
     }
 
+    fn call(&self, call: &Call) -> Result<Reply> {
+        let answer = self.send("/api/call", Some(("application/json", serde_json::to_vec(call)?)))?;
+        serde_json::from_reader(answer).context("unreadable answer")
+    }
+
     fn session(&self, name: &str) -> Result<String> {
         let all: Vec<SessionInfo> = self.get("/api/sessions")?;
         find("session", name, all.into_iter().map(|s| (s.id, s.title)))
@@ -108,32 +114,11 @@ fn find(kind: &str, wanted: &str, all: impl Iterator<Item = (String, String)>) -
     }
 }
 
-/// Packs a folder. In a Git repository only files that Git would track, so no ignored secrets.
-fn pack(folder: &Path) -> Result<Vec<u8>> {
-    let git = Command::new("git").args(["ls-files", "-z", "-co", "--exclude-standard"]).current_dir(folder).output()?;
-    let mut tar = Command::new("tar");
-    tar.current_dir(folder).arg("--no-xattrs").env("COPYFILE_DISABLE", "1").stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut child = if git.status.success() {
-        tar.args(["-czf", "-", "--null", "-T", "-"]).spawn()?
-    } else {
-        tar.args(["--exclude", ".DS_Store", "-czf", "-", "."]).spawn()?
-    };
-    let mut stdin = child.stdin.take().context("no stdin")?;
-    // Deleted files that are still in the index would stop tar.
-    let mut names = Vec::new();
-    for name in git.stdout.split_inclusive(|b| *b == 0) {
-        let path = folder.join(std::ffi::OsStr::from_bytes(name.strip_suffix(&[0]).unwrap_or(name)));
-        if path.symlink_metadata().is_ok() {
-            names.extend_from_slice(name);
-        }
+fn show_plan(plan: &FolderPlan) {
+    for file in &plan.files {
+        println!("{:9} {}", format!("{:?}", file.state).to_lowercase(), file.path);
     }
-    let feed = std::thread::spawn(move || stdin.write_all(&names));
-    let output = child.wait_with_output()?;
-    feed.join().ok();
-    if !output.status.success() {
-        bail!("tar failed");
-    }
-    Ok(output.stdout)
+    println!("{}", if plan.written { "written" } else { "nothing was written" });
 }
 
 fn show(result: ExecResult) -> Result<()> {
@@ -252,14 +237,14 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        ["project", name] => hub.create("/api/projects", &NewProject { name: name.into() }),
+        ["project", name] => hub.create("/api/projects", &NewProject { name: name.into(), folder: None }),
+        ["project", name, device, path] => {
+            let folder = Some(FolderPlace { device: hub.device(device)?, path: path.into() });
+            hub.create("/api/projects", &NewProject { name: name.into(), folder })
+        }
         ["new", project, title, ref device @ ..] if device.len() < 2 => {
             let device = device.first().map(|name| hub.device(name)).transpose()?;
             hub.create("/api/sessions", &NewSession { project: hub.project(project)?, title: title.into(), device })
-        }
-        ["import", session, folder] => {
-            hub.send(&format!("/api/import/{}", hub.session(session)?), Some(("application/gzip", pack(Path::new(folder))?)))?;
-            Ok(())
         }
         ["log", session] => log(&hub, &hub.session(session)?).map(drop),
         ["log", session, "--follow"] => {
@@ -275,11 +260,58 @@ fn main() -> Result<()> {
             Ok(())
         }
         ["preview", session, port] => {
-            let port: u16 = port.parse().context("the port is a number")?;
-            let answer =
-                hub.send(&format!("/api/preview/{}/{port}", hub.session(session)?), Some(("application/json", Vec::new())))?;
-            let Reply::Preview { port, path } = serde_json::from_reader(answer)? else { bail!("unexpected answer") };
+            let port = port.parse().context("the port is a number")?;
+            let Reply::Preview { port, path } = hub.call(&Call::Preview { session: hub.session(session)?, port })? else {
+                bail!("unexpected answer")
+            };
             println!("port {port} of the hub: {path}");
+            Ok(())
+        }
+        ["folders", device] | ["folders", device, _] => {
+            let call = Call::Folders { device: hub.device(device)?, path: args.get(2).cloned() };
+            let Reply::Folders(list) = hub.call(&call)? else { bail!("unexpected answer") };
+            for folder in list.folders {
+                println!("{}{}", folder.path, if folder.git { "  (Git)" } else { "" });
+            }
+            Ok(())
+        }
+        ["scan", device, path] => {
+            let place = FolderPlace { device: hub.device(device)?, path: path.into() };
+            let Reply::Folder(info) = hub.call(&Call::ScanFolder(place))? else { bail!("unexpected answer") };
+            println!(
+                "{} files, {:.1} MB{}",
+                info.files,
+                info.bytes as f64 / 1e6,
+                if info.git { ", with Git history" } else { "" }
+            );
+            for (text, paths) in [
+                ("left out, looks secret", info.secrets),
+                ("looks secret, but is in the Git history", info.known_secrets),
+                ("left out, own repository or not readable", info.skipped),
+            ] {
+                paths.iter().for_each(|path| println!("{text}: {path}"));
+            }
+            Ok(())
+        }
+        ["apply", session] | ["apply", session, "--write"] => {
+            let session = hub.session(session)?;
+            let Reply::Plan { mut plan, commit } = hub.call(&Call::Apply { session: session.clone(), commit: None })? else {
+                bail!("unexpected answer")
+            };
+            if args.len() == 3 {
+                let Reply::Plan { plan: done, .. } = hub.call(&Call::Apply { session, commit: Some(commit) })? else {
+                    bail!("unexpected answer")
+                };
+                plan = done;
+            }
+            show_plan(&plan);
+            Ok(())
+        }
+        ["undo", session] => {
+            let Reply::Undone(plan) = hub.call(&Call::Undo { session: hub.session(session)? })? else {
+                bail!("unexpected answer")
+            };
+            show_plan(&plan);
             Ok(())
         }
         ["exec", session, _, ..] => show(hub.exec(&hub.session(session)?, ExecSpec::new(args[2..].to_vec()), Vec::new())?),

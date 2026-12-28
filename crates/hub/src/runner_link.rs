@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FromRunner, ToRunner};
+use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FolderCall, FromRunner, ToRunner};
 use serde_bytes::ByteBuf;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -64,6 +64,16 @@ impl Link {
     }
 
     pub async fn open(self: &Arc<Self>, session: &str, spec: ExecSpec) -> Result<Exec> {
+        let session = session.into();
+        self.start(|stream| ToRunner::Open { stream, session, spec }).await
+    }
+
+    /// Works on a folder of the device itself.
+    pub async fn folder(self: &Arc<Self>, call: FolderCall) -> Result<Exec> {
+        self.start(|stream| ToRunner::Folder { stream, call }).await
+    }
+
+    async fn start(self: &Arc<Self>, message: impl FnOnce(u32) -> ToRunner) -> Result<Exec> {
         let stream = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, output) = mpsc::channel(OUTPUT_QUEUE);
         {
@@ -74,7 +84,7 @@ impl Link {
             waiting.streams.insert(stream, tx);
         }
         let exec = Exec { link: self.clone(), stream, output };
-        self.to.send(ToRunner::Open { stream, session: session.into(), spec }).await.context("the runner is gone")?;
+        self.to.send(message(stream)).await.context("the runner is gone")?;
         Ok(exec)
     }
 

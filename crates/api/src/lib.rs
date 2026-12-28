@@ -94,6 +94,7 @@ pub struct ProjectInfo {
     pub id: String,
     pub name: String,
     pub role: Role,
+    pub folder: Option<FolderPlace>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +109,8 @@ pub struct SessionInfo {
     pub turns: i64,
     /// Number of the newest stored state of the files.
     pub saved: Option<i64>,
+    /// Whether changes were written to the folder and can be taken back.
+    pub applied: bool,
 }
 
 /// Answer to a request that created something.
@@ -119,6 +122,15 @@ pub struct Created {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewProject {
     pub name: String,
+    #[serde(default)]
+    pub folder: Option<FolderPlace>,
+}
+
+/// A folder on a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderPlace {
+    pub device: String,
+    pub path: String,
 }
 
 /// Body of the hub's `/api/sessions`. A session stays on its device, because its VM is there.
@@ -204,6 +216,22 @@ pub enum Call {
     },
     Console(ConsoleInput),
     CloseConsole,
+    /// Folders that the user can make a project of.
+    Folders {
+        device: String,
+        path: Option<String>,
+    },
+    ScanFolder(FolderPlace),
+    /// Brings the changes into the project's folder. `commit` comes from an earlier answer; without it this
+    /// only tells what would happen.
+    Apply {
+        session: String,
+        commit: Option<String>,
+    },
+    /// Takes back the last `Apply` that wrote something.
+    Undo {
+        session: String,
+    },
     /// Makes a port of the VM reachable for this user's own browser.
     Preview {
         session: String,
@@ -213,6 +241,62 @@ pub enum Call {
         session: String,
         path: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderEntry {
+    pub name: String,
+    pub path: String,
+    pub git: bool,
+}
+
+/// Folders of a device. Without a path these are the ones that its owner has allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderList {
+    pub path: Option<String>,
+    /// Missing at an allowed folder itself.
+    pub parent: Option<String>,
+    pub folders: Vec<FolderEntry>,
+}
+
+/// What would be copied from a folder.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderInfo {
+    pub files: u64,
+    pub bytes: u64,
+    pub git: bool,
+    /// Left out because they look like secrets.
+    pub secrets: Vec<String>,
+    /// Look like secrets, but are part of the Git history and are copied with it.
+    pub known_secrets: Vec<String>,
+    /// Left out because they are Git repositories of their own or cannot be read.
+    pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileState {
+    New,
+    Changed,
+    Deleted,
+    /// Changed in the session and in the folder, in different places.
+    Merged,
+    /// The folder already has it.
+    Same,
+    /// Changed in the folder too; nothing is written.
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderFile {
+    pub path: String,
+    pub state: FileState,
+}
+
+/// What writing to the folder does or did. With a conflict nothing is written at all.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderPlan {
+    pub files: Vec<FolderFile>,
+    pub written: bool,
 }
 
 /// First byte of a binary message: the rest is a picture of the page as JPEG.
@@ -276,6 +360,13 @@ pub enum Reply {
     Files(Vec<String>),
     /// Nothing if the file is no text or too large to show.
     File(Option<String>),
+    Folders(FolderList),
+    Folder(FolderInfo),
+    Plan {
+        plan: FolderPlan,
+        commit: String,
+    },
+    Undone(FolderPlan),
     /// Port of the hub and path that open the preview.
     Preview {
         port: u16,

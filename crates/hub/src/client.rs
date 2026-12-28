@@ -14,7 +14,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{ApiError, Hub, PING, bad_request, check_model, check_name, live, preview, turns};
+use crate::{ApiError, Hub, PING, bad_request, check_model, live, preview, turns};
 
 /// Changes that come close together are sent as one.
 const GATHER: Duration = Duration::from_millis(100);
@@ -80,6 +80,25 @@ pub async fn serve(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
                     }),
                     call => match views.handle(&hub, &call) {
                         Some(result) => result,
+                        // These can take long; the connection stays usable meanwhile. Others keep their order.
+                        None if matches!(
+                            call,
+                            Call::CreateProject(_)
+                                | Call::CreateSession(_)
+                                | Call::Diff { .. }
+                                | Call::Folders { .. }
+                                | Call::ScanFolder(_)
+                                | Call::Apply { .. }
+                                | Call::Undo { .. }
+                        ) =>
+                        {
+                            let (hub, to) = (hub.clone(), to.clone());
+                            tokio::spawn(async move {
+                                let result = answer(&hub, call).await.map_err(|error| error.1);
+                                to.send(text(&ServerMessage::Answer { id, result })).await.ok();
+                            });
+                            continue;
+                        }
                         None => answer(&hub, call).await,
                     },
                 };
@@ -138,13 +157,10 @@ impl Views {
     }
 }
 
-async fn answer(hub: &Arc<Hub>, call: Call) -> Result<Reply, ApiError> {
+pub async fn answer(hub: &Arc<Hub>, call: Call) -> Result<Reply, ApiError> {
     Ok(match call {
-        Call::CreateProject(new) => {
-            check_name(&new.name)?;
-            Reply::Created(hub.db.create_project(&hub.user, &new.name)?)
-        }
-        Call::CreateSession(new) => Reply::Created(hub.create_session(&new)?),
+        Call::CreateProject(new) => Reply::Created(hub.create_project(&new.name, new.folder.as_ref()).await?),
+        Call::CreateSession(new) => Reply::Created(hub.create_session(&new).await?),
         Call::Send(new) => {
             hub.may_session(&new.session, Role::Editor)?;
             new.model.as_deref().map_or(Ok(()), check_model)?;
@@ -182,11 +198,18 @@ async fn answer(hub: &Arc<Hub>, call: Call) -> Result<Reply, ApiError> {
                 None => None,
             })
         }
+        Call::Folders { device, path } => Reply::Folders(hub.list_folders(&device, path).await?),
+        Call::ScanFolder(place) => Reply::Folder(hub.scan_folder(place).await?),
+        Call::Apply { session, commit } => {
+            let (plan, commit) = hub.apply(&session, commit).await?;
+            Reply::Plan { plan, commit }
+        }
+        Call::Undo { session } => Reply::Undone(hub.undo(&session, true).await?),
         Call::Preview { session, port } => {
             let path = preview::open(hub, &session, port)?;
             Reply::Preview { port: hub.preview_port, path }
         }
-        _ => unreachable!("handled by the connection"),
+        _ => return Err(bad_request("this needs an open connection")),
     })
 }
 

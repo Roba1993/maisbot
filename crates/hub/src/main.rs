@@ -2,6 +2,7 @@
 mod client;
 mod db;
 mod files;
+mod folder;
 mod live;
 mod preview;
 mod runner_link;
@@ -36,7 +37,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt, stream};
 use robos_protocol::{
-    AgentEvent, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner, Local, LocalHello,
+    AgentEvent, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner, Local, LocalHello,
     NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode,
     encode,
 };
@@ -184,6 +185,8 @@ impl Hub {
                 Ok(_) => {
                     if let Some(live) = self.db.live(session)?
                         && self.files.restore(&link, &self.place(session)?, &live).await?
+                        // A session that never ran just gets its first files.
+                        && self.db.last_snapshot(session)?.is_some()
                     {
                         let text = "the VM was new; its files were restored from the hub".into();
                         self.db.append(session, None, &Entry::Note { text })?;
@@ -264,17 +267,6 @@ impl Hub {
 
     fn knows(&self, code: &str) -> bool {
         code.as_bytes().ct_eq(self.code.as_bytes()).into()
-    }
-
-    fn create_session(&self, new: &NewSession) -> Result<String, ApiError> {
-        self.may_project(&new.project, Role::Editor)?;
-        check_name(&new.title)?;
-        if let Some(device) = &new.device
-            && !self.db.owns_device(&self.user, device)?
-        {
-            return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
-        }
-        Ok(self.db.create_session(&new.project, &new.title, new.device.as_deref())?)
     }
 
     /// Changes between two states; see `Call::Diff`.
@@ -500,12 +492,9 @@ async fn stop(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) ->
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn open_preview(
-    State(hub): State<Arc<Hub>>,
-    UrlPath((session, port)): UrlPath<(String, u16)>,
-) -> Result<Json<Reply>, ApiError> {
-    let path = preview::open(&hub, &session, port)?;
-    Ok(Json(Reply::Preview { port: hub.preview_port, path }))
+/// The same requests as over the connection of the interface, one at a time.
+async fn call(State(hub): State<Arc<Hub>>, Json(call): Json<Call>) -> Result<Json<Reply>, ApiError> {
+    Ok(Json(client::answer(&hub, call).await?))
 }
 
 #[derive(Deserialize)]
@@ -561,8 +550,7 @@ async fn projects(State(hub): State<Arc<Hub>>) -> Result<Json<Vec<ProjectInfo>>,
 }
 
 async fn create_project(State(hub): State<Arc<Hub>>, Json(request): Json<NewProject>) -> Result<Json<Created>, ApiError> {
-    check_name(&request.name)?;
-    Ok(Json(Created { id: hub.db.create_project(&hub.user, &request.name)? }))
+    Ok(Json(Created { id: hub.create_project(&request.name, request.folder.as_ref()).await? }))
 }
 
 async fn sessions(State(hub): State<Arc<Hub>>) -> Result<Json<Vec<SessionInfo>>, ApiError> {
@@ -570,7 +558,7 @@ async fn sessions(State(hub): State<Arc<Hub>>) -> Result<Json<Vec<SessionInfo>>,
 }
 
 async fn create_session(State(hub): State<Arc<Hub>>, Json(request): Json<NewSession>) -> Result<Json<Created>, ApiError> {
-    Ok(Json(Created { id: hub.create_session(&request)? }))
+    Ok(Json(Created { id: hub.create_session(&request).await? }))
 }
 
 async fn diff(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) -> Result<Vec<u8>, ApiError> {
@@ -586,33 +574,14 @@ async fn client_socket(State(hub): State<Arc<Hub>>, upgrade: WebSocketUpgrade) -
     })
 }
 
-const IMPORT: &str = r#"set -e
-[ -z "$(ls -A)" ] || { echo "the session already holds files" >&2; exit 1; }
-tar -xzf - --no-same-owner
-git init -q
-git add -A
-git commit -q --allow-empty -m Import"#;
-
-/// Unpacks a `tar.gz` into the empty project folder of the session.
-async fn import(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>, body: Bytes) -> Result<StatusCode, ApiError> {
-    hub.may_session(&session, Role::Editor)?;
-    let link = hub.machine_now(&session).await?;
-    let result = link.open(&session, ExecSpec::sh(IMPORT, [])).await?.collect(&body[..], OUTPUT_LIMIT).await?;
-    if result.code != 0 {
-        return Err(bad_request(String::from_utf8_lossy(&result.stderr).trim()));
-    }
-    hub.save_files(&link, &session, None).await?;
-    if let Some(live) = hub.db.live(&session)? {
-        hub.db.set_base(&session, &live.commit)?;
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
 async fn exec(State(hub): State<Arc<Hub>>, body: Bytes) -> Result<Vec<u8>, ApiError> {
     let ExecRequest { session, spec, stdin } = decode(&body).map_err(|_| bad_request("unreadable request"))?;
     hub.may_session(&session, Role::Editor)?;
     let link = hub.machine_now(&session).await?;
     let result = link.open(&session, spec).await?.collect(&stdin[..], OUTPUT_LIMIT).await?;
+    let lock = hub.sync_lock(&session);
+    let _only = lock.lock().await;
+    hub.sync_files(&link, &session).await?;
     Ok(encode(&result))
 }
 
@@ -647,8 +616,7 @@ fn app(hub: Arc<Hub>) -> Router {
         .route("/api/sessions", get(sessions).post(create_session))
         .route("/api/projects", get(projects).post(create_project))
         .route("/api/diff/{session}", get(diff))
-        .route("/api/import/{session}", post(import))
-        .route("/api/preview/{session}/{port}", post(open_preview))
+        .route("/api/call", post(call))
         .route("/api/exec", post(exec))
         .route("/api/latency/{session}", get(latency))
         .route("/api/status", get(status))
@@ -770,7 +738,7 @@ mod tests {
     async fn a_stopped_turn_ends_its_token_and_frees_the_session() {
         let (_, hub) = start().await;
         let project = hub.db.create_project(&hub.user, "p").unwrap();
-        let id = hub.db.create_session(&project, "a", None).unwrap();
+        let id = hub.db.create_session(&project, "a", None, None).unwrap();
         let a = id.as_str();
         hub.db.queue_turn(a, robos_protocol::Agent::Claude, None, "x").unwrap();
         turns::start(&hub, a).unwrap();
@@ -803,7 +771,7 @@ mod tests {
 
         let mut socket = connect("c".repeat(64)).await;
         let project = hub.db.create_project(&hub.user, "p").unwrap();
-        let session = hub.db.create_session(&project, "s", None).unwrap();
+        let session = hub.db.create_session(&project, "s", None, None).unwrap();
         for (id, call) in [
             Call::Follow { session: session.clone(), after: 0 },
             Call::Send(TurnRequest { session: session.clone(), agent: Agent::Codex, model: None, prompt: "hi".into() }),

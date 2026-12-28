@@ -5,6 +5,7 @@ mod changes;
 mod chat;
 mod console;
 mod files;
+mod folders;
 mod platform;
 mod text;
 mod typing;

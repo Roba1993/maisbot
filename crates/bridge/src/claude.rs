@@ -69,6 +69,9 @@ pub async fn turn(settings: &Settings, turn: &Turn, send: &Events) -> Result<()>
         .env("ROBOS_SOCKET", &settings.socket)
         .env("ROBOS_EXEC_TOKEN", &turn.token)
         .env("DISABLE_AUTOUPDATER", "1")
+        // The project is in the VM; whatever is around this folder has nothing to do with it.
+        .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1")
+        .env("GIT_CEILING_DIRECTORIES", settings.work.parent().unwrap_or(&settings.work))
         .current_dir(&settings.work)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
