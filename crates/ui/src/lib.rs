@@ -7,6 +7,7 @@ mod chat;
 mod console;
 mod files;
 mod folders;
+mod look;
 mod panels;
 mod platform;
 mod text;
@@ -14,9 +15,9 @@ mod typing;
 
 use std::borrow::Cow;
 
-use gpui_kit::{component::theme::Theme, prelude::*, *};
+use gpui_kit::{prelude::*, *};
 
-gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu]);
+gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, Folder, FolderOpen, Settings, Sun, Moon]);
 
 pub fn launch(cx: &mut App) {
     gpui_kit::init(cx);
@@ -28,10 +29,7 @@ pub fn launch(cx: &mut App) {
             Cow::Borrowed(include_bytes!("../fonts/JetBrainsMono-Regular.ttf").as_slice()),
         ])
         .expect("fonts load");
-    Theme::update(cx, |theme| {
-        theme.font_family = "IBM Plex Sans".into();
-        theme.mono_font_family = "JetBrains Mono".into();
-    });
+    look::init(cx);
     gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| app::Robos::new(window, cx)))
         .detach_and_log_err(cx);
     cx.activate(true);

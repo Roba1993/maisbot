@@ -164,6 +164,8 @@ Links steht ein Baum aus Projekten und Sessions mit Status: arbeitet, wartet, fe
 | **Browser** | Der Browser der VM zum Zusehen und Bedienen |
 | **Konsole** | Eine Shell in der VM |
 
+Das Aussehen folgt Editoren wie Zed: flache Flächen, dünne Linien, kleine Schrift, eine Statuszeile unten. Es gibt eine helle und eine dunkle Fassung, wählbar oder nach dem System. Ein Test prüft in beiden die Lesbarkeit der wichtigsten Farben.
+
 Einstellungen (Geräte, Grenzen, Netzregeln, KI-Logins, Verbrauch) sind eine eigene Ansicht. Auf schmalen Bildschirmen wechseln sich Baum und Session ab. Aus Test 2 übernehmen wir:
 
 - Syntaxfarben im Browser nur bis zu einer Größengrenze, sonst hängt die Oberfläche.

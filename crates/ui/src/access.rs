@@ -355,8 +355,10 @@ impl Robos {
             h_flex().w_full().child(line(what.to_string(), detail))
         });
         let events = section("recent_logins").children(events);
+        let leave = Button::new("logout").small().label(text("logout")).disabled(busy);
+        let leave = leave.on_click(cx.listener(|this, _, window, cx| this.leave(window, cx)));
         page.child(pair)
-            .child(section("logged_in").children(keys))
+            .child(section("logged_in").children(keys).child(leave))
             .child(section("passkeys").children(passkeys).when(WEB, |list| list.child(add)))
             .child(recovery)
             .child(events)

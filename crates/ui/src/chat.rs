@@ -104,7 +104,9 @@ impl Chat {
                             .w_full()
                             .p_3()
                             .gap_1()
-                            .rounded_lg()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
                             .bg(theme.muted)
                             .child(small().child(format!("→ {agent:?}")))
                             .child(TextView::new(text).selectable(true)),
@@ -113,7 +115,8 @@ impl Chat {
                 Item::Text(text) => row.child(TextView::new(text).selectable(true)).into_any_element(),
                 Item::Tools { steps, open } => {
                     let robos = robos.clone();
-                    let label = format!("{} {} {}", if *open { "▾" } else { "▸" }, steps.len(), language.get("tools"));
+                    let tools = if steps.len() == 1 { "tools_one" } else { "tools" };
+                    let label = format!("{} {} {}", if *open { "▾" } else { "▸" }, steps.len(), language.get(tools));
                     row.child(h_flex().child(Button::new(("tools", ix)).small().ghost().label(label).on_click(
                         move |_, _, cx| {
                             _ = robos.update(cx, |this, cx| {

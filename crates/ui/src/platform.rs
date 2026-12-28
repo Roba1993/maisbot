@@ -32,6 +32,8 @@ pub struct Settings {
     /// Only in the app; browsers have a cookie that no script can read.
     pub key: String,
     pub language: String,
+    /// See `look::LOOKS`.
+    pub look: String,
 }
 
 /// `https://host` becomes `wss://host/client`.

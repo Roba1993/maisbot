@@ -4,11 +4,12 @@ use std::{collections::HashMap, time::Duration};
 use futures_channel::mpsc::UnboundedSender;
 use futures_util::StreamExt;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
@@ -25,6 +26,7 @@ use crate::{
     console::Console,
     files::Files,
     folders::{Picker, Plan, last_name},
+    look,
     panels::{Kind, Panel, SPANS, since},
     platform::{self, Connection, Event, Settings},
     text::Language,
@@ -33,9 +35,12 @@ use crate::{
 /// Below this width the side bar and the session take turns.
 const NARROW: f32 = 860.;
 
+/// Of the tab bar, so that its lower line meets the one of the side bar.
+const TAB_HEIGHT: f32 = 28.;
+
 /// The views of a session. Only one is shown at a time, on every screen size.
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Tab {
+enum View {
     #[default]
     Chat,
     Changes,
@@ -44,8 +49,13 @@ enum Tab {
     Console,
 }
 
-const TABS: [(Tab, &str); 5] =
-    [(Tab::Chat, "chat"), (Tab::Changes, "changes"), (Tab::Files, "files"), (Tab::Browser, "browser"), (Tab::Console, "console")];
+const TABS: [(View, &str); 5] = [
+    (View::Chat, "chat"),
+    (View::Changes, "changes"),
+    (View::Files, "files"),
+    (View::Browser, "browser"),
+    (View::Console, "console"),
+];
 
 /// What to do with the answer to a call.
 pub enum Pending {
@@ -108,7 +118,7 @@ pub struct Robos {
     /// The chosen model of each agent; without one the agent decides.
     models: HashMap<Agent, String>,
     /// The open view of each session.
-    tabs: HashMap<String, Tab>,
+    tabs: HashMap<String, View>,
     /// Whether a narrow window shows the side bar.
     menu: bool,
     form: Option<Form>,
@@ -149,6 +159,8 @@ impl Robos {
                 }
             }),
         ];
+        let look = cx.observe_window_appearance(window, |this, window, cx| look::apply(&this.settings.look, window, cx));
+        let subscriptions = subscriptions.into_iter().chain([look]).collect();
         let mut this = Self {
             state: State::LoggedOut(None),
             access,
@@ -181,6 +193,7 @@ impl Robos {
             connection: Task::ready(()),
             _subscriptions: subscriptions,
         };
+        look::apply(&this.settings.look, window, cx);
         this.begin(window, cx);
         this
     }
@@ -517,7 +530,7 @@ impl Robos {
             prompt,
         };
         self.error = None;
-        self.show_tab(Tab::Chat);
+        self.show_tab(View::Chat);
         self.call(Call::Send(request), Pending::Nothing);
         cx.notify();
     }
@@ -536,16 +549,25 @@ impl Robos {
         div().text_sm().text_color(cx.theme().muted_foreground).child(text)
     }
 
+    pub fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
+        self.language = language;
+        self.settings.language = language.code().into();
+        platform::save(&self.settings);
+        let hint = language.get("message_hint");
+        self.message.update(cx, |state, cx| state.set_placeholder(hint, window, cx));
+        cx.notify();
+    }
+
+    pub fn set_look(&mut self, look: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.look = look.into();
+        platform::save(&self.settings);
+        look::apply(look, window, cx);
+        cx.notify();
+    }
+
     pub fn language_button(&self, cx: &mut Context<Self>) -> Button {
         let button = Button::new("language").ghost().small().label(self.language.get("language"));
-        button.on_click(cx.listener(|this, _, window, cx| {
-            this.language = this.language.next();
-            this.settings.language = this.language.code().into();
-            platform::save(&this.settings);
-            let hint = this.language.get("message_hint");
-            this.message.update(cx, |state, cx| state.set_placeholder(hint, window, cx));
-            cx.notify();
-        }))
+        button.on_click(cx.listener(|this, _, window, cx| this.set_language(this.language.next(), window, cx)))
     }
 
     fn more_button(&self, id: impl Into<ElementId>, kind: Kind, cx: &mut Context<Self>) -> Button {
@@ -553,9 +575,29 @@ impl Robos {
         button.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
     }
 
+    /// A line of the tree. The name fills it, so that it can be hit easily.
+    fn tree_row(&self, button: Button, look: Row, more: Option<Button>, cx: &Context<Self>) -> Div {
+        let Row { icon, label, indent, selected } = look;
+        // A button centers its own label, so the name comes as a child of full width.
+        let name = h_flex().w_full().min_w_0().gap_1p5().children(icon.map(|icon| Icon::new(icon).small()));
+        let name = name.child(div().flex_1().min_w_0().truncate().child(label.clone()));
+        let button = button.accessibility_label(label).child(name);
+        let theme = cx.theme();
+        let (active, hover) = (theme.sidebar_accent, theme.accent);
+        h_flex()
+            .w_full()
+            .h(px(28.))
+            .pl(px(indent))
+            .pr_1()
+            .when(selected, |row| row.bg(active))
+            .when(!selected, |row| row.hover(|row| row.bg(hover)))
+            .child(div().flex_1().min_w_0().child(button.small().text().w_full()))
+            .children(more)
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let text = |key| self.language.get(key);
-        let form = |form: Form| {
+        let form = |form: Form, cx: &mut Context<Self>| {
             let (hint, shown) = match form {
                 Form::Project => (text("project_name"), self.form == Some(form)),
                 Form::Session => (text("session_name"), self.form == Some(form)),
@@ -564,124 +606,122 @@ impl Robos {
                 let submit = cx.listener(|this, _, window, cx| this.submit_form(window, cx));
                 h_flex()
                     .w_full()
+                    .px_2()
+                    .py_1()
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.name).small().aria_label(hint)))
                     .child(Button::new("add").small().primary().label(text("add")).on_click(submit))
             })
         };
-        let (project_form, session_form) = (form(Form::Project), form(Form::Session));
-        let projects = self.overview.projects.iter().enumerate().map(|(ix, project)| {
+        let (project_form, session_form) = (form(Form::Project, cx), form(Form::Session, cx));
+        let mut rows = Vec::new();
+        for (ix, project) in self.overview.projects.iter().enumerate() {
             let id = project.id.clone();
             let open = self.project.as_ref() == Some(&project.id);
-            let sessions = self.overview.sessions.iter().enumerate().filter(|(_, info)| open && info.project == project.id);
+            let icon = if open { IconName::FolderOpen } else { IconName::Folder };
+            let button = Button::new(("project", ix)).toggled(open);
+            let button = button.on_click(cx.listener(move |this, _, _, cx| {
+                this.project = Some(id.clone());
+                cx.notify();
+            }));
+            let more = open.then(|| self.more_button(("project-more", ix), Kind::Project(project.id.clone()), cx));
+            rows.push(self.tree_row(button, Row::new(Some(icon), project.name.clone(), 8.), more, cx));
+            if !open {
+                continue;
+            }
+            for (ix, info) in self.overview.sessions.iter().enumerate().filter(|(_, info)| info.project == project.id) {
+                let id = info.id.clone();
+                let sign = if info.working {
+                    "● "
+                } else if info.waiting > 0 {
+                    "… "
+                } else if info.failed {
+                    "! "
+                } else {
+                    ""
+                };
+                let shown = self.chat.as_ref().is_some_and(|chat| chat.session == info.id);
+                let button = Button::new(("session", ix)).toggled(shown);
+                let button = button.on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)));
+                let more = shown.then(|| self.more_button(("session-more", ix), Kind::Session(info.id.clone()), cx));
+                let look = Row { selected: shown, ..Row::new(None, format!("{sign}{}", info.title), 28.) };
+                rows.push(self.tree_row(button, look, more, cx));
+            }
+            if project.role >= Role::Editor {
+                let button = Button::new("new-session");
+                let button = button.on_click(cx.listener(|this, _, window, cx| this.open_form(Form::Session, window, cx)));
+                rows.push(self.tree_row(button, Row::new(Some(IconName::Plus), text("new_session"), 28.), None, cx));
+                rows.extend(form(Form::Session, cx));
+            }
+        }
+        // Without an open project the form would have no place in the tree.
+        let session_form = session_form.filter(|_| self.project.is_none());
+        let new = Button::new("new-project");
+        let new = new.on_click(cx.listener(|this, _, window, cx| this.open_form(Form::Project, window, cx)));
+        let from_folder = Button::new("folder-project");
+        let from_folder = from_folder.on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)));
+        let head = self.bar(cx).px_3().child(self.hint(text("projects"), cx));
+        v_flex().size_full().bg(cx.theme().sidebar).child(head).child(
             v_flex()
-                .gap_1()
+                .id("projects")
+                .flex_1()
+                .min_h_0()
+                .py_1()
                 .items_start()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_1()
-                        .child(Button::new(("project", ix)).ghost().selected(open).label(project.name.clone()).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.project = Some(id.clone());
-                                cx.notify();
-                            }),
-                        ))
-                        .when(open, |row| {
-                            row.child(self.more_button(("project-more", ix), Kind::Project(project.id.clone()), cx))
-                        }),
-                )
-                .children(sessions.map(|(ix, info)| {
-                    let id = info.id.clone();
-                    let sign = if info.working {
-                        "● "
-                    } else if info.waiting > 0 {
-                        "… "
-                    } else if info.failed {
-                        "! "
-                    } else {
-                        ""
-                    };
-                    let shown = self.chat.as_ref().is_some_and(|chat| chat.session == info.id);
-                    let button = Button::new(("session", ix)).small().ghost().selected(shown);
-                    let more = self.more_button(("session-more", ix), Kind::Session(info.id.clone()), cx);
-                    h_flex()
-                        .w_full()
-                        .pl_4()
-                        .gap_1()
-                        .child(
-                            button
-                                .label(format!("{sign}{}", info.title))
-                                .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx))),
-                        )
-                        .when(shown, |row| row.child(more))
-                }))
-                .when(open && project.role >= Role::Editor, |list| {
-                    let button = Button::new("new-session").small().ghost().label(format!("+ {}", text("new_session")));
-                    list.child(
-                        div()
-                            .pl_4()
-                            .child(button.on_click(cx.listener(|this, _, window, cx| this.open_form(Form::Session, window, cx)))),
-                    )
-                })
-        });
-        let projects: Vec<_> = projects.collect();
+                .overflow_y_scroll()
+                .when(rows.is_empty(), |list| list.child(self.hint(text("no_projects"), cx).px_3().py_1()))
+                .children(rows)
+                .children(session_form)
+                .child(div().h_2())
+                .child(self.tree_row(new, Row::new(Some(IconName::Plus), text("new_project"), 8.), None, cx))
+                .children(project_form)
+                .child(self.tree_row(from_folder, Row::new(Some(IconName::Plus), text("project_from_folder"), 8.), None, cx)),
+        )
+    }
+
+    /// The line above the side bar and the session.
+    fn bar(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        h_flex().w_full().h(px(TAB_HEIGHT)).flex_none().bg(theme.tab_bar).border_b_1().border_color(theme.border)
+    }
+
+    /// The line at the bottom: what is connected, and the ways to the settings.
+    fn render_status(&self, cx: &mut Context<Self>) -> Div {
+        let text = |key| self.language.get(key);
         let online = self.overview.devices.iter().filter(|device| device.online).map(|device| device.name.as_str());
         let online = online.collect::<Vec<_>>().join(", ");
-        v_flex()
-            .size_full()
-            .p_2()
-            .gap_2()
-            .child(
-                v_flex()
-                    .id("projects")
-                    .flex_1()
-                    .min_h_0()
-                    .gap_2()
-                    .items_start()
-                    .overflow_y_scroll()
-                    .when(projects.is_empty(), |list| list.child(self.hint(text("no_projects"), cx)))
-                    .children(projects)
-                    .children(session_form)
-                    .child(
-                        Button::new("new-project")
-                            .small()
-                            .label(format!("+ {}", text("new_project")))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_form(Form::Project, window, cx))),
-                    )
-                    .children(project_form)
-                    .child(
-                        Button::new("folder-project")
-                            .small()
-                            .label(format!("+ {}", text("project_from_folder")))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx))),
-                    ),
-            )
-            .child(self.hint(if online.is_empty() { text("no_device") } else { format!("● {online}").into() }, cx))
-            .when(!self.overview.agents, |bar| bar.child(self.hint(text("agents_starting"), cx)))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("settings")
-                            .ghost()
-                            .small()
-                            .label(text("settings"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Settings, window, cx))),
-                    )
-                    .child(
-                        Button::new("access")
-                            .ghost()
-                            .small()
-                            .label(text("access"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Access, window, cx))),
-                    ),
-            )
-            .child(h_flex().gap_2().child(self.language_button(cx)).child(
-                Button::new("logout").ghost().small().label(text("logout")).on_click(cx.listener(|this, _, window, cx| {
-                    this.leave(window, cx);
-                })),
-            ))
+        let state = if matches!(self.state, State::Connecting) {
+            text("connecting")
+        } else if online.is_empty() {
+            text("no_device")
+        } else if !self.overview.agents {
+            text("agents_starting")
+        } else {
+            format!("● {online}").into()
+        };
+        let dark = cx.theme().is_dark();
+        let panel = |id: &'static str, kind: Kind, cx: &mut Context<Self>| {
+            let open = self.panel.as_ref().is_some_and(|panel| panel.kind == kind);
+            let button = Button::new(id).xsmall().ghost().label(text(id)).selected(open);
+            button.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
+        };
+        let (settings, access) = (panel("settings", Kind::Settings, cx), panel("access", Kind::Access, cx));
+        let look = Button::new("look").xsmall().ghost().icon(if dark { IconName::Sun } else { IconName::Moon });
+        let look = look.tooltip(text("look_switch")).on_click(cx.listener(move |this, _, window, cx| {
+            this.set_look(if dark { "light" } else { "dark" }, window, cx);
+        }));
+        let theme = cx.theme();
+        h_flex()
+            .w_full()
+            .h(px(28.))
+            .flex_none()
+            .px_2()
+            .gap_1()
+            .bg(theme.status_bar)
+            .border_t_1()
+            .border_color(theme.border)
+            .child(div().flex_1().min_w_0().truncate().px_1().text_xs().text_color(theme.muted_foreground).child(state))
+            .children([access, settings, look])
     }
 
     pub fn browse_folders(&mut self, device: String, path: Option<String>, cx: &mut Context<Self>) {
@@ -919,13 +959,13 @@ impl Robos {
     /// Starts what the open tab needs. Pictures of the page only come while somebody looks.
     fn show_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab();
-        if tab == Tab::Browser && !self.browser.open && self.send.is_some() {
+        if tab == View::Browser && !self.browser.open && self.send.is_some() {
             self.open_browser();
-        } else if tab != Tab::Browser && self.browser.open {
+        } else if tab != View::Browser && self.browser.open {
             self.browser.clear(window);
             self.tell(Call::CloseBrowser);
         }
-        if tab == Tab::Console {
+        if tab == View::Console {
             self.reopen_console();
             self.console.focus(window, cx);
         }
@@ -938,11 +978,11 @@ impl Robos {
         self.tell(Call::CloseConsole);
     }
 
-    fn tab(&self) -> Tab {
+    fn tab(&self) -> View {
         self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)).copied().unwrap_or_default()
     }
 
-    fn show_tab(&mut self, tab: Tab) {
+    fn show_tab(&mut self, tab: View) {
         if let Some(chat) = &self.chat {
             self.tabs.insert(chat.session.clone(), tab);
         }
@@ -951,37 +991,31 @@ impl Robos {
     /// The tabs of the session and the view of the open one.
     fn render_session(&self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let open = self.tab();
-        let tabs = TABS.iter().enumerate().map(|(ix, &(tab, key))| {
-            let button = Button::new(("tab", ix)).small().ghost().label(self.language.get(key)).selected(tab == open);
-            button.on_click(cx.listener(move |this, _, window, cx| {
-                this.show_tab(tab);
+        let tabs = TabBar::new("tabs")
+            .selected_index(TABS.iter().position(|(tab, _)| *tab == open).unwrap_or_default())
+            .children(TABS.iter().map(|(_, key)| Tab::new().label(self.language.get(key))))
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                this.show_tab(TABS[*ix].0);
                 this.show_view(window, cx);
+                cx.notify();
+            }));
+        let menu = narrow.then(|| {
+            let button = Button::new("menu").small().ghost().icon(IconName::Menu).tooltip(self.language.get("menu"));
+            button.on_click(cx.listener(|this, _, _, cx| {
+                this.menu = true;
                 cx.notify();
             }))
         });
-        let tabs: Vec<_> = tabs.collect();
-        let title = self.current().map(|info| SharedString::from(info.title.clone())).filter(|_| narrow);
-        let bar = h_flex()
-            .w_full()
-            .p_2()
-            .gap_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .when(narrow, |bar| {
-                bar.child(Button::new("menu").small().icon(IconName::Menu).tooltip(self.language.get("menu")).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.menu = true;
-                        cx.notify();
-                    }),
-                ))
-            })
-            .when(self.chat.is_some() && self.picker.is_none() && self.panel.is_none(), |bar| bar.children(tabs))
-            .children(title.map(|title| self.hint(title, cx).truncate()));
+        let shows_tabs = self.chat.is_some() && self.picker.is_none() && self.panel.is_none();
+        let bar = self
+            .bar(cx)
+            .children(menu)
+            .when(shows_tabs, |bar| bar.items_start().child(div().h(px(TAB_HEIGHT)).flex_1().min_w_0().child(tabs)));
         let view = match open {
             _ if self.panel.is_some() => {
                 let render = |panel: &Panel| match panel.kind {
                     Kind::Access => self.render_access(panel.page(self.language, cx), cx).into_any_element(),
-                    _ => panel.render(&self.overview, self.language, self.error.is_some(), cx),
+                    _ => panel.render(&self.overview, self.language, self.error.is_some(), &self.settings.look, cx),
                 };
                 div().size_full().children(self.panel.as_ref().map(render)).into_any_element()
             }
@@ -989,8 +1023,8 @@ impl Robos {
                 let picker = self.picker.as_ref().map(|picker| picker.render(&self.overview.devices, self.language, cx));
                 div().size_full().children(picker).into_any_element()
             }
-            Tab::Chat => self.render_chat(cx).into_any_element(),
-            Tab::Changes => {
+            View::Chat => self.render_chat(cx).into_any_element(),
+            View::Changes => {
                 let view = match &self.plan {
                     Some(plan) => plan.render(self.language, self.writing, cx),
                     None => self.changes.render(self.language, self.last_state(), narrow, cx),
@@ -998,9 +1032,9 @@ impl Robos {
                 let view = div().flex_1().min_h_0().w_full().child(view);
                 v_flex().size_full().children(self.folder_bar(cx)).child(view).into_any_element()
             }
-            Tab::Files => self.files.render(self.language, cx),
-            Tab::Browser => self.browser.render(self.language, cx),
-            Tab::Console => self.console.render(self.language, window, cx),
+            View::Files => self.files.render(self.language, cx),
+            View::Browser => self.browser.render(self.language, cx),
+            View::Console => self.console.render(self.language, window, cx),
         };
         let error = self.error.clone().map(|error| {
             let close = Button::new("error-close").small().ghost().label(self.language.get("close"));
@@ -1036,8 +1070,9 @@ impl Robos {
         v_flex().size_full().min_w_0().child(chat.render(self.language, cx)).when(self.may_edit(), |view| {
             view.child(
                 v_flex()
-                    .p_3()
+                    .p_2()
                     .gap_2()
+                    .bg(cx.theme().sidebar)
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(Textarea::new(&self.message).aria_label(text("message")))
@@ -1068,19 +1103,34 @@ impl Robos {
     }
 }
 
+/// How a line of the tree looks.
+struct Row {
+    icon: Option<IconName>,
+    label: SharedString,
+    indent: f32,
+    selected: bool,
+}
+
+impl Row {
+    fn new(icon: Option<IconName>, label: impl Into<SharedString>, indent: f32) -> Self {
+        Self { icon, label: label.into(), indent, selected: false }
+    }
+}
+
 impl Render for Robos {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = v_flex().size_full().bg(cx.theme().background).text_color(cx.theme().foreground);
         if let State::LoggedOut(reason) = &self.state {
             return root.child(self.render_login(reason.clone(), cx));
         }
-        let connecting = matches!(self.state, State::Connecting);
-        let root = root.when(connecting, |root| root.child(self.hint(self.language.get("connecting"), cx).px_4().py_1()));
         let (narrow, border) = (window.viewport_size().width < px(NARROW), cx.theme().border);
         if narrow {
             let view = if self.menu { self.render_sidebar(cx) } else { self.render_session(true, window, cx) };
-            return root.child(div().flex_1().min_h_0().w_full().child(view));
+            // A phone needs its height for the session itself.
+            let status = self.menu.then(|| self.render_status(cx));
+            return root.child(div().flex_1().min_h_0().w_full().child(view)).children(status);
         }
+        let status = self.render_status(cx);
         let column = || div().h_full().min_w_0();
         root.child(
             h_flex()
@@ -1091,5 +1141,6 @@ impl Render for Robos {
                 .child(column().w(px(240.)).flex_none().border_r_1().border_color(border).child(self.render_sidebar(cx)))
                 .child(column().flex_1().child(self.render_session(false, window, cx))),
         )
+        .child(status)
     }
 }

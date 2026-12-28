@@ -7,6 +7,7 @@ use robos_api::ConsoleInput;
 
 use crate::{
     app::Robos,
+    look::{Palette, palette},
     text::Language,
     typing::{Typed, Typing},
 };
@@ -26,19 +27,11 @@ pub struct Console {
     scrolled: f32,
 }
 
-/// The colors of a dark terminal, on every theme.
-const COLORS: [u32; 16] = [
-    0x1e1e1e, 0xf14c4c, 0x23d18b, 0xe5e510, 0x3b8eea, 0xd670d6, 0x29b8db, 0xd4d4d4, 0x7f7f7f, 0xff7b72, 0x56d364, 0xf2f27a,
-    0x79c0ff, 0xe2a4e2, 0x7ee0f0, 0xffffff,
-];
-const BACKGROUND: u32 = 0x1e1e1e;
-const FOREGROUND: u32 = 0xd4d4d4;
-
-fn color(color: vt100::Color, default: u32) -> u32 {
+fn color(color: vt100::Color, default: u32, palette: &Palette) -> u32 {
     match color {
         vt100::Color::Default => default,
         vt100::Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
-        vt100::Color::Idx(ix @ 0..16) => COLORS[ix as usize],
+        vt100::Color::Idx(ix @ 0..16) => palette.colors[ix as usize],
         vt100::Color::Idx(ix @ 16..232) => {
             let level = |n: u32| if n == 0 { 0 } else { 55 + 40 * n };
             let ix = u32::from(ix) - 16;
@@ -159,7 +152,7 @@ impl Console {
     }
 
     /// Lines as text with runs of the same look, and the place of the cursor.
-    fn lines(&self, font: &Font) -> (Vec<Line>, Option<(u16, u16)>) {
+    fn lines(&self, font: &Font, palette: &Palette) -> (Vec<Line>, Option<(u16, u16)>) {
         let screen = self.screen.screen();
         let (rows, columns) = sizes(screen);
         let lines = (0..rows).map(|row| {
@@ -167,7 +160,8 @@ impl Console {
             for column in 0..columns {
                 let Some(cell) = screen.cell(row, column).filter(|cell| !cell.is_wide_continuation()) else { continue };
                 let shown = if cell.has_contents() { cell.contents() } else { " " };
-                let (mut front, mut back) = (color(cell.fgcolor(), FOREGROUND), color(cell.bgcolor(), BACKGROUND));
+                let (mut front, mut back) =
+                    (color(cell.fgcolor(), palette.front, palette), color(cell.bgcolor(), palette.back, palette));
                 if cell.inverse() {
                     (front, back) = (back, front);
                 }
@@ -175,7 +169,7 @@ impl Console {
                     len: shown.len(),
                     font: font.clone(),
                     color: rgb(front).into(),
-                    background_color: (back != BACKGROUND).then(|| rgb(back).into()),
+                    background_color: (back != palette.back).then(|| rgb(back).into()),
                     underline: cell.underline().then(UnderlineStyle::default),
                     strikethrough: None,
                 };
@@ -205,8 +199,9 @@ impl Console {
     }
 
     pub fn render(&self, language: Language, window: &Window, cx: &mut Context<Robos>) -> AnyElement {
+        let palette = palette(cx.theme().is_dark());
         let (font, cell) = Self::cell(window, cx);
-        let (lines, cursor) = self.lines(&font);
+        let (lines, cursor) = self.lines(&font, palette);
         let (robos, focused) = (cx.entity().downgrade(), self.typing.read(cx).focus.is_focused(window));
         let typing = self.typing.clone();
         let screen = canvas(
@@ -226,7 +221,7 @@ impl Console {
                 if let Some((row, column)) = cursor {
                     let at = bounds.origin + point(cell.width * f32::from(column), cell.height * f32::from(row));
                     let opacity = if focused { 0.6 } else { 0.25 };
-                    window.paint_quad(fill(Bounds::new(at, cell), Hsla::from(rgb(FOREGROUND)).opacity(opacity)));
+                    window.paint_quad(fill(Bounds::new(at, cell), Hsla::from(rgb(palette.front)).opacity(opacity)));
                 }
             },
         );
@@ -239,7 +234,7 @@ impl Console {
             .size_full()
             .relative()
             .p_2()
-            .bg(rgb(BACKGROUND))
+            .bg(rgb(palette.back))
             .overflow_hidden()
             .track_focus(&self.typing.read(cx).focus)
             .child(screen.size_full())
@@ -271,7 +266,7 @@ impl Console {
                     cx.stop_propagation();
                 }
             }))
-            .children(hint.map(|hint| div().absolute().bottom_2().left_2().text_color(rgb(0xe5e510)).child(hint)))
+            .children(hint.map(|hint| div().absolute().bottom_2().left_2().text_color(rgb(palette.colors[3])).child(hint)))
             .into_any_element()
     }
 }
@@ -282,6 +277,7 @@ mod tests {
     use gpui_kit::{Keystroke, Modifiers};
 
     use super::{bytes, color};
+    use crate::look::DARK;
 
     #[test]
     fn keys_become_terminal_input() {
@@ -297,8 +293,8 @@ mod tests {
 
     #[test]
     fn numbered_colors_are_known() {
-        assert_eq!(color(vt100::Color::Idx(196), 0), 0xff0000);
-        assert_eq!(color(vt100::Color::Idx(255), 0), 0xeeeeee);
-        assert_eq!(color(vt100::Color::Default, 7), 7);
+        assert_eq!(color(vt100::Color::Idx(196), 0, &DARK), 0xff0000);
+        assert_eq!(color(vt100::Color::Idx(255), 0, &DARK), 0xeeeeee);
+        assert_eq!(color(vt100::Color::Default, 7, &DARK), 7);
     }
 }

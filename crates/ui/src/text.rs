@@ -26,6 +26,10 @@ impl Language {
         LANGUAGES[self.0].0
     }
 
+    pub fn codes() -> impl Iterator<Item = &'static str> {
+        LANGUAGES.iter().map(|(code, _)| *code)
+    }
+
     pub fn next(self) -> Self {
         Self((self.0 + 1) % LANGUAGES.len())
     }

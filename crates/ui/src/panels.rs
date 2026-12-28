@@ -9,7 +9,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use robos_api::{Overview, Role, Usage, UsageRow};
 
-use crate::{app::Robos, platform, text::Language};
+use crate::{app::Robos, look::LOOKS, platform, text::Language};
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 /// Days that the usage is added up for.
@@ -80,11 +80,18 @@ impl Panel {
         v_flex().id("panel").size_full().p_4().gap_4().items_start().overflow_y_scroll().child(head)
     }
 
-    pub fn render(&self, overview: &Overview, language: Language, error: bool, cx: &mut Context<Robos>) -> AnyElement {
+    pub fn render(
+        &self,
+        overview: &Overview,
+        language: Language,
+        error: bool,
+        look: &str,
+        cx: &mut Context<Robos>,
+    ) -> AnyElement {
         let text = |key| language.get(key);
         let page = self.page(language, cx);
         match &self.kind {
-            Kind::Settings => self.render_settings(page, overview, language, cx).into_any_element(),
+            Kind::Settings => self.render_settings(page, overview, language, look, cx).into_any_element(),
             Kind::Access => page.into_any_element(),
             Kind::Project(id) => {
                 let Some(project) = overview.projects.iter().find(|project| project.id == *id) else {
@@ -160,6 +167,7 @@ impl Panel {
         page: Stateful<Div>,
         overview: &Overview,
         language: Language,
+        look: &str,
         cx: &mut Context<Robos>,
     ) -> Stateful<Div> {
         let text = |key| language.get(key);
@@ -214,7 +222,12 @@ impl Panel {
                     .gap_2()
                     .text_sm()
                     .child(div().flex_1().min_w_0().truncate().child(name))
-                    .child(div().flex_none().text_color(muted).child(format!("{turns} {}", text("tasks"))))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(muted)
+                            .child(format!("{turns} {}", text(if turns == 1 { "tasks_one" } else { "tasks" }))),
+                    )
                     .child(div().flex_none().child(format!("{} → {}", short(usage.input), short(usage.output))))
             };
             v_flex()
@@ -229,7 +242,25 @@ impl Panel {
                 .child(line(text("total").to_string(), turns, sum))
         });
         let usage: Vec<_> = usage.collect();
+        let spoken = language.code();
+        let looks = LOOKS.iter().enumerate().map(|(ix, name)| {
+            let on = look == *name || (ix == 0 && !LOOKS.contains(&look));
+            let button = Button::new(("look", ix)).small().selected(on).label(text(name));
+            button.on_click(cx.listener(move |this, _, window, cx| this.set_look(name, window, cx)))
+        });
+        let looks: Vec<_> = looks.collect();
+        let languages = Language::codes().enumerate().map(|(ix, code)| {
+            let button = Button::new(("speak", ix)).small().selected(code == spoken).label(Language::find(code).get("own_name"));
+            button.on_click(cx.listener(move |this, _, window, cx| this.set_language(Language::find(code), window, cx)))
+        });
+        let languages: Vec<_> = languages.collect();
         page.child(
+            section("appearance")
+                .child(h_flex().gap_2().children(looks))
+                .child(hint(text("language_name")))
+                .child(h_flex().gap_2().children(languages)),
+        )
+        .child(
             section("devices")
                 .children(devices)
                 .when(overview.devices.is_empty(), |list| list.child(hint(text("no_device"))))
