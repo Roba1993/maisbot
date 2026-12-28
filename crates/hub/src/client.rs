@@ -265,6 +265,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.remove_passkey(who, &id)?;
             Reply::Nothing
         }
+        Call::NewKey { name } => Reply::Key(hub.new_key(who, &name)?),
         Call::NewRecovery => Reply::Recovery(hub.new_recovery(who)?),
         Call::Permit { session, id, permission } => {
             hub.may_session(who, &session, Role::Editor)?;
@@ -297,7 +298,7 @@ pub fn status(hub: &Hub, who: &Caller) -> Result<Status> {
     Ok(Status { version: env!("CARGO_PKG_VERSION"), devices, agents: now.agents, working })
 }
 
-fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
+pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
     let online = hub.runners.borrow();
     let device = |(id, name): (String, String)| {
         let max_vms = online.get(&id).map(|link| link.max_vms);

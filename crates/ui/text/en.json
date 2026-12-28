@@ -208,5 +208,14 @@
   "the server is not reachable": "the server is not reachable",
   "the server refuses the key": "the server refuses the key",
   "the command is empty": "the command is empty",
-  "this question is no longer open": "this question is no longer open"
+  "this question is no longer open": "this question is no longer open",
+  "add_hub": "robos itself",
+  "hub_hint": "With this an agent can create projects and other sessions, give tasks to other agents and read their answers. It asks you before every change, unless you choose otherwise below.",
+  "kind_mcp": "Program",
+  "programs": "Other programs",
+  "programs_hint": "Other AI programs can use robos as an MCP server: {} with the key as \"Authorization: Bearer …\". They work in your name, but cannot reach this page.",
+  "key_once": "Copy it now, it is not shown again.",
+  "new_key": "Create key",
+  "program_name": "Name of the program",
+  "event_key_new": "Key created"
 }

@@ -383,6 +383,10 @@ impl Robos {
                     self.access.codes = Some(codes);
                     self.call(Call::Access, Pending::Access);
                 }
+                (Some(Pending::Access), Ok(Reply::Key(key))) => {
+                    self.access.key = Some(cx.new(|cx| InputState::new(window, cx).default_value(key)));
+                    self.call(Call::Access, Pending::Access);
+                }
                 (Some(Pending::AccessChanged), Ok(_)) => {
                     self.access.found = None;
                     self.access.code.update(cx, |state, cx| state.set_value("", window, cx));
@@ -796,7 +800,7 @@ impl Robos {
             }
         }
         if kind == Kind::Access {
-            (self.access.found, self.access.codes) = (None, None);
+            (self.access.found, self.access.codes, self.access.key) = (None, None, None);
             self.call(Call::Access, Pending::Access);
         }
         if kind == Kind::Connectors {

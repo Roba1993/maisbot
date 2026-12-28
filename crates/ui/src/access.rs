@@ -42,6 +42,10 @@ pub struct AccessView {
     pub found: Option<(String, PairInfo)>,
     /// New recovery codes.
     pub codes: Option<Vec<String>>,
+    /// Name for a new key of another program.
+    program: Entity<InputState>,
+    /// That key, as long as the page is open.
+    pub key: Option<Entity<InputState>>,
     task: Task<()>,
 }
 
@@ -49,13 +53,14 @@ impl AccessView {
     pub fn new(window: &mut Window, cx: &mut Context<Robos>) -> Self {
         let code = cx.new(|cx| InputState::new(window, cx));
         let name = cx.new(|cx| InputState::new(window, cx).default_value("Passkey"));
+        let program = cx.new(|cx| InputState::new(window, cx));
         let (step, task) = (Step::Ask, Task::ready(()));
-        Self { step, busy: false, data: None, code, name, found: None, codes: None, task }
+        Self { step, busy: false, data: None, code, name, found: None, codes: None, program, key: None, task }
     }
 
     /// Forgets what belongs to a login.
     pub fn clear(&mut self) {
-        (self.busy, self.data, self.found, self.codes) = (false, None, None, None);
+        (self.busy, self.data, self.found, self.codes, self.key) = (false, None, None, None, None);
         self.step = Step::Ask;
     }
 }
@@ -309,7 +314,8 @@ impl Robos {
             let id = key.id.clone();
             let name = if key.name.is_empty() { kind(key.kind, language).to_string() } else { key.name.clone() };
             let seen = if key.current { text("this_one") } else { ago(key.seen, language) };
-            let detail = format!("{} · {} · {seen}", kind(key.kind, language), key.address);
+            let detail = [kind(key.kind, language), key.address.as_str(), &seen];
+            let detail = detail.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
             let block =
                 Button::new(("block", ix)).small().ghost().label(text("block")).on_click(cx.listener(move |this, _, _, cx| {
                     this.call(Call::Revoke { id: id.clone() }, Pending::AccessChanged);
@@ -348,6 +354,26 @@ impl Robos {
                 ))
             });
 
+        let address = format!("{}/mcp", self.settings.hub.trim_end_matches('/'));
+        let programs = section("programs").child(self.hint(text("programs_hint").replace("{}", &address).into(), cx));
+        let programs = programs.children(self.access.key.as_ref().map(|key| {
+            v_flex()
+                .gap_1()
+                .child(Input::new(key).aria_label(text("key")).w(px(480.)).max_w_full())
+                .child(self.hint(text("key_once"), cx))
+        }));
+        let create = Button::new("key-new").small().disabled(busy).label(text("new_key"));
+        let create = create.on_click(cx.listener(|this, _, window, cx| {
+            let name = this.access.program.read(cx).value().trim().to_owned();
+            if !name.is_empty() {
+                this.call_with_passkey(Call::NewKey { name }, Pending::Access, window, cx);
+            }
+        }));
+        let programs = programs.when(WEB, |list| {
+            let name = Input::new(&self.access.program).small().aria_label(text("program_name"));
+            list.child(h_flex().gap_2().child(div().w(px(200.)).child(name)).child(create))
+        });
+
         let events = access.events.iter().map(|event| {
             let what = language.get(&format!("event_{}", event.what));
             let detail = [event.name.as_str(), event.address.as_str(), &ago(event.at, language)];
@@ -360,6 +386,7 @@ impl Robos {
         page.child(pair)
             .child(section("logged_in").children(keys).child(leave))
             .child(section("passkeys").children(passkeys).when(WEB, |list| list.child(add)))
+            .child(programs)
             .child(recovery)
             .child(events)
     }
@@ -370,6 +397,7 @@ fn kind(kind: AccessKind, language: Language) -> SharedString {
         AccessKind::Browser => "kind_browser",
         AccessKind::App => "kind_app",
         AccessKind::Runner => "kind_runner",
+        AccessKind::Mcp => "kind_mcp",
     })
 }
 

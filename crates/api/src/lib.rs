@@ -204,6 +204,8 @@ pub enum AccessKind {
     /// The app or the command line.
     App,
     Runner,
+    /// Another program that may only use the tools of the hub.
+    Mcp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +289,8 @@ pub enum ConnectorTarget {
     Http(String),
     /// Command that starts an MCP server in the VM of the session.
     Command(String),
+    /// The hub's own tools: the agent manages projects and other sessions.
+    Hub,
 }
 
 /// When the user is asked before a tool of a connector runs.
@@ -434,6 +438,10 @@ pub enum Call {
     },
     RemovePasskey {
         id: String,
+    },
+    /// Creates a key for another program that uses the hub's tools.
+    NewKey {
+        name: String,
     },
     /// Replaces all recovery codes.
     NewRecovery,
@@ -615,6 +623,8 @@ pub enum Reply {
     Access(Access),
     Pair(PairInfo),
     Recovery(Vec<String>),
+    /// Shown once; the hub does not keep it.
+    Key(String),
     Connectors(Vec<Connector>),
     Tools(Vec<ToolInfo>),
     /// Port of the hub and path that open the preview.

@@ -339,6 +339,22 @@ impl Hub {
         Ok(self.db.log_access(Some(&who.user), "passkey_removed", &name, "")?)
     }
 
+    pub fn new_key(&self, who: &Caller, name: &str) -> Result<String, ApiError> {
+        self.proven(who)?;
+        crate::check_name(name)?;
+        let (key, name) = (random_code(), name.trim());
+        self.db.add_key(&NewKey {
+            hash: &hash(&key),
+            user: &who.user,
+            kind: AccessKind::Mcp,
+            name,
+            address: "",
+            device: None,
+        })?;
+        self.db.log_access(Some(&who.user), "key_new", name, "")?;
+        Ok(key)
+    }
+
     pub fn new_recovery(&self, who: &Caller) -> Result<Vec<String>, ApiError> {
         self.proven(who)?;
         self.recovery_codes(&who.user)
@@ -555,7 +571,8 @@ async fn serve_pair(hub: &Hub, mut socket: WebSocket, address: IpAddr) -> Result
     let mut request: PairRequest = serde_json::from_slice(&first.into_data())?;
     request.name = request.name.chars().filter(|c| !c.is_control()).take(60).collect();
     let device = match request.kind {
-        AccessKind::Browser => false,
+        // Keys for other programs are created in the interface.
+        AccessKind::Browser | AccessKind::Mcp => false,
         AccessKind::App => request.device.is_none(),
         AccessKind::Runner => {
             request.device.as_ref().is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))

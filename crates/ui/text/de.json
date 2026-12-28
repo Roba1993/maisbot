@@ -208,5 +208,14 @@
   "the server is not reachable": "Der Server ist nicht erreichbar",
   "the server refuses the key": "Der Server lehnt den Schlüssel ab",
   "the command is empty": "Der Befehl fehlt",
-  "this question is no longer open": "Diese Frage ist nicht mehr offen"
+  "this question is no longer open": "Diese Frage ist nicht mehr offen",
+  "add_hub": "robos selbst",
+  "hub_hint": "Damit kann eine KI Projekte und andere Sessions anlegen, anderen KIs Aufträge geben und deren Antworten lesen. Vor jeder Änderung fragt sie dich, wenn du es unten nicht anders einstellst.",
+  "kind_mcp": "Programm",
+  "programs": "Andere Programme",
+  "programs_hint": "Andere KI-Programme können robos als MCP-Server benutzen: {} mit dem Schlüssel als „Authorization: Bearer …“. Sie arbeiten in deinem Namen, aber ohne Zugriff auf diese Seite.",
+  "key_once": "Kopiere ihn jetzt, er wird nicht noch einmal gezeigt.",
+  "new_key": "Schlüssel erstellen",
+  "program_name": "Name des Programms",
+  "event_key_new": "Schlüssel erstellt"
 }

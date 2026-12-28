@@ -169,6 +169,28 @@ CREATE TABLE connectors (
 ) STRICT;
 ";
 
+/// SQLite cannot change a condition of a table.
+const MCP_KEYS: &str = "
+CREATE TABLE new_keys (
+    id TEXT PRIMARY KEY,
+    hash TEXT NOT NULL UNIQUE,
+    user TEXT NOT NULL REFERENCES users,
+    kind TEXT NOT NULL CHECK (kind IN ('browser', 'app', 'runner', 'mcp')),
+    name TEXT NOT NULL,
+    address TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    seen INTEGER NOT NULL,
+    proved INTEGER NOT NULL,
+    device TEXT REFERENCES devices
+) STRICT;
+INSERT INTO new_keys SELECT * FROM keys;
+DROP TABLE keys;
+ALTER TABLE new_keys RENAME TO keys;
+";
+
+/// What each version added to the one before, starting with version 8.
+const UPDATES: [&str; 2] = [CONNECTORS, MCP_KEYS];
+
 pub struct Db {
     connection: Mutex<Connection>,
     /// Number of the newest event, for clients that follow a session.
@@ -215,6 +237,7 @@ fn kind_name(kind: AccessKind) -> &'static str {
         AccessKind::Browser => "browser",
         AccessKind::App => "app",
         AccessKind::Runner => "runner",
+        AccessKind::Mcp => "mcp",
     }
 }
 
@@ -223,6 +246,7 @@ fn kind(name: &str) -> Result<AccessKind> {
         "browser" => AccessKind::Browser,
         "app" => AccessKind::App,
         "runner" => AccessKind::Runner,
+        "mcp" => AccessKind::Mcp,
         _ => bail!("unknown kind of key in the database"),
     })
 }
@@ -285,10 +309,19 @@ impl Db {
         // FULL: a stored answer also survives a power cut.
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
         let tx = connection.transaction()?;
-        match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(&format!("{SCHEMA} {CONNECTORS} PRAGMA user_version = 8;"))?,
-            7 => tx.execute_batch(&format!("{CONNECTORS} PRAGMA user_version = 8;"))?,
-            8 => {}
+        let mut version = tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
+        if version == 0 {
+            tx.execute_batch(SCHEMA)?;
+            version = 7;
+        }
+        let newest = 7 + UPDATES.len();
+        match version {
+            7.. if version <= newest => {
+                for update in &UPDATES[version - 7..] {
+                    tx.execute_batch(update)?;
+                }
+                tx.pragma_update(None, "user_version", newest as i64)?;
+            }
             1..=6 => bail!("the database comes from an early test version; start with an empty data folder"),
             newer => bail!("the database has version {newer}; it needs a newer robos"),
         }
@@ -785,7 +818,7 @@ impl Db {
 
     fn read_connectors(&self, filter: &str, values: &[&dyn ToSql]) -> Result<Vec<Stored>> {
         self.read(|connection| {
-            let sql = format!("SELECT id, project, info, secret FROM connectors {filter} ORDER BY info ->> 'name', id");
+            let sql = format!("SELECT id, project, info, secret, user FROM connectors {filter} ORDER BY info ->> 'name', id");
             let mut statement = connection.prepare(&sql)?;
             let mut rows = statement.query(values)?;
             let mut found = Vec::new();
@@ -793,7 +826,7 @@ impl Db {
                 let secret: Option<String> = row.get(3)?;
                 let info: Connector = serde_json::from_str(&row.get::<_, String>(2)?)?;
                 let connector = Connector { id: row.get(0)?, project: row.get(1)?, secret: secret.is_some(), ..info };
-                found.push(Stored { connector, secret });
+                found.push(Stored { connector, user: row.get(4)?, secret });
             }
             Ok(found)
         })
@@ -816,12 +849,12 @@ impl Db {
         self.read_connectors(filter, &[&session])
     }
 
-    pub fn set_connector(&self, user: &str, new: &Stored) -> Result<()> {
+    pub fn set_connector(&self, new: &Stored) -> Result<()> {
         let info = serde_json::to_string(&new.connector)?;
         self.write(|tx| {
             tx.execute(
                 "INSERT OR REPLACE INTO connectors VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![new.connector.id, user, new.connector.project, info, new.secret],
+                params![new.connector.id, new.user, new.connector.project, info, new.secret],
             )?;
             Ok(())
         })
@@ -829,6 +862,14 @@ impl Db {
 
     pub fn delete_connector(&self, user: &str, id: &str) -> Result<bool> {
         self.write(|tx| Ok(tx.execute("DELETE FROM connectors WHERE id = ?1 AND user = ?2", [id, user])? == 1))
+    }
+
+    /// Whether a turn runs or waits.
+    pub fn is_busy(&self, session: &str) -> Result<bool> {
+        self.read(|connection| {
+            let sql = "SELECT EXISTS (SELECT 1 FROM turns WHERE session = ?1 AND state != 'ended')";
+            Ok(connection.query_row(sql, [session], |row| row.get(0))?)
+        })
     }
 
     pub fn removals(&self, device: &str) -> Result<Vec<String>> {

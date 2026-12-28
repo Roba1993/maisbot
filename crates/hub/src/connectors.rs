@@ -11,12 +11,13 @@ use futures_util::future::join_all;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
     RoleClient, ServiceExt,
-    model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, Tool},
+    model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, Tool, ToolAnnotations},
     service::RunningService,
     transport::{StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig},
 };
 use robos_protocol::{
-    AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, Permission, ToolInfo, ToolResult, ToolSpec,
+    AccessKind, AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, Permission, ToolInfo, ToolResult,
+    ToolSpec,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -25,7 +26,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{ApiError, Hub, auth::Caller, bad_request, check_name, db::new_id, runner_link::Link};
+use crate::{ApiError, Hub, auth::Caller, bad_request, check_name, db::new_id, own, runner_link::Link};
 
 /// A server that starts in a VM may have to download itself first.
 const CONNECT: Duration = Duration::from_secs(60);
@@ -45,7 +46,14 @@ const DETAIL: usize = 10_000;
 #[derive(Debug, Clone)]
 pub struct Stored {
     pub connector: Connector,
+    pub user: String,
     pub secret: Option<String>,
+}
+
+enum Source {
+    Mcp(Client),
+    /// The hub itself, in the name of the connector's owner.
+    Hub(Caller),
 }
 
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -55,7 +63,7 @@ struct Offer {
     /// What the server itself calls the tool.
     name: String,
     asks: bool,
-    client: Arc<Client>,
+    source: Arc<Source>,
 }
 
 /// The tools of one turn. Dropping it ends all connections.
@@ -113,6 +121,7 @@ fn check(connector: &Connector, secret: Option<&str>) -> Result<(), ApiError> {
             _ => return Err(bad_request("the address must start with https:// or http://")),
         },
         ConnectorTarget::Command(line) if line.trim().is_empty() => return Err(bad_request("the command is empty")),
+        ConnectorTarget::Hub => None,
         ConnectorTarget::Command(_) => secret.map(|s| variable(s).map(drop)),
     };
     result.unwrap_or(Ok(())).map_err(|error| bad_request(&format!("{error:#}")))
@@ -261,16 +270,25 @@ async fn connect_command(link: &Arc<Link>, session: &str, line: &str, secret: Op
     })
 }
 
-async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>) -> Result<(Arc<Client>, Vec<Tool>)> {
+fn own_tool(tool: own::OwnTool) -> Tool {
+    let Value::Object(schema) = tool.schema else { unreachable!("schemas are objects") };
+    Tool::new(tool.name, tool.description, schema).with_annotations(ToolAnnotations::new().read_only(tool.reads))
+}
+
+async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>) -> Result<(Arc<Source>, Vec<Tool>)> {
     let secret = stored.secret.as_deref();
     let open = async {
         let client = match (&stored.connector.target, vm) {
             (ConnectorTarget::Http(address), _) => connect_http(address, secret).await?,
             (ConnectorTarget::Command(line), Some((link, session))) => connect_command(link, session, line, secret).await?,
+            (ConnectorTarget::Hub, _) => {
+                let who = Caller { key: String::new(), user: stored.user.clone(), kind: AccessKind::Mcp, device: None };
+                return Ok((Arc::new(Source::Hub(who)), own::tools().into_iter().map(own_tool).collect()));
+            }
             (ConnectorTarget::Command(_), None) => bail!("this server starts in the VM of a session; send a message there"),
         };
         let tools = client.list_all_tools().await?;
-        Ok((Arc::new(client), tools))
+        Ok((Arc::new(Source::Mcp(client)), tools))
     };
     timeout(CONNECT, open).await.context("no answer in time")?
 }
@@ -282,7 +300,7 @@ impl Toolbox {
         let (mut toolbox, mut problems, mut used) = (Self::default(), Vec::new(), HashSet::new());
         for (stored, result) in connectors.iter().zip(results) {
             let connector = &stored.connector;
-            let (client, tools) = match result {
+            let (source, tools) = match result {
                 Ok(found) => found,
                 Err(error) => {
                     problems.push(format!("the tools of {} are missing: {}", connector.name, reason(&error)));
@@ -302,7 +320,7 @@ impl Toolbox {
                     asks: asks(connector.ask, &tool),
                     spec: ToolSpec { name, description, schema },
                     name: tool.name.into_owned(),
-                    client: client.clone(),
+                    source: source.clone(),
                 });
             }
         }
@@ -336,7 +354,7 @@ impl Drop for Asked<'_> {
 impl Hub {
     /// Runs a tool for an agent, after the user has allowed it where that is needed.
     pub async fn call_tool(
-        &self,
+        self: &Arc<Self>,
         toolbox: &Toolbox,
         (session, turn): (&str, i64),
         name: &str,
@@ -357,8 +375,18 @@ impl Hub {
                     Err(error) => return failure(&format!("{error:#}")),
                 }
             }
+            let client = match &*offer.source {
+                Source::Mcp(client) => client,
+                Source::Hub(who) => {
+                    let arguments = Value::Object(arguments);
+                    return match own::call(self, who, Some(session), &offer.name, &arguments).await {
+                        Ok(text) => ToolResult { content: json!([{"type": "text", "text": text}]).to_string(), failed: false },
+                        Err(error) => failure(&format!("{error:#}")),
+                    };
+                }
+            };
             let params = CallToolRequestParams::new(offer.name.clone()).with_arguments(arguments);
-            match timeout(CALL, offer.client.call_tool(params)).await {
+            match timeout(CALL, client.call_tool(params)).await {
                 Ok(Ok(result)) => {
                     let blocks = serde_json::to_value(&result.content).ok();
                     let blocks = blocks.as_ref().and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -430,7 +458,7 @@ impl Hub {
             new.id = new_id();
         }
         let id = new.id.clone();
-        self.db.set_connector(&who.user, &Stored { connector: new, secret })?;
+        self.db.set_connector(&Stored { connector: new, user: who.user.clone(), secret })?;
         Ok(id)
     }
 

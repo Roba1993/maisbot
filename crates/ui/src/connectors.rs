@@ -52,7 +52,10 @@ impl Robos {
 
     fn edit_connector(&mut self, connector: Connector, window: &mut Window, cx: &mut Context<Self>) {
         let mut input = |text: &str| cx.new(|cx| InputState::new(window, cx).default_value(text.to_owned()));
-        let (ConnectorTarget::Http(target) | ConnectorTarget::Command(target)) = &connector.target;
+        let target = match &connector.target {
+            ConnectorTarget::Http(target) | ConnectorTarget::Command(target) => target.as_str(),
+            ConnectorTarget::Hub => "",
+        };
         let (name, target, secret) = (input(&connector.name), input(target), input(""));
         secret.update(cx, |state, cx| state.set_masked(true, window, cx));
         self.error = None;
@@ -75,6 +78,7 @@ impl Robos {
         edit.connector.target = match edit.connector.target {
             ConnectorTarget::Http(_) => ConnectorTarget::Http(target),
             ConnectorTarget::Command(_) => ConnectorTarget::Command(target),
+            ConnectorTarget::Hub => ConnectorTarget::Hub,
         };
         let secret = Some(read(&edit.secret)).filter(|secret| !secret.is_empty());
         (edit.busy, edit.tools) = (true, None);
@@ -105,7 +109,7 @@ impl Robos {
                     edit.connector.secret |= !edit.secret.read(cx).value().is_empty();
                     edit.secret.update(cx, |state, cx| state.set_value("", window, cx));
                     // The hub reaches these itself, so the user sees right away whether they work.
-                    edit.busy = matches!(edit.connector.target, ConnectorTarget::Http(_)) && edit.connector.enabled;
+                    edit.busy = !matches!(edit.connector.target, ConnectorTarget::Command(_)) && edit.connector.enabled;
                     if edit.busy {
                         self.call(Call::TestConnector { id: id.clone() }, Pending::Connectors(Wanted::Tools(id)));
                     } else {
@@ -151,6 +155,7 @@ impl Robos {
             let kind = match connector.target {
                 ConnectorTarget::Http(_) => "MCP",
                 ConnectorTarget::Command(_) => "MCP · VM",
+                ConnectorTarget::Hub => "robos",
             };
             let state = if connector.enabled { String::new() } else { format!(" · {}", text("off")) };
             let edit = Button::new(("connector", ix)).small().label(text("edit"));
@@ -172,7 +177,7 @@ impl Robos {
         let add = |id: &'static str, target: ConnectorTarget, cx: &mut Context<Self>| {
             let new = Connector {
                 id: String::new(),
-                name: String::new(),
+                name: if target == ConnectorTarget::Hub { "robos".into() } else { String::new() },
                 project: None,
                 target,
                 ask: AskWhen::Changes,
@@ -185,6 +190,7 @@ impl Robos {
         let buttons = [
             add("add_mcp", ConnectorTarget::Http(String::new()), cx),
             add("add_mcp_vm", ConnectorTarget::Command(String::new()), cx),
+            add("add_hub", ConnectorTarget::Hub, cx),
         ];
         page.child(
             v_flex()
@@ -200,7 +206,6 @@ impl Robos {
     fn render_connector(&self, page: Stateful<Div>, edit: &Edit, cx: &mut Context<Self>) -> Stateful<Div> {
         let text = |key| self.language.get(key);
         let connector = &edit.connector;
-        let web = matches!(connector.target, ConnectorTarget::Http(_));
         let field = |state: &Entity<InputState>, label: &'static str, hint: Option<&'static str>| {
             v_flex()
                 .w_full()
@@ -209,19 +214,19 @@ impl Robos {
                 .child(Input::new(state).aria_label(text(label)))
                 .children(hint.map(|hint| self.hint(text(hint), cx)))
         };
-        let fields = [
-            field(&edit.name, "name", None),
-            if web { field(&edit.target, "address", None) } else { field(&edit.target, "command", Some("command_hint")) },
-            field(
-                &edit.secret,
-                "key",
-                Some(match (connector.secret, web) {
-                    (true, _) => "key_kept",
-                    (false, true) => "key_hint",
-                    (false, false) => "key_hint_vm",
-                }),
-            ),
-        ];
+        let mut fields = vec![field(&edit.name, "name", None)];
+        let hint = match (&connector.target, connector.secret) {
+            (ConnectorTarget::Hub, _) => None,
+            (_, true) => Some("key_kept"),
+            (ConnectorTarget::Http(_), _) => Some("key_hint"),
+            (ConnectorTarget::Command(_), _) => Some("key_hint_vm"),
+        };
+        match connector.target {
+            ConnectorTarget::Http(_) => fields.push(field(&edit.target, "address", None)),
+            ConnectorTarget::Command(_) => fields.push(field(&edit.target, "command", Some("command_hint"))),
+            ConnectorTarget::Hub => fields.push(self.hint(text("hub_hint"), cx)),
+        }
+        fields.extend(hint.map(|hint| field(&edit.secret, "key", Some(hint))));
         let choice = |id: (&'static str, usize), on: bool, label: SharedString| Button::new(id).small().selected(on).label(label);
         let mut scopes = vec![
             choice(("scope", 0), connector.project.is_none(), text("all_projects"))

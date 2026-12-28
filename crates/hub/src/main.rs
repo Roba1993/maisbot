@@ -8,6 +8,7 @@ mod delete;
 mod files;
 mod folder;
 mod live;
+mod own;
 mod preview;
 mod runner_link;
 mod turns;
@@ -741,6 +742,7 @@ fn app(hub: Arc<Hub>) -> Router {
         .route("/api/status", get(status))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(hub.clone(), require_key))
+        .route("/mcp", post(own::serve))
         .route("/runner", get(runner_socket))
         .route("/client", get(client_socket))
         .merge(auth::routes())

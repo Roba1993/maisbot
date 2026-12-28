@@ -197,7 +197,7 @@ impl Chat {
                             .child(
                                 div()
                                     .id(("ask-detail", ix))
-                                    .max_h(px(240.))
+                                    .max_h(px(if state.is_none() { 240. } else { 48. }))
                                     .overflow_y_scroll()
                                     .text_sm()
                                     .font_family(theme.mono_font_family.clone())
