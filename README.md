@@ -76,7 +76,11 @@ A backup contains history, files, passkeys and connected devices, but not the lo
 docker compose exec -T robos robos-backup > robos.tar
 ```
 
-To restore it, unpack it into the empty folder `/data/hub` of the volume before the first start.
+To restore it into an empty volume, unpack it before the first start, then start the server as usual:
+
+```bash
+docker compose run --rm -T robos sh -c 'mkdir -p /data/hub && tar -x -C /data/hub' < robos.tar
+```
 
 ## Device
 

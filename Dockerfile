@@ -1,13 +1,29 @@
 # The whole server in one image: hub and agents. Everything is compiled in here, so only Docker is needed.
-FROM rust:1.100.1-slim-trixie AS build
+# The compiler always runs on the CPU of this computer and builds for the wanted one, because it is slow and
+# unreliable under emulation.
+FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS build
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) cpu=x86_64; package=x86-64 ;; \
+      arm64) cpu=aarch64; package=aarch64 ;; \
+      *) echo "unsupported CPU" >&2; exit 1 ;; \
+    esac; \
+    if [ "$(uname -m)" != "$cpu" ]; then \
+      apt-get update; apt-get install -y --no-install-recommends "gcc-$package-linux-gnu" "libc6-dev-$TARGETARCH-cross"; \
+    fi; \
+    rustup target add "$cpu-unknown-linux-gnu"; echo "$cpu" > /cpu
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p robos-hub -p robos-bridge -p robos-init \
- && install -D -t /out target/release/robos-hub target/release/robos-bridge target/release/robos-init
+    target="$(cat /cpu)-unknown-linux-gnu"; \
+    cargo build --release --locked --target "$target" -p robos-hub -p robos-bridge -p robos-init \
+ && cd "target/$target/release" && install -D -t /out robos-hub robos-bridge robos-init
 
-# The interface for browsers, as WebAssembly.
-FROM rust:1.100.1-slim-trixie AS web
+# The interface for browsers, as WebAssembly. It is the same for every CPU, so it never needs emulation.
+FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS web
 RUN set -eu; apt-get update; apt-get install -y --no-install-recommends ca-certificates curl; \
     case "$(uname -m)" in \
       x86_64) sum=26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f ;; \

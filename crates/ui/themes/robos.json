@@ -108,7 +108,11 @@
         "base.magenta": "#984ea5",
         "base.magenta.light": "#984ea5",
         "base.cyan": "#2f77a6",
-        "base.cyan.light": "#2f77a6"
+        "base.cyan.light": "#2f77a6",
+        "button.danger.background": "#c0432f",
+        "button.danger.foreground": "#ffffff",
+        "button.danger.hover.background": "#a83321",
+        "button.danger.active.background": "#a83321"
       },
       "highlight": {
         "editor.foreground": "#242529",
@@ -321,7 +325,11 @@
         "base.magenta": "#b477cf",
         "base.magenta.light": "#b477cf",
         "base.cyan": "#6eb4bf",
-        "base.cyan.light": "#6eb4bf"
+        "base.cyan.light": "#6eb4bf",
+        "button.danger.background": "#d9828a",
+        "button.danger.foreground": "#1f2329",
+        "button.danger.hover.background": "#e59aa0",
+        "button.danger.active.background": "#e59aa0"
       },
       "highlight": {
         "editor.foreground": "#acb2be",
