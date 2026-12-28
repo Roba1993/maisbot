@@ -52,7 +52,11 @@ Du öffnest robos als App oder im Browser, legst aus einem Ordner ein Projekt an
 
 Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen offenen Port.
 
-**Mehrere Geräte:** An einem Server hängen beliebig viele Runner. Eine neue Session bekommt das verbundene Gerät mit den wenigsten Sessions oder das gewählte. Danach bleibt sie dort, weil ihre Dateien nur in dieser VM liegen.
+**Mehrere Geräte:** An einem Server hängen beliebig viele Runner. Eine neue Session bekommt das verbundene Gerät mit den wenigsten Sessions oder das gewählte. Danach bleibt sie dort.
+
+**Mehrere Benutzer:** Projekte und Geräte gehören einem Benutzer. Rechte hängen an der Mitgliedschaft im Projekt und werden bei jeder Anfrage geprüft. Teilen von Projekten und Geräten baut später darauf auf.
+
+**Mehrere Hubs:** Version 1 bereitet das nur vor: Kennungen sind weltweit eindeutig, und jedes Projekt kennt seinen Herkunfts-Hub. Der Abgleich zwischen Hubs kommt danach.
 
 **Ein Container, zwei getrennte Bereiche:** Du startest genau einen Container mit einem Datenordner. Darin laufen Hub und Agents als zwei verschiedene Linux-Benutzer. Die Agents können Datenbank und Schlüssel des Hubs nicht lesen, der Hub nicht die Abo-Logins. Ein kleines Startprogramm überwacht beide und startet sie bei einem Absturz neu.
 
@@ -73,15 +77,17 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen o
 
 ## 4. Daten
 
-Verlauf und Verwaltung liegen in SQLite auf dem Server. **Projektdateien liegen nur in der VM**, auch ihre Stände. Der Server merkt sich je Stand nur Nummer und Git-Kennung und liest Dateien und Änderungen bei Bedarf live über den Runner. SSH ist dafür nicht nötig.
+Verlauf und Verwaltung liegen in SQLite auf dem Server. **Projektdateien liegen auf dem Hub und in der VM:** Der Hub hält je Projekt ein Git-Repo, jede VM arbeitet mit einer Kopie. Änderungen gehen schon während der Arbeit kurz nach jeder Änderung an den Hub, nach jeder Antwort entsteht ein fester Stand. Dateien und Diffs zeigt der Hub deshalb ohne den Runner.
 
-Folgen: Ist das Gerät aus, sind nur Chat und Verlauf sichtbar. Wird eine VM gelöscht, ist verloren, was noch nicht übernommen wurde. robos löscht VMs nie von selbst und meldet es, wenn eine fehlt. Beim Löschen über die Oberfläche warnt es vor nicht übernommenen Änderungen.
+Folgen: Ist ein Gerät aus oder eine VM gelöscht, bleibt der letzte abgeglichene Stand erhalten und lässt sich in einer neuen VM wiederherstellen. Nicht abgeglichen werden Dateien aus `.gitignore`.
 
 | Tabelle | Inhalt |
 |---|---|
+| `users` | Benutzer |
+| `members` | Wer in welchem Projekt was darf |
 | `logins` | Passkeys, Wiederherstellungscodes als Hash, angemeldete Browser |
-| `devices` | Gerät, Schlüssel, zuletzt gesehen, Grenzen für VMs, CPU und RAM |
-| `projects` | Name, Quelle, erlaubte Geräte, VM-Abbild, Netzregeln |
+| `devices` | Besitzer, Gerät, Schlüssel, zuletzt gesehen, Grenzen für VMs, CPU und RAM |
+| `projects` | Besitzer, Herkunfts-Hub, Name, Quelle, erlaubte Geräte, VM-Abbild, Netzregeln |
 | `sessions` | Projekt, Gerät, KI, Modell, Branch, Status, Chat-Kennung beim Agenten |
 | `events` | Fortlaufender Verlauf: Nachrichten, Werkzeugaufrufe, Status, Fehler |
 | `states` | Nummer und Git-Kennung des Dateistands nach jeder Antwort |
@@ -113,6 +119,8 @@ robos committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar nic
 - **Vorschlag:** Nach 15 Minuten Ruhe wird die VM angehalten und bei der nächsten Nachricht geweckt.
 - Verliert der Runner den Hub länger als 5 Minuten (**Vorschlag**), hält er seine VMs an.
 - **Internet:** in den VMs offen, pro Projekt abschaltbar oder auf bestimmte Adressen begrenzbar. Das lokale Netz, das Gerät selbst und andere VMs sind immer gesperrt. Folge: Bösartiger Code in einem Projekt könnte dessen Dateien ins Internet schicken. Deine Logins und Ordner erreicht er nicht. Bevor später fremde Git-Issues Läufe starten, wird der Zugang für diese Läufe wieder enger.
+- **Browser:** Jede VM hat einen eigenen Browser. Die KI bedient ihn über Werkzeuge, du siehst ihn in der Oberfläche und kannst selbst klicken und tippen.
+- **Port-Vorschau:** Ein Webserver in der VM ist über den Hub erreichbar. Sein Inhalt gilt als fremd und läuft deshalb unter einem anderen Ursprung als die Oberfläche, ohne Zugriff auf deren Anmeldung.
 - microsandbox steckt hinter einer eigenen Schnittstelle und bleibt austauschbar.
 
 ## 7. Sicherheit
@@ -157,6 +165,7 @@ Auf schmalen Bildschirmen werden daraus Reiter. Aus Test 2 übernehmen wir:
 
 - Syntaxfarben im Browser nur bis zu einer Größengrenze, sonst hängt die Oberfläche.
 - Schmal immer einspaltig, Kommentar durch Antippen der Zeile.
+- Deutsch und Englisch von Anfang an, weitere Sprachen als zusätzliche Datei.
 - Schriften und Symbole selbst ausliefern, auch die fetten Schnitte.
 
 ## 9. Code und Technik
@@ -189,6 +198,7 @@ Jeder Meilenstein endet mit etwas, das du selbst ausprobieren kannst. Die Reihen
 | **2. Verlauf und Neustart** | Datenbank, Ereignisse, Fortsetzen, Git-Stand nach jeder Antwort | Hub, Runner und VM werden mitten in der Arbeit beendet. Danach geht es ohne Verlust abgeschlossener Antworten weiter. |
 | **3. Oberfläche** | Projekte, Sessions und Chat in App und Browser | Du beginnst in der App und machst im Browser weiter. |
 | **4. Code und Feedback** | Dateien, Diff zwischen Ständen, Zeilenkommentare | Ein Kommentar führt zu einer neuen Änderung, die du sofort siehst. |
+| **4b. Browser** | Browser je VM, Ansicht und Bedienung, Port-Vorschau | Die KI startet eine Webseite in der VM, prüft sie selbst, und du bedienst sie in der Oberfläche. |
 | **5. Ordner** | Einlesen, Übernehmen, Konflikte, Rückgängig | Eigene Änderungen im Ordner gehen in keinem Testfall verloren. |
 | **6. Alltag** | Grenzen, Warteschlange, Verbrauch, Fehlermeldungen, Sicherung, Autostart, Projektregeln | Du arbeitest eine Woche damit im lokalen Netz an einem echten Projekt. |
 | **7. Schutz** | Passkey, Kopplung, Reverse Proxy, Netzregeln, Sitzungsschlüssel | Tests belegen: Ohne Anmeldung ist nur die Anmeldeseite erreichbar. Ein Agent liest keine Logins. Eine VM erreicht weder das lokale Netz noch andere VMs. |
@@ -202,7 +212,7 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Codex bekommt standardmäßig die verbundenen Apps des ChatGPT-Kontos. robos schaltet sie, Plugins, Browser und Websuche ab. Bei jedem Codex-Update die Werkzeugliste neu prüfen.
 - Codex behält eine VM-Verbindung unter ihrer Kennung. Deshalb bekommt jede Runde eine neue Kennung.
 
-**Stand Meilenstein 2 (2026-12-28):** Verlauf und Sessions liegen dauerhaft im Hub, Dateien und ihre Stände in der VM.
+**Stand Meilenstein 2 (2026-12-28):** Verlauf und Sessions liegen dauerhaft im Hub. Dateistände liegen noch nur in der VM, der Abgleich zum Hub folgt.
 
 - Eine Aufgabe läuft weiter, auch wenn der Client weg ist. Weitere Nachrichten an dieselbe Session warten, bis sie an der Reihe sind.
 - Mit beiden KIs geprüft: Hub, Agenten, Runner und VM mitten in der Arbeit beendet, Aufgabe gestoppt. Abgeschlossene Antworten, Chat und Dateien blieben erhalten.
@@ -225,8 +235,8 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 
 ## 12. Entschieden und noch offen
 
-**Entschieden am 28.12.2026:** ein einziger Container, offenes Internet in den VMs, öffentlicher Zugang über einen Reverse Proxy, Lizenz GPL-3.0. Dateien nur in der VM, Bau im Container, keine Bindung an bestimmte Hardware.
+**Entschieden am 28.12.2026:** ein einziger Container, offenes Internet in den VMs, öffentlicher Zugang über einen Reverse Proxy, Lizenz GPL-3.0. Dateien auf dem Hub und in der VM mit laufendem Abgleich, Bau im Container, keine Bindung an bestimmte Hardware.
 
 **Noch offen:**
 
-1. **Skalierung über einen Server hinaus:** Version 1 hat einen Hub mit SQLite, beliebig viele Geräte und einen Benutzer. Mehrere Benutzer oder mehrere Hubs sind noch nicht entworfen.
+1. **Skalierung über einen Server hinaus:** Version 1 hat einen Hub mit SQLite, beliebig viele Geräte und einen Benutzer. Teilen zwischen Benutzern und der Abgleich zwischen Hubs sind vorbereitet, aber noch nicht im Einzelnen entworfen.
