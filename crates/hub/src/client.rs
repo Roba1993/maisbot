@@ -5,16 +5,17 @@ use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use robos_protocol::{
-    API_VERSION, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, Login, Overview, Reply, Role, ServerMessage,
-    TurnStarted,
+    API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, LOGIN_NEEDED, Login, Overview, Reply,
+    Role, ServerMessage, TurnStarted,
 };
+use serde::Serialize;
 use tokio::{
     sync::mpsc,
     task::JoinHandle,
     time::{sleep, timeout},
 };
 
-use crate::{ApiError, Hub, PING, bad_request, check_model, check_name, live, preview, turns};
+use crate::{ApiError, Hub, PING, auth::Caller, bad_request, check_model, check_name, live, preview, turns};
 
 /// Changes that come close together are sent as one.
 const GATHER: Duration = Duration::from_millis(100);
@@ -35,22 +36,30 @@ pub fn text(message: &ServerMessage) -> Message {
     Message::Text(serde_json::to_string(message).expect("messages always serialize").into())
 }
 
-pub async fn serve(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
+/// `browser` is the login of the cookie, if there is one.
+pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) -> Result<()> {
     let (mut sink, mut source) = socket.split();
     let first = timeout(Duration::from_secs(10), source.next()).await?.context("closed before login")??;
-    let refused = match serde_json::from_slice::<Login>(&first.into_data()) {
-        Ok(login) if !hub.knows(&login.code) => Some("wrong device code"),
-        Ok(login) if login.version != API_VERSION => Some("the interface and the hub have different versions"),
-        Ok(_) => None,
-        Err(_) => Some("unreadable login"),
+    let login = match serde_json::from_slice::<Login>(&first.into_data()) {
+        Ok(login) if login.version != API_VERSION => Err("the interface and the hub have different versions"),
+        Ok(login) if login.key.is_empty() => browser.ok_or(LOGIN_NEEDED),
+        Ok(login) => hub.caller(&login.key).filter(|who| who.kind == AccessKind::App).ok_or(LOGIN_NEEDED),
+        Err(_) => Err("unreadable login"),
     };
-    if let Some(reason) = refused {
-        sink.send(text(&ServerMessage::Refused(reason.into()))).await?;
-        bail!(reason);
-    }
+    let who = match login {
+        Ok(who) => who,
+        Err(reason) => {
+            sink.send(text(&ServerMessage::Refused(reason.into()))).await?;
+            bail!(reason);
+        }
+    };
+    let who = &who;
+    let revoked = hub.revoked(&who.key);
+    tokio::pin!(revoked);
+    let mut touch = tokio::time::interval(Duration::from_secs(3600));
 
     let (to, mut outgoing) = mpsc::channel::<Message>(64);
-    let _overview = Guard(tokio::spawn(send_overview(hub.clone(), to.clone())));
+    let _overview = Guard(tokio::spawn(send_overview(hub.clone(), who.clone(), to.clone())));
     let mut _following = None;
     let mut views = Views { browser: None, console: None, to: to.clone() };
     let mut ping = tokio::time::interval(PING);
@@ -58,6 +67,11 @@ pub async fn serve(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
     loop {
         tokio::select! {
             Some(message) = outgoing.recv() => sink.send(message).await?,
+            () = &mut revoked => {
+                sink.send(text(&ServerMessage::Refused(LOGIN_NEEDED.into()))).await?;
+                return Ok(());
+            }
+            _ = touch.tick() => hub.db.touch(&who.key)?,
             _ = ping.tick() => {
                 if last_sign.elapsed() > PING * 3 {
                     bail!("client does not answer");
@@ -74,11 +88,11 @@ pub async fn serve(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
                 };
                 let ClientMessage { id, call } = serde_json::from_str(&data).context("unreadable message")?;
                 let result = match call {
-                    Call::Follow { session, after } => hub.may_session(&session, Role::Viewer).map(|()| {
+                    Call::Follow { session, after } => hub.may_session(who, &session, Role::Viewer).map(|()| {
                         _following = Some(Guard(tokio::spawn(follow(hub.clone(), session, after, to.clone()))));
                         Reply::Nothing
                     }),
-                    call => match views.handle(&hub, &call) {
+                    call => match views.handle(&hub, who, &call) {
                         Some(result) => result,
                         // These can take long; the connection stays usable meanwhile. Others keep their order.
                         None if matches!(
@@ -94,14 +108,14 @@ pub async fn serve(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
                                 | Call::DeleteProject { .. }
                         ) =>
                         {
-                            let (hub, to) = (hub.clone(), to.clone());
+                            let (hub, who, to) = (hub.clone(), who.clone(), to.clone());
                             tokio::spawn(async move {
-                                let result = answer(&hub, call).await.map_err(|error| error.1);
+                                let result = answer(&hub, &who, call).await.map_err(|error| error.1);
                                 to.send(text(&ServerMessage::Answer { id, result })).await.ok();
                             });
                             continue;
                         }
-                        None => answer(&hub, call).await,
+                        None => answer(&hub, who, call).await,
                     },
                 };
                 sink.send(text(&ServerMessage::Answer { id, result: result.map_err(|error| error.1) })).await?;
@@ -119,11 +133,11 @@ struct Views {
 
 impl Views {
     /// Nothing if the call is for something else.
-    fn handle(&mut self, hub: &Arc<Hub>, call: &Call) -> Option<Result<Reply, ApiError>> {
+    fn handle(&mut self, hub: &Arc<Hub>, who: &Caller, call: &Call) -> Option<Result<Reply, ApiError>> {
         match call {
             Call::OpenBrowser { session, width, height } => {
                 self.browser = None;
-                if let Err(error) = hub.may_session(session, Role::Editor) {
+                if let Err(error) = hub.may_session(who, session, Role::Editor) {
                     return Some(Err(error));
                 }
                 let (send, inputs) = mpsc::channel(256);
@@ -139,7 +153,7 @@ impl Views {
             Call::CloseBrowser => self.browser = None,
             Call::OpenConsole { session, columns, rows } => {
                 self.console = None;
-                if let Err(error) = hub.may_session(session, Role::Editor) {
+                if let Err(error) = hub.may_session(who, session, Role::Editor) {
                     return Some(Err(error));
                 }
                 let (send, inputs) = mpsc::channel(256);
@@ -159,12 +173,12 @@ impl Views {
     }
 }
 
-pub async fn answer(hub: &Arc<Hub>, call: Call) -> Result<Reply, ApiError> {
+pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, ApiError> {
     Ok(match call {
-        Call::CreateProject(new) => Reply::Created(hub.create_project(&new.name, new.folder.as_ref()).await?),
-        Call::CreateSession(new) => Reply::Created(hub.create_session(&new).await?),
+        Call::CreateProject(new) => Reply::Created(hub.create_project(who, &new.name, new.folder.as_ref()).await?),
+        Call::CreateSession(new) => Reply::Created(hub.create_session(who, &new).await?),
         Call::Send(new) => {
-            hub.may_session(&new.session, Role::Editor)?;
+            hub.may_session(who, &new.session, Role::Editor)?;
             new.model.as_deref().map_or(Ok(()), check_model)?;
             if new.prompt.trim().is_empty() {
                 return Err(bad_request("the message is empty"));
@@ -174,69 +188,103 @@ pub async fn answer(hub: &Arc<Hub>, call: Call) -> Result<Reply, ApiError> {
             Reply::Started(TurnStarted { turn, seq })
         }
         Call::Stop { session } => {
-            hub.may_session(&session, Role::Editor)?;
+            hub.may_session(who, &session, Role::Editor)?;
             hub.db.stop_waiting(&session)?;
             turns::stop(hub, &session);
             Reply::Nothing
         }
         Call::Diff { session, from, to } => {
-            let patch = hub.session_diff(&session, from, to).await?;
+            let patch = hub.session_diff(who, &session, from, to).await?;
             if patch.len() > PATCH_LIMIT {
                 return Err(bad_request("the changes are too large to show"));
             }
             Reply::Diff(String::from_utf8_lossy(&patch).into_owned())
         }
         Call::Files { session } => {
-            hub.may_session(&session, Role::Viewer)?;
+            hub.may_session(who, &session, Role::Viewer)?;
             Reply::Files(match hub.db.live(&session)? {
                 Some(live) => hub.files.list(&hub.place(&session)?, &live.commit).await?,
                 None => Vec::new(),
             })
         }
         Call::File { session, path } => {
-            hub.may_session(&session, Role::Viewer)?;
+            hub.may_session(who, &session, Role::Viewer)?;
             Reply::File(match hub.db.live(&session)? {
                 Some(live) => hub.files.read(&hub.place(&session)?, &live.commit, &path, FILE_LIMIT).await?,
                 None => None,
             })
         }
         Call::ChangeProject { project, name, internet } => {
-            hub.may_project(&project, Role::Owner)?;
+            hub.may_project(who, &project, Role::Owner)?;
             check_name(&name)?;
             hub.db.change_project(&project, name.trim(), internet)?;
             Reply::Nothing
         }
         Call::RenameSession { session, title } => {
-            hub.may_session(&session, Role::Editor)?;
+            hub.may_session(who, &session, Role::Editor)?;
             check_name(&title)?;
             hub.db.rename_session(&session, title.trim())?;
             Reply::Nothing
         }
         Call::DeleteSession { session } => {
-            hub.delete_session(&session).await?;
+            hub.delete_session(who, &session).await?;
             Reply::Nothing
         }
         Call::DeleteProject { project } => {
-            hub.delete_project(&project).await?;
+            hub.delete_project(who, &project).await?;
             Reply::Nothing
         }
-        Call::Usage { since } => Reply::Usage(hub.db.usage(&hub.user, since)?),
-        Call::Folders { device, path } => Reply::Folders(hub.list_folders(&device, path).await?),
-        Call::ScanFolder(place) => Reply::Folder(hub.scan_folder(place).await?),
+        Call::Usage { since } => Reply::Usage(hub.db.usage(&who.user, since)?),
+        Call::Folders { device, path } => Reply::Folders(hub.list_folders(who, &device, path).await?),
+        Call::ScanFolder(place) => Reply::Folder(hub.scan_folder(who, place).await?),
         Call::Apply { session, commit } => {
-            let (plan, commit) = hub.apply(&session, commit).await?;
+            let (plan, commit) = hub.apply(who, &session, commit).await?;
             Reply::Plan { plan, commit }
         }
-        Call::Undo { session } => Reply::Undone(hub.undo(&session, true).await?),
+        Call::Undo { session } => Reply::Undone(hub.undo(who, &session, true).await?),
         Call::Preview { session, port } => {
-            let path = preview::open(hub, &session, port)?;
+            let path = preview::open(hub, who, &session, port)?;
             Reply::Preview { port: hub.preview_port, path }
         }
+        Call::Access => Reply::Access(hub.access(who)?),
+        Call::FindPair { code } => Reply::Pair(hub.find_pair(who, &code)?),
+        Call::AllowPair { code } => {
+            hub.allow_pair(who, &code)?;
+            Reply::Nothing
+        }
+        Call::LogOut => {
+            hub.revoke(who, &who.key)?;
+            Reply::Nothing
+        }
+        Call::Revoke { id } => {
+            hub.revoke(who, &id)?;
+            Reply::Nothing
+        }
+        Call::RemovePasskey { id } => {
+            hub.remove_passkey(who, &id)?;
+            Reply::Nothing
+        }
+        Call::NewRecovery => Reply::Recovery(hub.new_recovery(who)?),
         _ => return Err(bad_request("this needs an open connection")),
     })
 }
 
-fn overview(hub: &Hub) -> Result<Overview> {
+#[derive(Serialize)]
+pub struct Status {
+    version: &'static str,
+    devices: Vec<DeviceInfo>,
+    agents: bool,
+    working: Vec<String>,
+}
+
+pub fn status(hub: &Hub, who: &Caller) -> Result<Status> {
+    let now = overview(hub, who)?;
+    let devices = now.devices.into_iter().filter(|device| device.online).collect();
+    let working = now.sessions.into_iter().filter(|session| session.working).map(|session| session.id).collect();
+    Ok(Status { version: env!("CARGO_PKG_VERSION"), devices, agents: now.agents, working })
+}
+
+fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
     let online = hub.runners.borrow();
     let device = |(id, name): (String, String)| {
         let max_vms = online.get(&id).map(|link| link.max_vms);
@@ -244,9 +292,9 @@ fn overview(hub: &Hub) -> Result<Overview> {
     };
     let reports = hub.reports.borrow();
     Ok(Overview {
-        projects: hub.db.projects(&hub.user)?,
-        sessions: hub.db.sessions(&hub.user)?,
-        devices: hub.db.devices(&hub.user)?.into_iter().map(device).collect(),
+        projects: hub.db.projects(&who.user)?,
+        sessions: hub.db.sessions(&who.user)?,
+        devices: hub.db.devices(&who.user)?.into_iter().map(device).collect(),
         agents: hub.bridge.borrow().is_some(),
         max_agents: hub.max_agents,
         models: reports.models.clone(),
@@ -254,7 +302,7 @@ fn overview(hub: &Hub) -> Result<Overview> {
     })
 }
 
-async fn send_overview(hub: Arc<Hub>, to: mpsc::Sender<Message>) {
+async fn send_overview(hub: Arc<Hub>, who: Caller, to: mpsc::Sender<Message>) {
     let (mut data, mut runners, mut bridge) = (hub.db.changed.subscribe(), hub.runners.subscribe(), hub.bridge.subscribe());
     let mut reports = hub.reports.subscribe();
     let mut sent = None;
@@ -263,7 +311,7 @@ async fn send_overview(hub: Arc<Hub>, to: mpsc::Sender<Message>) {
         runners.borrow_and_update();
         bridge.borrow_and_update();
         reports.borrow_and_update();
-        match overview(&hub) {
+        match overview(&hub, &who) {
             Ok(now) if sent.as_ref() != Some(&now) => {
                 if to.send(text(&ServerMessage::Overview(now.clone()))).await.is_err() {
                     return;

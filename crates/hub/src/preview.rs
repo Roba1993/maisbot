@@ -22,7 +22,11 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{ApiError, Hub, random_code};
+use crate::{
+    ApiError, Hub,
+    auth::{self, Caller, cookies},
+    random_code,
+};
 
 const COOKIE_NAME: &str = "robos_preview";
 /// How long a preview stays open after its last request.
@@ -31,6 +35,8 @@ const START: &str = "/.robos/open/";
 
 #[derive(Clone)]
 pub struct Target {
+    /// Whose login opened it; without that login it ends.
+    key: String,
     session: String,
     port: u16,
     used: Instant,
@@ -39,25 +45,27 @@ pub struct Target {
 pub type Targets = HashMap<String, Target>;
 
 /// Allows the user's browser to open the port. Returns the path to start with.
-pub fn open(hub: &Hub, session: &str, port: u16) -> Result<String, ApiError> {
-    hub.may_session(session, Role::Editor)?;
+pub fn open(hub: &Hub, who: &Caller, session: &str, port: u16) -> Result<String, ApiError> {
+    hub.may_session(who, session, Role::Editor)?;
     let mut state = hub.state.lock().unwrap();
     state.previews.retain(|_, target| target.used.elapsed() < LIFE);
     let code = random_code();
-    state.previews.insert(code.clone(), Target { session: session.into(), port, used: Instant::now() });
+    state.previews.insert(code.clone(), Target { key: who.key.clone(), session: session.into(), port, used: Instant::now() });
     Ok(format!("{START}{code}"))
 }
 
 fn cookie(headers: &HeaderMap) -> Option<&str> {
-    let all = headers.get_all(COOKIE).iter().filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(';'));
-    all.filter_map(|pair| pair.trim().split_once('=')).find(|(name, _)| *name == COOKIE_NAME).map(|(_, code)| code)
+    cookies(headers).find(|(name, _)| *name == COOKIE_NAME).map(|(_, code)| code)
 }
 
 fn find(hub: &Hub, code: &str) -> Option<Target> {
-    let mut state = hub.state.lock().unwrap();
-    let target = state.previews.get_mut(code).filter(|target| target.used.elapsed() < LIFE)?;
-    target.used = Instant::now();
-    Some(target.clone())
+    let target = {
+        let mut state = hub.state.lock().unwrap();
+        let target = state.previews.get_mut(code).filter(|target| target.used.elapsed() < LIFE)?;
+        target.used = Instant::now();
+        target.clone()
+    };
+    hub.db.has_key(&target.key).unwrap_or(false).then_some(target)
 }
 
 pub fn app(hub: Arc<Hub>) -> Router {
@@ -70,7 +78,7 @@ async fn serve(State(hub): State<Arc<Hub>>, request: Request) -> Response {
             return (StatusCode::NOT_FOUND, "This preview has ended. Open it again in robos.").into_response();
         }
         // The code does not stay in the address, where pages of the preview could see it.
-        let cookie = format!("{COOKIE_NAME}={code}; Path=/; HttpOnly; SameSite=Lax");
+        let cookie = format!("{COOKIE_NAME}={code}; Path=/; HttpOnly; SameSite=Lax{}", hub.auth.secure());
         let headers = [(SET_COOKIE, cookie), (LOCATION, "/".into())];
         return (StatusCode::SEE_OTHER, headers, [("referrer-policy", "no-referrer")]).into_response();
     }
@@ -88,7 +96,8 @@ async fn serve(State(hub): State<Arc<Hub>>, request: Request) -> Response {
 /// A connection to a port of the VM.
 async fn connect(hub: &Hub, target: &Target) -> Result<DuplexStream> {
     let link = hub.machine_now(&target.session).await?;
-    let spec = ExecSpec::new(["socat", "-t", "3600", "-", &format!("TCP:localhost:{}", target.port)]);
+    // It ends soon after the server closes the connection, because that is how some answers end.
+    let spec = ExecSpec::new(["socat", "-", &format!("TCP:localhost:{}", target.port)]);
     let mut exec = link.open(&target.session, spec).await?;
     let (near, far) = tokio::io::duplex(256 * 1024);
     let (mut from_hub, mut to_hub) = tokio::io::split(far);
@@ -146,10 +155,23 @@ async fn forward(hub: &Hub, target: &Target, mut request: Request) -> Result<Res
             }
         });
     }
+    keep_own_cookies(response.headers_mut());
     Ok(response.map(Body::new))
 }
 
-/// Development servers often accept only their own name, and the VM must not learn the preview's code.
+/// Cookies ignore ports, so a page of the VM could otherwise replace the login of the interface.
+fn keep_own_cookies(headers: &mut HeaderMap) {
+    let theirs: Vec<HeaderValue> = headers.get_all(SET_COOKIE).iter().cloned().collect();
+    headers.remove(SET_COOKIE);
+    for value in theirs {
+        let name = value.as_bytes().split(|b| *b == b'=').next().unwrap_or_default().trim_ascii();
+        if ![COOKIE_NAME, auth::COOKIE_NAME].iter().any(|own| own.as_bytes() == name) {
+            headers.append(SET_COOKIE, value);
+        }
+    }
+}
+
+/// Development servers often accept only their own name, and the VM must learn neither the preview's code nor the login.
 fn clean(headers: &mut HeaderMap, upgrade: Option<&HeaderValue>, port: u16) -> Result<()> {
     let cookies: Vec<String> = headers
         .get_all(COOKIE)
@@ -157,7 +179,9 @@ fn clean(headers: &mut HeaderMap, upgrade: Option<&HeaderValue>, port: u16) -> R
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .map(|pair| pair.trim().to_owned())
-        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(COOKIE_NAME))
+        .filter(|pair| {
+            !pair.is_empty() && ![COOKIE_NAME, auth::COOKIE_NAME].contains(&pair.split('=').next().unwrap_or_default().trim())
+        })
         .collect();
     headers.remove(COOKIE);
     if !cookies.is_empty() {
@@ -184,12 +208,18 @@ mod tests {
     #[test]
     fn the_vm_never_sees_the_code() {
         let mut headers = HeaderMap::new();
-        headers.insert(COOKIE, HeaderValue::from_static("a=1; robos_preview=secret; b=2"));
+        headers.insert(COOKIE, HeaderValue::from_static("a=1; robos_preview=secret; robos_login=key; b=2"));
         headers.insert("origin", HeaderValue::from_static("https://hub"));
         assert_eq!(cookie(&headers), Some("secret"));
         clean(&mut headers, None, 3000).unwrap();
         assert_eq!(headers[COOKIE], "a=1; b=2");
         assert_eq!(headers[HOST], "localhost:3000");
         assert_eq!(headers["origin"], "http://localhost:3000");
+        let mut answer = HeaderMap::new();
+        for value in ["robos_login=x; Path=/", " robos_preview=y", "own=1"] {
+            answer.append(SET_COOKIE, HeaderValue::from_static(value));
+        }
+        keep_own_cookies(&mut answer);
+        assert_eq!(answer.get_all(SET_COOKIE).iter().collect::<Vec<_>>(), ["own=1"]);
     }
 }

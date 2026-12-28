@@ -6,11 +6,14 @@ services:
     restart: unless-stopped
     # A small first process that cleans up after ended programs.
     init: true
+    # Only this computer can reach these ports. Everybody else comes through a proxy with HTTPS.
     ports:
-      - "8470:8470"
+      - "${ROBOS_LISTEN:-127.0.0.1:8470}:8470"
       # Previews of web pages from the VMs, apart from the interface because their content is untrusted.
-      - "8471:8471"
+      - "${ROBOS_PREVIEW_LISTEN:-127.0.0.1:8471}:8471"
     environment:
+      ROBOS_URL: ${ROBOS_URL:-http://localhost:8470}
+      ROBOS_BEHIND_PROXY: ${ROBOS_BEHIND_PROXY:-0}
       ROBOS_MAX_AGENTS: ${ROBOS_MAX_AGENTS:-8}
       ROBOS_PREVIEW_PORT: ${ROBOS_PREVIEW_PORT:-8471}
     volumes:

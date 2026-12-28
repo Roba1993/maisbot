@@ -42,7 +42,7 @@ fn hub() -> Command {
         ("ROBOS_WEB", "/usr/local/share/robos/web"),
     ]);
     // What the owner of the container may change.
-    for name in ["ROBOS_PREVIEW_PORT", "ROBOS_MAX_AGENTS"] {
+    for name in ["ROBOS_URL", "ROBOS_BEHIND_PROXY", "ROBOS_PREVIEW_PORT", "ROBOS_MAX_AGENTS"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }

@@ -8,7 +8,9 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{
-    ApiError, Hub, bad_request, check_name,
+    ApiError, Hub,
+    auth::Caller,
+    bad_request, check_name,
     db::{Snapshot, new_id},
     files::Place,
 };
@@ -21,11 +23,12 @@ impl Hub {
     /// Only the owner of a device may look into its folders or change them.
     async fn folder<T: DeserializeOwned>(
         &self,
+        who: &Caller,
         device: &str,
         call: FolderCall,
         input: impl AsyncRead + Unpin,
     ) -> Result<T, ApiError> {
-        if !self.db.owns_device(&self.user, device)? {
+        if !self.db.owns_device(&who.user, device)? {
             return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
         }
         let link = self.runners.borrow().get(device).cloned();
@@ -34,24 +37,24 @@ impl Hub {
         Ok(serde_json::from_slice(&answer.stdout).context("unreadable answer of the device")?)
     }
 
-    pub async fn list_folders(&self, device: &str, path: Option<String>) -> Result<FolderList, ApiError> {
-        self.folder(device, FolderCall::List { path }, &[][..]).await
+    pub async fn list_folders(&self, who: &Caller, device: &str, path: Option<String>) -> Result<FolderList, ApiError> {
+        self.folder(who, device, FolderCall::List { path }, &[][..]).await
     }
 
-    pub async fn scan_folder(&self, place: FolderPlace) -> Result<FolderInfo, ApiError> {
-        self.folder(&place.device, FolderCall::Scan { path: place.path }, &[][..]).await
+    pub async fn scan_folder(&self, who: &Caller, place: FolderPlace) -> Result<FolderInfo, ApiError> {
+        self.folder(who, &place.device, FolderCall::Scan { path: place.path }, &[][..]).await
     }
 
-    pub async fn create_project(&self, name: &str, folder: Option<&FolderPlace>) -> Result<String, ApiError> {
+    pub async fn create_project(&self, who: &Caller, name: &str, folder: Option<&FolderPlace>) -> Result<String, ApiError> {
         check_name(name)?;
-        let Some(folder) = folder else { return Ok(self.db.create_project(&self.user, name)?) };
-        if !self.db.owns_device(&self.user, &folder.device)? {
+        let Some(folder) = folder else { return Ok(self.db.create_project(&who.user, name)?) };
+        if !self.db.owns_device(&who.user, &folder.device)? {
             return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
         }
         // The project appears only after its files have arrived.
         let project = new_id();
         let state = self.read_folder(&project, folder, None).await?;
-        self.db.create_project_from(&self.user, &project, name, folder, &snapshot(&state))?;
+        self.db.create_project_from(&who.user, &project, name, folder, &snapshot(&state))?;
         Ok(project)
     }
 
@@ -71,11 +74,11 @@ impl Hub {
     }
 
     /// Creates a session with the files that the folder of the project has now.
-    pub async fn create_session(&self, new: &NewSession) -> Result<String, ApiError> {
-        self.may_project(&new.project, Role::Editor)?;
+    pub async fn create_session(&self, who: &Caller, new: &NewSession) -> Result<String, ApiError> {
+        self.may_project(who, &new.project, Role::Editor)?;
         check_name(&new.title)?;
         if let Some(device) = &new.device
-            && !self.db.owns_device(&self.user, device)?
+            && !self.db.owns_device(&who.user, device)?
         {
             return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
         }
@@ -112,8 +115,8 @@ impl Hub {
 
     /// Brings the changes of a session into the project's folder. `commit` is the state that the user has seen;
     /// without it nothing is written. Returns what happens to each file, and that state.
-    pub async fn apply(&self, session: &str, commit: Option<String>) -> Result<(FolderPlan, String), ApiError> {
-        self.may_session(session, Role::Editor)?;
+    pub async fn apply(&self, who: &Caller, session: &str, commit: Option<String>) -> Result<(FolderPlan, String), ApiError> {
+        self.may_session(who, session, Role::Editor)?;
         let place = self.place(session)?;
         let (folder, _) = self.db.folder(&place.project)?.ok_or_else(|| bad_request("this project has no folder"))?;
         let live = self.db.live(session)?.ok_or_else(|| bad_request("the session has no files yet"))?;
@@ -133,7 +136,7 @@ impl Hub {
         let (id, write) = (new_id(), commit.is_some());
         let pack = self.files.pack(&place, &changes)?;
         let call = FolderCall::Apply { path: folder.path, id: id.clone(), write };
-        let plan: FolderPlan = self.folder(&folder.device, call, header.chain(pack)).await?;
+        let plan: FolderPlan = self.folder(who, &folder.device, call, header.chain(pack)).await?;
         if plan.written {
             self.db.add_apply(session, &id, &live.commit)?;
             let count = plan.files.iter().filter(|file| file.state != FileState::Same).count();
@@ -143,15 +146,15 @@ impl Hub {
     }
 
     /// Takes back the last `apply` of the session.
-    pub async fn undo(&self, session: &str, write: bool) -> Result<FolderPlan, ApiError> {
-        self.may_session(session, Role::Editor)?;
+    pub async fn undo(&self, who: &Caller, session: &str, write: bool) -> Result<FolderPlan, ApiError> {
+        self.may_session(who, session, Role::Editor)?;
         let project = self.db.project_of(session)?;
         let (folder, _) = self.db.folder(&project)?.ok_or_else(|| bad_request("this project has no folder"))?;
         let lock = self.sync_lock(&project);
         let _only = lock.lock().await;
         let (id, _) = self.db.last_apply(session)?.ok_or_else(|| bad_request("there is nothing to take back"))?;
         let call = FolderCall::Undo { path: folder.path, id: id.clone(), write };
-        let plan: FolderPlan = self.folder(&folder.device, call, &[][..]).await?;
+        let plan: FolderPlan = self.folder(who, &folder.device, call, &[][..]).await?;
         if plan.written {
             self.db.undo_apply(&id)?;
             self.db.append(session, None, &Entry::Note { text: "taken back from the folder".into() })?;

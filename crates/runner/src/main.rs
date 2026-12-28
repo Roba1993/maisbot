@@ -1,4 +1,5 @@
 //! Runs on a device, connects to the hub and executes commands in session VMs.
+mod autostart;
 mod folder;
 
 use std::{
@@ -14,7 +15,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use folder::Folders;
 use futures_util::{SinkExt, StreamExt};
-use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, ToRunner, VERSION, VmError, decode, encode};
+use robos_pair::{Login, pair, socket_url};
+use robos_protocol::{
+    AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, PairRequest, ToRunner, VERSION, VmError, decode, encode,
+};
 use robos_vm::{Limits, Microsandbox, VmRuntime};
 use serde_bytes::ByteBuf;
 use tokio::{
@@ -22,7 +26,16 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::{interval, sleep, timeout},
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message, tungstenite::client::IntoClientRequest};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Error, Message, client::IntoClientRequest},
+};
+
+const HELP: &str = "robos-runner                      run and execute what the hub asks for
+robos-runner connect <address>    connect this device to a hub, for example https://robos.example.com
+robos-runner allow <folder>       let robos read and change a folder
+robos-runner autostart            start the runner with your login, now and always
+robos-runner autostart show|off   show how it would be started, or end that";
 
 const IDLE_STOP: Duration = Duration::from_secs(15 * 60);
 const HUB_LOST_STOP: Duration = Duration::from_secs(5 * 60);
@@ -205,10 +218,25 @@ struct Open {
     _kill: oneshot::Sender<()>,
 }
 
-async fn serve(runner: &Arc<Runner>, url: &str, token: &str, device: &Device, lost_since: &Mutex<Option<Instant>>) -> Result<()> {
-    let mut request = url.into_client_request().context("invalid ROBOS_HUB_URL")?;
-    request.headers_mut().insert("authorization", format!("Bearer {token}").parse()?);
-    let (socket, _) = timeout(Duration::from_secs(20), connect_async(request)).await??;
+/// The hub no longer accepts the key of this device.
+#[derive(Debug)]
+struct Blocked;
+
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the hub does not know this device any more; connect it again with: robos-runner connect <address>")
+    }
+}
+
+impl std::error::Error for Blocked {}
+
+async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device, lost_since: &Mutex<Option<Instant>>) -> Result<()> {
+    let mut request = socket_url(&login.hub, "/runner").into_client_request().context("invalid address of the hub")?;
+    request.headers_mut().insert("authorization", format!("Bearer {}", login.key).parse()?);
+    let (socket, _) = match timeout(Duration::from_secs(20), connect_async(request)).await? {
+        Err(Error::Http(response)) if response.status() == 401 => return Err(Blocked.into()),
+        other => other?,
+    };
     let (mut sink, mut source) = socket.split();
     sink.send(Message::Binary(
         encode(&FromRunner::Hello {
@@ -338,6 +366,16 @@ fn setting(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.into())
 }
 
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
+        tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.ok();
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -349,14 +387,28 @@ async fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => {}
+        ["connect", hub] => {
+            let device = Device::load(&data)?;
+            let request = PairRequest { kind: AccessKind::Runner, name: device.name, device: Some(device.id) };
+            let show = |code: &str| println!("Open robos in your browser, choose \"Connect a device\" and enter: {code}");
+            // Asking the hub blocks, but nothing else runs yet.
+            tokio::task::block_in_place(|| pair(hub, &request, show))?.save(&data.join("hub.json"))?;
+            println!("Connected. Start the runner with: robos-runner");
+            return Ok(());
+        }
+        ["autostart"] => {
+            Login::load(&data.join("hub.json")).context("connect the device first")?;
+            return autostart::on(&data);
+        }
+        ["autostart", "show"] => return autostart::show(&data),
+        ["autostart", "off"] => return autostart::off(),
         ["allow", folder] => {
             println!("robos may now read and change {}", folders.allow(folder.as_ref())?.display());
             return Ok(());
         }
-        _ => bail!("usage: robos-runner, or robos-runner allow <folder>"),
+        _ => bail!("{HELP}"),
     }
-    let url = env::var("ROBOS_HUB_URL").context("set ROBOS_HUB_URL, for example wss://robos.example.com/runner")?;
-    let token = env::var("ROBOS_TOKEN").context("set ROBOS_TOKEN to the hub's device code")?;
+    let login = Login::load(&data.join("hub.json")).context("not connected yet; run: robos-runner connect <address>")?;
     let device = Device::load(&data)?;
     let limits = Limits { cpus: setting("ROBOS_VM_CPUS", "2").parse()?, memory: setting("ROBOS_VM_MEMORY", "2G") };
     let runner = Arc::new(Runner {
@@ -384,7 +436,10 @@ async fn main() -> Result<()> {
         let mut wait = 1;
         loop {
             let started = Instant::now();
-            let error = serve(&runner, &url, &token, &device, &lost_since).await.expect_err("serve only ends with an error");
+            let error = serve(&runner, &login, &device, &lost_since).await.expect_err("serve only ends with an error");
+            if error.is::<Blocked>() {
+                return tracing::error!("{error}");
+            }
             // A connection that held for a while resets the waiting time.
             wait = if started.elapsed() > Duration::from_secs(60) { 1 } else { (wait * 2).min(30) };
             lost_since.lock().unwrap().get_or_insert_with(Instant::now);
@@ -394,7 +449,8 @@ async fn main() -> Result<()> {
     };
     tokio::select! {
         () = work => {}
-        _ = tokio::signal::ctrl_c() => runner.stop_idle(Duration::ZERO).await,
+        () = stop_signal() => {}
     }
+    runner.stop_idle(Duration::ZERO).await;
     Ok(())
 }

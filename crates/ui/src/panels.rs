@@ -18,6 +18,7 @@ pub const SPANS: [i64; 2] = [7, 30];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     Settings,
+    Access,
     Project(String),
     Session(String),
 }
@@ -46,7 +47,7 @@ pub fn since(days: i64) -> i64 {
 }
 
 /// Length of a time in at most two units.
-fn length(minutes: i64) -> String {
+pub fn length(minutes: i64) -> String {
     match minutes.max(0) {
         m @ 0..60 => format!("{m} min"),
         m @ 60..1440 => format!("{} h", m / 60),
@@ -60,10 +61,12 @@ impl Panel {
         Self { kind, name, internet, confirm: false, busy: false, usage: Default::default() }
     }
 
-    pub fn render(&self, overview: &Overview, language: Language, error: bool, cx: &mut Context<Robos>) -> AnyElement {
+    /// The empty page with its title.
+    pub fn page(&self, language: Language, cx: &mut Context<Robos>) -> Stateful<Div> {
         let text = |key| language.get(key);
         let title = match self.kind {
             Kind::Settings => text("settings"),
+            Kind::Access => text("access"),
             Kind::Project(_) => text("project"),
             Kind::Session(_) => text("session"),
         };
@@ -74,9 +77,15 @@ impl Panel {
                 cx.notify();
             },
         )));
-        let page = v_flex().id("panel").size_full().p_4().gap_4().items_start().overflow_y_scroll().child(head);
+        v_flex().id("panel").size_full().p_4().gap_4().items_start().overflow_y_scroll().child(head)
+    }
+
+    pub fn render(&self, overview: &Overview, language: Language, error: bool, cx: &mut Context<Robos>) -> AnyElement {
+        let text = |key| language.get(key);
+        let page = self.page(language, cx);
         match &self.kind {
             Kind::Settings => self.render_settings(page, overview, language, cx).into_any_element(),
+            Kind::Access => page.into_any_element(),
             Kind::Project(id) => {
                 let Some(project) = overview.projects.iter().find(|project| project.id == *id) else {
                     return page.into_any_element();

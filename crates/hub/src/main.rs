@@ -1,4 +1,5 @@
 //! The central server: connects clients, the agent bridge and runners.
+mod auth;
 mod backup;
 mod client;
 mod db;
@@ -14,8 +15,8 @@ use std::{
     collections::{HashMap, VecDeque},
     convert::Infallible,
     env, fs,
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -23,15 +24,15 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use axum::{
-    Router,
+    Extension, Router,
     body::{Body, Bytes},
     extract::{
-        DefaultBodyLimit, Json, Path as UrlPath, Query, Request, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
+        ConnectInfo, DefaultBodyLimit, Json, Path as UrlPath, Query, Request, State, WebSocketUpgrade,
+        ws::{Message, WebSocket, rejection::WebSocketUpgradeRejection},
     },
     http::{
-        HeaderValue, StatusCode,
-        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS},
+        HeaderMap, HeaderValue, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS},
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -39,12 +40,11 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt, stream};
 use robos_protocol::{
-    Agent, AgentEvent, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner, Limit, Local,
-    LocalHello, NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted,
-    VERSION, decode, encode,
+    AccessKind, Agent, AgentEvent, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner,
+    Limit, Local, LocalHello, NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo, ToBridge, ToRunner, TurnRequest,
+    TurnStarted, VERSION, decode, encode,
 };
 use serde::Deserialize;
-use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, UnixListener, UnixStream},
     sync::{Semaphore, mpsc, oneshot, watch},
@@ -53,6 +53,7 @@ use tokio::{
 use tower::ServiceBuilder;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
+use auth::{Auth, Caller};
 use db::Db;
 use files::{Files, Place, Saved};
 use runner_link::Link;
@@ -68,9 +69,7 @@ const PING: Duration = Duration::from_secs(20);
 const RUNNER_BACK: Duration = Duration::from_secs(60);
 
 struct Hub {
-    code: String,
-    /// Until there is a login, everybody with the device code is this user.
-    user: String,
+    auth: Auth,
     db: Db,
     files: Files,
     /// Where previews are reachable from outside.
@@ -138,30 +137,12 @@ fn random_code() -> String {
     rand::random::<[u8; 32]>().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Reads the device code or creates it on the first start.
-fn device_code(data: &Path) -> Result<String> {
-    let path = data.join("device-code");
-    if let Ok(code) = fs::read_to_string(&path) {
-        let code = code.trim().to_string();
-        if code.len() < 32 {
-            bail!("{} is too short", path.display());
-        }
-        return Ok(code);
-    }
-    let code = random_code();
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-    writeln!(file, "{code}")?;
-    tracing::info!("new device code for runners and the command line: {code}");
-    Ok(code)
-}
-
 impl Hub {
-    fn new(code: String, db: Db, files: Files, preview_port: u16, max_agents: usize) -> Result<Arc<Self>> {
-        let user = db.first_user()?;
+    fn new(auth: Auth, db: Db, files: Files, preview_port: u16, max_agents: usize) -> Result<Arc<Self>> {
+        db.first_user()?;
         let (runners, bridge) = (Default::default(), watch::Sender::new(None));
         Ok(Arc::new(Self {
-            code,
-            user,
+            auth,
             db,
             files,
             preview_port,
@@ -301,13 +282,9 @@ impl Hub {
         }
     }
 
-    fn knows(&self, code: &str) -> bool {
-        code.as_bytes().ct_eq(self.code.as_bytes()).into()
-    }
-
     /// Changes between two states; see `Call::Diff`.
-    async fn session_diff(&self, session: &str, from: Option<i64>, to: Option<i64>) -> Result<Vec<u8>, ApiError> {
-        self.may_session(session, Role::Viewer)?;
+    async fn session_diff(&self, who: &Caller, session: &str, from: Option<i64>, to: Option<i64>) -> Result<Vec<u8>, ApiError> {
+        self.may_session(who, session, Role::Viewer)?;
         let numbered = |number| {
             let found = self.db.numbered_snapshot(session, number)?;
             found.map(|state| state.commit).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "there is no such state".into()))
@@ -324,12 +301,12 @@ impl Hub {
     }
 
     /// Fails like for an unknown project if the user is no member.
-    fn may_project(&self, project: &str, needed: Role) -> Result<(), ApiError> {
-        allow(self.db.role_in_project(&self.user, project)?, needed)
+    fn may_project(&self, who: &Caller, project: &str, needed: Role) -> Result<(), ApiError> {
+        allow(self.db.role_in_project(&who.user, project)?, needed)
     }
 
-    fn may_session(&self, session: &str, needed: Role) -> Result<(), ApiError> {
-        allow(self.db.role_in_session(&self.user, session)?, needed)
+    fn may_session(&self, who: &Caller, session: &str, needed: Role) -> Result<(), ApiError> {
+        allow(self.db.role_in_session(&who.user, session)?, needed)
     }
 }
 
@@ -341,23 +318,38 @@ fn allow(role: Option<Role>, needed: Role) -> Result<(), ApiError> {
     }
 }
 
-async fn require_code(State(hub): State<Arc<Hub>>, request: Request, next: Next) -> Response {
-    let given = request.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    match given {
-        Some(code) if hub.knows(code) => next.run(request).await,
+/// Programs send their key in the header. Browsers use the connection of the interface instead.
+async fn require_key(State(hub): State<Arc<Hub>>, mut request: Request, next: Next) -> Response {
+    match hub.bearer(request.headers()) {
+        Some(who) if who.kind == AccessKind::App => {
+            request.extensions_mut().insert(who);
+            next.run(request).await
+        }
         _ => StatusCode::UNAUTHORIZED.into_response(),
     }
 }
 
-async fn runner_socket(State(hub): State<Arc<Hub>>, upgrade: WebSocketUpgrade) -> Response {
+/// A key of a runner opens nothing else than this connection.
+async fn runner_socket(
+    State(hub): State<Arc<Hub>>,
+    headers: HeaderMap,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let Some(who) = hub.bearer(&headers).filter(|who| who.kind == AccessKind::Runner) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let upgrade = match upgrade {
+        Ok(upgrade) => upgrade,
+        Err(error) => return error.into_response(),
+    };
     upgrade.on_upgrade(async move |socket| {
-        if let Err(error) = serve_runner(hub, socket).await {
+        if let Err(error) = serve_runner(hub, who, socket).await {
             tracing::warn!("runner: {error:#}");
         }
     })
 }
 
-async fn serve_runner(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
+async fn serve_runner(hub: Arc<Hub>, who: Caller, socket: WebSocket) -> Result<()> {
     let (mut sink, mut source) = socket.split();
     let hello = timeout(Duration::from_secs(10), source.next()).await?.context("closed before hello")??;
     let FromRunner::Hello { version, id, name, max_vms } = decode(&hello.into_data())? else { bail!("no hello") };
@@ -366,11 +358,11 @@ async fn serve_runner(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
         sink.send(Message::Binary(encode(&ToRunner::Refused(reason.clone())).into())).await?;
         bail!(reason);
     }
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("invalid device id");
+    if who.device.as_ref() != Some(&id) {
+        bail!("this key belongs to another device");
     }
     let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
-    hub.db.see_device(&id, &hub.user, &name)?;
+    hub.db.see_device(&id, &who.user, &name)?;
     sink.send(Message::Binary(encode(&ToRunner::Welcome).into())).await?;
     let (to, mut outgoing) = mpsc::channel(64);
     let link = Link::new(id, name, max_vms, to);
@@ -416,7 +408,11 @@ async fn serve_runner(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
             }
         }
     };
-    let result: Result<()> = tokio::select! { r = write => r, r = read => r };
+    let result: Result<()> = tokio::select! {
+        r = write => r,
+        r = read => r,
+        () = hub.revoked(&who.key) => Err(anyhow::anyhow!("the device was blocked")),
+    };
     link.close();
     hub.runners.send_if_modified(|all| {
         let ours = all.get(&link.id).is_some_and(|current| Arc::ptr_eq(current, &link));
@@ -539,8 +535,12 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
 }
 
 /// Stores the message and starts its turn, or queues it behind the current one.
-async fn turn(State(hub): State<Arc<Hub>>, Json(request): Json<TurnRequest>) -> Result<Json<TurnStarted>, ApiError> {
-    hub.may_session(&request.session, Role::Editor)?;
+async fn turn(
+    State(hub): State<Arc<Hub>>,
+    Extension(who): Extension<Caller>,
+    Json(request): Json<TurnRequest>,
+) -> Result<Json<TurnStarted>, ApiError> {
+    hub.may_session(&who, &request.session, Role::Editor)?;
     request.model.as_deref().map_or(Ok(()), check_model)?;
     let (turn, seq) = hub.db.queue_turn(&request.session, request.agent, request.model.as_deref(), &request.prompt)?;
     turns::start(&hub, &request.session)?;
@@ -548,16 +548,24 @@ async fn turn(State(hub): State<Arc<Hub>>, Json(request): Json<TurnRequest>) -> 
 }
 
 /// Stops the current turn and everything that waits behind it.
-async fn stop(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) -> Result<StatusCode, ApiError> {
-    hub.may_session(&session, Role::Editor)?;
+async fn stop(
+    State(hub): State<Arc<Hub>>,
+    Extension(who): Extension<Caller>,
+    UrlPath(session): UrlPath<String>,
+) -> Result<StatusCode, ApiError> {
+    hub.may_session(&who, &session, Role::Editor)?;
     hub.db.stop_waiting(&session)?;
     turns::stop(&hub, &session);
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// The same requests as over the connection of the interface, one at a time.
-async fn call(State(hub): State<Arc<Hub>>, Json(call): Json<Call>) -> Result<Json<Reply>, ApiError> {
-    Ok(Json(client::answer(&hub, call).await?))
+async fn call(
+    State(hub): State<Arc<Hub>>,
+    Extension(who): Extension<Caller>,
+    Json(call): Json<Call>,
+) -> Result<Json<Reply>, ApiError> {
+    Ok(Json(client::answer(&hub, &who, call).await?))
 }
 
 #[derive(Deserialize)]
@@ -571,10 +579,11 @@ struct EventsQuery {
 /// The history from a number on, one JSON record per line. With `follow` it goes on with new ones.
 async fn events(
     State(hub): State<Arc<Hub>>,
+    Extension(who): Extension<Caller>,
     UrlPath(session): UrlPath<String>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
-    hub.may_session(&session, Role::Viewer)?;
+    hub.may_session(&who, &session, Role::Viewer)?;
     let latest = hub.db.latest.subscribe();
     let start = (query.after, latest, VecDeque::new());
     let lines = stream::unfold(start, move |(mut after, mut latest, mut page)| {
@@ -608,38 +617,59 @@ async fn events(
     Ok(([("content-type", "application/x-ndjson")], Body::from_stream(lines)).into_response())
 }
 
-async fn projects(State(hub): State<Arc<Hub>>) -> Result<Json<Vec<ProjectInfo>>, ApiError> {
-    Ok(Json(hub.db.projects(&hub.user)?))
+async fn projects(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Result<Json<Vec<ProjectInfo>>, ApiError> {
+    Ok(Json(hub.db.projects(&who.user)?))
 }
 
-async fn create_project(State(hub): State<Arc<Hub>>, Json(request): Json<NewProject>) -> Result<Json<Created>, ApiError> {
-    Ok(Json(Created { id: hub.create_project(&request.name, request.folder.as_ref()).await? }))
+async fn create_project(
+    State(hub): State<Arc<Hub>>,
+    Extension(who): Extension<Caller>,
+    Json(request): Json<NewProject>,
+) -> Result<Json<Created>, ApiError> {
+    Ok(Json(Created { id: hub.create_project(&who, &request.name, request.folder.as_ref()).await? }))
 }
 
-async fn sessions(State(hub): State<Arc<Hub>>) -> Result<Json<Vec<SessionInfo>>, ApiError> {
-    Ok(Json(hub.db.sessions(&hub.user)?))
+async fn sessions(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Result<Json<Vec<SessionInfo>>, ApiError> {
+    Ok(Json(hub.db.sessions(&who.user)?))
 }
 
-async fn create_session(State(hub): State<Arc<Hub>>, Json(request): Json<NewSession>) -> Result<Json<Created>, ApiError> {
-    Ok(Json(Created { id: hub.create_session(&request).await? }))
+async fn create_session(
+    State(hub): State<Arc<Hub>>,
+    Extension(who): Extension<Caller>,
+    Json(request): Json<NewSession>,
+) -> Result<Json<Created>, ApiError> {
+    Ok(Json(Created { id: hub.create_session(&who, &request).await? }))
 }
 
-async fn diff(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) -> Result<Vec<u8>, ApiError> {
-    hub.session_diff(&session, None, None).await
+async fn diff(
+    State(hub): State<Arc<Hub>>,
+    Extension(who): Extension<Caller>,
+    UrlPath(session): UrlPath<String>,
+) -> Result<Vec<u8>, ApiError> {
+    hub.session_diff(&who, &session, None, None).await
 }
 
-/// The only route without the device code in its header: browsers cannot set one, so it is the first message.
-async fn client_socket(State(hub): State<Arc<Hub>>, upgrade: WebSocketUpgrade) -> Response {
-    upgrade.max_message_size(8 * 1024 * 1024).on_upgrade(async move |socket| {
-        if let Err(error) = client::serve(hub, socket).await {
+/// Browsers are known by their cookie. Others send their key as the first message.
+async fn client_socket(
+    State(hub): State<Arc<Hub>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let browser = hub.browser(&headers);
+    if browser.is_none() {
+        hub.auth.attempt(hub.auth.address(&headers, peer))?;
+    }
+    Ok(upgrade.max_message_size(8 * 1024 * 1024).on_upgrade(async move |socket| {
+        if let Err(error) = client::serve(hub, browser, socket).await {
             tracing::info!("interface: {error:#}");
         }
-    })
+    }))
 }
 
-async fn exec(State(hub): State<Arc<Hub>>, body: Bytes) -> Result<Vec<u8>, ApiError> {
+async fn exec(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, body: Bytes) -> Result<Vec<u8>, ApiError> {
     let ExecRequest { session, spec, stdin } = decode(&body).map_err(|_| bad_request("unreadable request"))?;
-    hub.may_session(&session, Role::Editor)?;
+    hub.may_session(&who, &session, Role::Editor)?;
     let link = hub.machine_now(&session).await?;
     let result = link.open(&session, spec).await?.collect(&stdin[..], OUTPUT_LIMIT).await?;
     let lock = hub.sync_lock(&session);
@@ -649,8 +679,12 @@ async fn exec(State(hub): State<Arc<Hub>>, body: Bytes) -> Result<Vec<u8>, ApiEr
 }
 
 /// Time for a minimal command from the hub to the VM and back, in milliseconds.
-async fn latency(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) -> Result<Json<Vec<f64>>, ApiError> {
-    hub.may_session(&session, Role::Editor)?;
+async fn latency(
+    State(hub): State<Arc<Hub>>,
+    Extension(who): Extension<Caller>,
+    UrlPath(session): UrlPath<String>,
+) -> Result<Json<Vec<f64>>, ApiError> {
+    hub.may_session(&who, &session, Role::Editor)?;
     let link = hub.machine_now(&session).await?;
     let mut times = Vec::new();
     for _ in 0..30 {
@@ -661,18 +695,12 @@ async fn latency(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>)
     Ok(Json(times))
 }
 
-async fn status(State(hub): State<Arc<Hub>>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "devices": hub.runners.borrow().values().map(|r| serde_json::json!({"id": r.id, "name": r.name})).collect::<Vec<_>>(),
-        "agents": hub.bridge.borrow().is_some(),
-        "working": hub.state.lock().unwrap().working.keys().collect::<Vec<_>>(),
-    }))
+async fn status(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Result<Json<client::Status>, ApiError> {
+    Ok(Json(client::status(&hub, &who)?))
 }
 
 fn app(hub: Arc<Hub>) -> Router {
     Router::new()
-        .route("/runner", get(runner_socket))
         .route("/api/turn", post(turn))
         .route("/api/stop/{session}", post(stop))
         .route("/api/events/{session}", get(events))
@@ -684,8 +712,10 @@ fn app(hub: Arc<Hub>) -> Router {
         .route("/api/latency/{session}", get(latency))
         .route("/api/status", get(status))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(middleware::from_fn_with_state(hub.clone(), require_code))
+        .layer(middleware::from_fn_with_state(hub.clone(), require_key))
+        .route("/runner", get(runner_socket))
         .route("/client", get(client_socket))
+        .merge(auth::routes())
         .with_state(hub)
 }
 
@@ -718,9 +748,17 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let data = PathBuf::from(env::var("ROBOS_DATA").context("set ROBOS_DATA to the hub's data folder")?);
-    if env::args().nth(1).as_deref() == Some("backup") {
-        return backup::write(&data);
+    let origin = env::var("ROBOS_URL").unwrap_or_else(|_| "http://localhost:8470".into());
+    match env::args().nth(1).as_deref() {
+        Some("backup") => return backup::write(&data),
+        Some("reset-login") => {
+            println!("Open {origin}, choose \"Use a code\" and enter: {}", auth::new_setup_code(&data)?);
+            return Ok(());
+        }
+        Some(other) => bail!("unknown command {other}"),
+        None => {}
     }
+    let behind_proxy = env::var("ROBOS_BEHIND_PROXY").is_ok_and(|value| value == "1");
     let socket = PathBuf::from(env::var("ROBOS_SOCKET").context("set ROBOS_SOCKET to the path of the local socket")?);
     let listen = env::var("ROBOS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8470".into());
     let preview_listen = env::var("ROBOS_PREVIEW_LISTEN").unwrap_or_else(|_| "127.0.0.1:8471".into());
@@ -731,13 +769,17 @@ async fn main() -> Result<()> {
     let max_agents = env::var("ROBOS_MAX_AGENTS").map_or(Ok(8), |count| count.parse()).context("ROBOS_MAX_AGENTS")?;
     anyhow::ensure!(max_agents > 0, "ROBOS_MAX_AGENTS must be at least 1");
     let hub = Hub::new(
-        device_code(&data)?,
+        Auth::new(&origin, behind_proxy, &data)?,
         Db::open(&data.join("robos.db"))?,
         Files::new(&data.join("files"))?,
         preview_port,
         max_agents,
     )?;
     let waiting = hub.db.recover()?;
+    if !hub.db.has_passkeys()? {
+        let code = auth::new_setup_code(&data)?;
+        tracing::info!("nobody has a passkey yet; open {} and enter this code: {code}", hub.auth.origin());
+    }
 
     // A socket left over from the last run would block the new one.
     if fs::symlink_metadata(&socket).is_ok() {
@@ -757,7 +799,7 @@ async fn main() -> Result<()> {
     let previews = preview::app(hub.clone());
     let app = interface(app(hub), web.as_deref());
     tokio::select! {
-        result = axum::serve(listener, app) => result?,
+        result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => result?,
         result = axum::serve(preview_listener, previews) => result?,
         () = stop_signal() => {}
     }
@@ -770,13 +812,28 @@ mod tests {
 
     use super::*;
 
-    async fn start() -> (String, Arc<Hub>) {
-        let folder = env::temp_dir().join(format!("robos-hub-{}", std::process::id()));
-        let hub = Hub::new("c".repeat(64), Db::memory(), Files::new(&folder).unwrap(), 0, 8).unwrap();
+    pub async fn start() -> (String, Arc<Hub>) {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder = env::temp_dir().join(format!("robos-hub-{}-{count}", std::process::id()));
+        let auth = Auth::new("http://localhost:8470", false, &folder).unwrap();
+        let hub = Hub::new(auth, Db::memory(), Files::new(&folder.join("files")).unwrap(), 0, 8).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        tokio::spawn(axum::serve(listener, app(hub.clone())).into_future());
+        let app = app(hub.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(axum::serve(listener, app).into_future());
         (address, hub)
+    }
+
+    /// Somebody who is logged in, and the key.
+    pub fn login(hub: &Hub, kind: AccessKind, device: Option<&str>) -> (Caller, String) {
+        let (key, user) = (random_code(), hub.db.first_user().unwrap());
+        if let Some(device) = device {
+            hub.db.see_device(device, &user, "d").unwrap();
+        }
+        let new = db::NewKey { hash: &auth::hash(&key), user: &user, kind, name: "test", address: "", device };
+        hub.db.add_key(&new).unwrap();
+        (hub.caller(&key).unwrap(), key)
     }
 
     async fn first_line(address: &str, path: &str, code: &str) -> String {
@@ -790,8 +847,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn every_route_needs_the_device_code() {
-        let (address, _hub) = start().await;
+    async fn every_route_needs_the_right_key() {
+        let (address, hub) = start().await;
+        let (_, app) = login(&hub, AccessKind::App, None);
+        let (_, browser) = login(&hub, AccessKind::Browser, None);
+        let (_, runner) = login(&hub, AccessKind::Runner, Some(&"a".repeat(32)));
         for path in [
             "/runner",
             "/api/status",
@@ -802,16 +862,23 @@ mod tests {
             "/api/latency/a",
             "/api/turn",
             "/api/exec",
+            "/api/call",
         ] {
-            assert!(first_line(&address, path, "wrong").await.contains("401"), "{path}");
+            // A stolen cookie does not work as a key of a program, and runners get nothing but their connection.
+            let others = if path == "/runner" { [&app, &browser] } else { [&runner, &browser] };
+            for key in ["", "wrong", others[0], others[1]] {
+                assert!(first_line(&address, path, key).await.contains("401"), "{path}");
+            }
         }
-        assert!(first_line(&address, "/api/status", &"c".repeat(64)).await.contains("200"));
+        assert!(first_line(&address, "/api/status", &app).await.contains("200"));
+        // Let in, but this is no WebSocket.
+        assert!(first_line(&address, "/runner", &runner).await.contains("400"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stopped_turn_ends_its_token_and_frees_the_session() {
         let (_, hub) = start().await;
-        let project = hub.db.create_project(&hub.user, "p").unwrap();
+        let project = hub.db.create_project(&hub.db.first_user().unwrap(), "p").unwrap();
         let id = hub.db.create_session(&project, "a", None, None).unwrap();
         let a = id.as_str();
         hub.db.queue_turn(a, robos_protocol::Agent::Claude, None, "x").unwrap();
@@ -833,9 +900,9 @@ mod tests {
     async fn an_interface_logs_in_and_follows_a_session() {
         use tokio_tungstenite::{connect_async, tungstenite::Message as Ws};
         let (address, hub) = start().await;
-        let connect = async |code: String| {
+        let connect = async |key: String| {
             let (mut socket, _) = connect_async(format!("ws://{address}/client")).await.unwrap();
-            let login = serde_json::to_string(&Login { version: API_VERSION, code }).unwrap();
+            let login = serde_json::to_string(&Login { version: API_VERSION, key }).unwrap();
             socket.send(Ws::Text(login.into())).await.unwrap();
             socket
         };
@@ -843,8 +910,8 @@ mod tests {
         let answer = wrong.next().await.unwrap().unwrap().into_data();
         assert!(matches!(serde_json::from_slice(&answer).unwrap(), ServerMessage::Refused(_)));
 
-        let mut socket = connect("c".repeat(64)).await;
-        let project = hub.db.create_project(&hub.user, "p").unwrap();
+        let mut socket = connect(login(&hub, AccessKind::App, None).1).await;
+        let project = hub.db.create_project(&hub.db.first_user().unwrap(), "p").unwrap();
         let session = hub.db.create_session(&project, "s", None, None).unwrap();
         for (id, call) in [
             Call::Follow { session: session.clone(), after: 0 },

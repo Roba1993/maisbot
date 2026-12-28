@@ -2,13 +2,18 @@
 use std::{
     path::Path,
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, bail};
-use robos_protocol::{Agent, Entry, FolderPlace, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow};
+use robos_protocol::{
+    Access, AccessKind, Agent, Entry, FolderPlace, KeyInfo, LoginEvent, PasskeyInfo, ProjectInfo, Record, Role, SessionInfo,
+    Usage, UsageRow,
+};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use tokio::sync::watch;
+
+use crate::auth::{BROWSER_LIFE, Caller};
 
 const SCHEMA: &str = "
 CREATE TABLE hub (
@@ -18,6 +23,39 @@ CREATE TABLE users (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     created INTEGER NOT NULL
+) STRICT;
+CREATE TABLE passkeys (
+    id TEXT PRIMARY KEY,
+    user TEXT NOT NULL REFERENCES users,
+    name TEXT NOT NULL,
+    key TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    used INTEGER NOT NULL
+) STRICT;
+CREATE TABLE recovery (
+    hash TEXT PRIMARY KEY,
+    user TEXT NOT NULL REFERENCES users
+) STRICT;
+-- Browsers, apps and runners that are logged in. proved: last use of a passkey.
+CREATE TABLE keys (
+    id TEXT PRIMARY KEY,
+    hash TEXT NOT NULL UNIQUE,
+    user TEXT NOT NULL REFERENCES users,
+    kind TEXT NOT NULL CHECK (kind IN ('browser', 'app', 'runner')),
+    name TEXT NOT NULL,
+    address TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    seen INTEGER NOT NULL,
+    proved INTEGER NOT NULL,
+    device TEXT REFERENCES devices
+) STRICT;
+CREATE TABLE logins (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    user TEXT REFERENCES users,
+    what TEXT NOT NULL,
+    name TEXT NOT NULL,
+    address TEXT NOT NULL
 ) STRICT;
 CREATE TABLE devices (
     id TEXT PRIMARY KEY,
@@ -158,6 +196,32 @@ fn agent(name: &str) -> Result<Agent> {
     })
 }
 
+fn kind_name(kind: AccessKind) -> &'static str {
+    match kind {
+        AccessKind::Browser => "browser",
+        AccessKind::App => "app",
+        AccessKind::Runner => "runner",
+    }
+}
+
+fn kind(name: &str) -> Result<AccessKind> {
+    Ok(match name {
+        "browser" => AccessKind::Browser,
+        "app" => AccessKind::App,
+        "runner" => AccessKind::Runner,
+        _ => bail!("unknown kind of key in the database"),
+    })
+}
+
+pub struct NewKey<'a> {
+    pub hash: &'a str,
+    pub user: &'a str,
+    pub kind: AccessKind,
+    pub name: &'a str,
+    pub address: &'a str,
+    pub device: Option<&'a str>,
+}
+
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -208,9 +272,9 @@ impl Db {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
         let tx = connection.transaction()?;
         match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 6;"))?,
-            6 => {}
-            1..=5 => bail!("the database comes from an early test version; start with an empty data folder"),
+            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 7;"))?,
+            7 => {}
+            1..=6 => bail!("the database comes from an early test version; start with an empty data folder"),
             newer => bail!("the database has version {newer}; it needs a newer robos"),
         }
         let latest = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |row| row.get(0))?;
@@ -350,6 +414,189 @@ impl Db {
             tx.execute("INSERT INTO users VALUES (?1, 'admin', ?2)", params![id, now()])?;
             tx.execute("INSERT INTO hub VALUES (?1)", [new_id()])?;
             Ok(id)
+        })
+    }
+
+    pub fn has_passkeys(&self) -> Result<bool> {
+        self.read(|connection| Ok(connection.query_row("SELECT EXISTS (SELECT 1 FROM passkeys)", [], |row| row.get(0))?))
+    }
+
+    /// The stored passkeys of a user.
+    pub fn passkeys(&self, user: &str) -> Result<Vec<String>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare("SELECT key FROM passkeys WHERE user = ?1")?;
+            Ok(statement.query_map([user], |row| row.get(0))?.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub fn add_passkey(&self, id: &str, user: &str, name: &str, key: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("INSERT INTO passkeys VALUES (?1, ?2, ?3, ?4, ?5, ?5)", params![id, user, name, key, now()])?;
+            Ok(())
+        })
+    }
+
+    pub fn used_passkey(&self, id: &str, key: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE passkeys SET key = ?2, used = ?3 WHERE id = ?1", params![id, key, now()])?;
+            Ok(())
+        })
+    }
+
+    /// Returns its name, or nothing if it is the user's last one and stays.
+    pub fn remove_passkey(&self, user: &str, id: &str) -> Result<Option<String>> {
+        self.write(|tx| {
+            let sql = "DELETE FROM passkeys WHERE id = ?1 AND user = ?2
+                       AND (SELECT count(*) FROM passkeys WHERE user = ?2) > 1 RETURNING name";
+            Ok(tx.query_row(sql, [id, user], |row| row.get(0)).optional()?)
+        })
+    }
+
+    pub fn set_recovery(&self, user: &str, hashes: &[String]) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM recovery WHERE user = ?1", [user])?;
+            for hash in hashes {
+                tx.execute("INSERT INTO recovery VALUES (?1, ?2)", [hash, user])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn recovery_owner(&self, hash: &str) -> Result<Option<String>> {
+        self.read(|connection| {
+            let sql = "SELECT user FROM recovery WHERE hash = ?1";
+            Ok(connection.query_row(sql, [hash], |row| row.get(0)).optional()?)
+        })
+    }
+
+    /// Returns whether the code was still there.
+    pub fn use_recovery(&self, hash: &str) -> Result<bool> {
+        self.write(|tx| Ok(tx.execute("DELETE FROM recovery WHERE hash = ?1", [hash])? == 1))
+    }
+
+    pub fn add_key(&self, new: &NewKey) -> Result<()> {
+        self.write(|tx| {
+            if let Some(device) = new.device {
+                // A device that pairs again gets a new key instead of a second one.
+                tx.execute("DELETE FROM keys WHERE device = ?1", [device])?;
+            }
+            let proved = if new.kind == AccessKind::Browser { now() } else { 0 };
+            tx.execute(
+                "INSERT INTO keys VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
+                params![new_id(), new.hash, new.user, kind_name(new.kind), new.name, new.address, now(), proved, new.device],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The owner of a key. Notes that it was used, but not on every request.
+    pub fn key(&self, hash: &str) -> Result<Option<Caller>> {
+        let found = self.read(|connection| {
+            let sql = "SELECT id, user, kind, device, seen FROM keys WHERE hash = ?1";
+            let row = |row: &rusqlite::Row| {
+                Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get(3)?, row.get::<_, i64>(4)?))
+            };
+            Ok(connection.query_row(sql, [hash], row).optional()?)
+        })?;
+        let Some((key, user, name, device, seen)) = found else { return Ok(None) };
+        let caller = Caller { key, user, kind: kind(&name)?, device };
+        let unused = now() - seen;
+        if caller.kind == AccessKind::Browser && unused > BROWSER_LIFE.as_millis() as i64 {
+            self.remove_key(&caller.user, &caller.key)?;
+            return Ok(None);
+        }
+        if unused > 10 * 60 * 1000 {
+            self.touch(&caller.key)?;
+        }
+        Ok(Some(caller))
+    }
+
+    pub fn touch(&self, key: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE keys SET seen = ?2 WHERE id = ?1", params![key, now()])?;
+            Ok(())
+        })
+    }
+
+    pub fn has_key(&self, id: &str) -> Result<bool> {
+        self.read(|connection| {
+            Ok(connection.query_row("SELECT EXISTS (SELECT 1 FROM keys WHERE id = ?1)", [id], |row| row.get(0))?)
+        })
+    }
+
+    /// Returns its name if there was one.
+    pub fn remove_key(&self, user: &str, id: &str) -> Result<Option<String>> {
+        self.write(|tx| {
+            let sql = "DELETE FROM keys WHERE id = ?1 AND user = ?2 RETURNING name";
+            Ok(tx.query_row(sql, [id, user], |row| row.get(0)).optional()?)
+        })
+    }
+
+    pub fn prove(&self, key: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE keys SET proved = ?2 WHERE id = ?1", params![key, now()])?;
+            Ok(())
+        })
+    }
+
+    pub fn proven(&self, key: &str, life: Duration) -> Result<bool> {
+        self.read(|connection| {
+            let sql = "SELECT EXISTS (SELECT 1 FROM keys WHERE id = ?1 AND proved > ?2)";
+            Ok(connection.query_row(sql, params![key, now() - life.as_millis() as i64], |row| row.get(0))?)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn age_proof(&self, key: &str) {
+        self.write(|tx| Ok(tx.execute("UPDATE keys SET proved = 0 WHERE id = ?1", [key])?)).unwrap();
+    }
+
+    pub fn log_access(&self, user: Option<&str>, what: &str, name: &str, address: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO logins (at, user, what, name, address) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![now(), user, what, name, address],
+            )?;
+            tx.execute("DELETE FROM logins WHERE seq <= (SELECT max(seq) FROM logins) - 1000", [])?;
+            Ok(())
+        })
+    }
+
+    /// Everything about logins that the user may see. Failed ones belong to nobody and are shown to all.
+    pub fn access(&self, user: &str, current: &str) -> Result<Access> {
+        self.read(|connection| {
+            let mut statement =
+                connection.prepare("SELECT id, name, created, used FROM passkeys WHERE user = ?1 ORDER BY created")?;
+            let row = |row: &rusqlite::Row| {
+                Ok(PasskeyInfo { id: row.get(0)?, name: row.get(1)?, created: row.get(2)?, used: row.get(3)? })
+            };
+            let passkeys = statement.query_map([user], row)?.collect::<Result<_, _>>()?;
+            let mut statement = connection
+                .prepare("SELECT id, kind, name, address, created, seen FROM keys WHERE user = ?1 ORDER BY kind, seen DESC")?;
+            let mut rows = statement.query([user])?;
+            let mut keys = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                keys.push(KeyInfo {
+                    current: id == current,
+                    id,
+                    kind: kind(&row.get::<_, String>(1)?)?,
+                    name: row.get(2)?,
+                    address: row.get(3)?,
+                    created: row.get(4)?,
+                    seen: row.get(5)?,
+                });
+            }
+            let mut statement = connection.prepare(
+                "SELECT at, what, name, address FROM logins WHERE user = ?1 OR user IS NULL ORDER BY seq DESC LIMIT 50",
+            )?;
+            let row = |row: &rusqlite::Row| {
+                Ok(LoginEvent { at: row.get(0)?, what: row.get(1)?, name: row.get(2)?, address: row.get(3)? })
+            };
+            let events = statement.query_map([user], row)?.collect::<Result<_, _>>()?;
+            let sql = "SELECT count(*) FROM recovery WHERE user = ?1";
+            let recovery: i64 = connection.query_row(sql, [user], |row| row.get(0))?;
+            Ok(Access { passkeys, keys, events, recovery: recovery as usize })
         })
     }
 

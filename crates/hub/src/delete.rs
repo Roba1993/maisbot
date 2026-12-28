@@ -5,14 +5,14 @@ use axum::http::StatusCode;
 use robos_protocol::Role;
 use tokio::time::sleep;
 
-use crate::{ApiError, Hub, turns};
+use crate::{ApiError, Hub, auth::Caller, turns};
 
 /// How long a stopped turn gets to clean up.
 const TURN_ENDS: Duration = Duration::from_secs(30);
 
 impl Hub {
-    pub async fn delete_session(self: &Arc<Self>, session: &str) -> Result<(), ApiError> {
-        self.may_session(session, Role::Editor)?;
+    pub async fn delete_session(self: &Arc<Self>, who: &Caller, session: &str) -> Result<(), ApiError> {
+        self.may_session(who, session, Role::Editor)?;
         self.remove_session(session).await
     }
 
@@ -42,8 +42,8 @@ impl Hub {
         Ok(())
     }
 
-    pub async fn delete_project(self: &Arc<Self>, project: &str) -> Result<(), ApiError> {
-        self.may_project(project, Role::Owner)?;
+    pub async fn delete_project(self: &Arc<Self>, who: &Caller, project: &str) -> Result<(), ApiError> {
+        self.may_project(who, project, Role::Owner)?;
         for session in self.db.sessions_of(project)? {
             self.remove_session(&session).await?;
         }

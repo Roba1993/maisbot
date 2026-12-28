@@ -1,0 +1,377 @@
+//! Logging in, and who else may use the hub.
+use futures_util::StreamExt;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputState},
+    v_flex,
+};
+use gpui_kit::{prelude::*, *};
+use robos_api::{Access, AccessKind, Call, PairInfo};
+use serde_json::Value;
+
+use crate::{
+    app::{Pending, Robos, State},
+    panels::length,
+    platform::{self, Paired, WEB},
+    text::Language,
+};
+
+/// What the page without a login shows.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// A passkey in browsers, the address of the hub in the app.
+    #[default]
+    Ask,
+    /// The setup code or a recovery code, for a new passkey.
+    Code { setup: bool },
+    /// The app waits until this code was typed into a browser.
+    Pairing(SharedString),
+    /// Shown only once, right after the first passkey.
+    Recovery(Vec<String>),
+}
+
+pub struct AccessView {
+    pub step: Step,
+    pub busy: bool,
+    pub data: Option<Access>,
+    pub code: Entity<InputState>,
+    name: Entity<InputState>,
+    /// The program that shows the typed code.
+    pub found: Option<(String, PairInfo)>,
+    /// New recovery codes.
+    pub codes: Option<Vec<String>>,
+    task: Task<()>,
+}
+
+impl AccessView {
+    pub fn new(window: &mut Window, cx: &mut Context<Robos>) -> Self {
+        let code = cx.new(|cx| InputState::new(window, cx));
+        let name = cx.new(|cx| InputState::new(window, cx).default_value("Passkey"));
+        let (step, task) = (Step::Ask, Task::ready(()));
+        Self { step, busy: false, data: None, code, name, found: None, codes: None, task }
+    }
+
+    /// Forgets what belongs to a login.
+    pub fn clear(&mut self) {
+        (self.busy, self.data, self.found, self.codes) = (false, None, None, None);
+        self.step = Step::Ask;
+    }
+}
+
+fn codes(answer: &Value) -> Option<Vec<String>> {
+    serde_json::from_value(answer["recovery"].clone()).ok()
+}
+
+impl Robos {
+    /// Does something of the page, such as using a passkey, and goes on with its answer.
+    fn page(
+        &mut self,
+        action: &'static str,
+        values: Vec<Option<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Value, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.access.busy = true;
+        self.fail(None);
+        cx.notify();
+        self.access.task = cx.spawn_in(window, async move |this, cx| {
+            let result = platform::page(action, values).await;
+            this.update_in(cx, |this, window, cx| {
+                this.access.busy = false;
+                match result {
+                    Ok(answer) => then(this, answer, window, cx),
+                    Err(error) => this.fail(Some(error)),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    fn fail(&mut self, error: Option<String>) {
+        let error = error.map(|error| self.language.get(&error));
+        match &mut self.state {
+            State::LoggedOut(reason) => *reason = error,
+            _ => self.error = error,
+        }
+    }
+
+    /// Goes on with an old login or finds out which one is needed.
+    pub fn begin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !WEB {
+            if !self.settings.key.is_empty() {
+                self.connect(window, cx);
+            }
+            return;
+        }
+        self.page("state", Vec::new(), window, cx, |this, state, window, cx| {
+            if state["user"] == true {
+                this.connect(window, cx);
+            } else if state["setup"] == true {
+                this.access.step = Step::Code { setup: true };
+            }
+        });
+    }
+
+    pub fn log_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if WEB {
+            return self.page("login", Vec::new(), window, cx, |this, _, window, cx| this.connect(window, cx));
+        }
+        self.settings.hub = self.hub.read(cx).value().trim().into();
+        let mut paired = platform::pair(&self.settings.hub);
+        self.access.busy = true;
+        self.fail(None);
+        cx.notify();
+        self.access.task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(step) = paired.next().await {
+                let going = this.update_in(cx, |this, window, cx| {
+                    match step {
+                        Paired::Code(code) => this.access.step = Step::Pairing(code.into()),
+                        Paired::Key(key) => {
+                            this.settings.key = key;
+                            this.connect(window, cx);
+                        }
+                        Paired::Failed(error) => {
+                            this.access.clear();
+                            this.fail(Some(error));
+                        }
+                    }
+                    cx.notify();
+                });
+                if going.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Creates a passkey with a code, or without one in a browser that is logged in.
+    fn register(&mut self, code: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.access.name.read(cx).value().trim().to_owned();
+        self.page("register", vec![code, Some(name)], window, cx, |this, answer, window, cx| {
+            this.access.code.update(cx, |state, cx| state.set_value("", window, cx));
+            match codes(&answer) {
+                Some(codes) => this.access.step = Step::Recovery(codes),
+                None if matches!(this.state, State::LoggedOut(_)) => this.connect(window, cx),
+                None => this.call(Call::Access, Pending::Access),
+            }
+        });
+    }
+
+    pub fn submit_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = self.access.code.read(cx).value().trim().to_owned();
+        if code.is_empty() || self.access.busy {
+            return;
+        }
+        if matches!(self.state, State::LoggedOut(_)) {
+            return self.register(Some(code), window, cx);
+        }
+        (self.error, self.access.found) = (None, None);
+        self.call(Call::FindPair { code: code.clone() }, Pending::Pair { code });
+        cx.notify();
+    }
+
+    /// Calls that let somebody in need the passkey right before them.
+    fn call_with_passkey(&mut self, call: Call, pending: Pending, window: &mut Window, cx: &mut Context<Self>) {
+        self.page("login", Vec::new(), window, cx, |this, _, _, _| this.call(call, pending));
+    }
+
+    pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if WEB {
+            return self.page("logout", Vec::new(), window, cx, |this, _, _, cx| this.log_out(None, cx));
+        }
+        // The hub ends the connection, and with it the login here.
+        self.call(Call::LogOut, Pending::Nothing);
+    }
+
+    pub fn render_login(&self, reason: Option<SharedString>, cx: &mut Context<Self>) -> Div {
+        let text = |key| self.language.get(key);
+        let busy = self.access.busy;
+        let field =
+            |state, label| v_flex().gap_1().child(Input::new(state).aria_label(text(label))).child(self.hint(text(label), cx));
+        let form = v_flex().w(px(340.)).max_w_full().p_4().gap_3().child(div().text_xl().child("robos"));
+        let main = |id: &'static str, label| Button::new(id).primary().disabled(busy).label(text(label));
+        let form = match &self.access.step {
+            Step::Ask if WEB => {
+                form.child(main("login", "login_passkey").on_click(cx.listener(|this, _, window, cx| this.log_in(window, cx))))
+            }
+            Step::Ask => form
+                .child(field(&self.hub, "hub"))
+                .child(main("connect", "connect").on_click(cx.listener(|this, _, window, cx| this.log_in(window, cx)))),
+            Step::Code { setup } => form
+                .child(self.hint(text(if *setup { "setup_hint" } else { "code_hint" }), cx))
+                .child(field(&self.access.code, "code"))
+                .child(field(&self.access.name, "passkey_name"))
+                .child(
+                    main("register", "create_passkey").on_click(cx.listener(|this, _, window, cx| this.submit_code(window, cx))),
+                ),
+            Step::Pairing(code) => form
+                .child(self.hint(text("pairing_hint"), cx))
+                .child(div().text_xl().font_weight(FontWeight::BOLD).child(code.clone())),
+            Step::Recovery(codes) => form
+                .child(self.render_codes(codes, cx))
+                .child(main("recovery-kept", "codes_kept").on_click(cx.listener(|this, _, window, cx| this.connect(window, cx)))),
+        };
+        let switch = match &self.access.step {
+            Step::Ask if WEB => Some(("use_code", Step::Code { setup: false })),
+            Step::Code { setup: false } => Some(("back", Step::Ask)),
+            Step::Pairing(_) => Some(("cancel", Step::Ask)),
+            _ => None,
+        };
+        let switch = switch.map(|(label, step)| {
+            Button::new("login-switch").ghost().small().label(text(label)).on_click(cx.listener(move |this, _, _, cx| {
+                this.access.clear();
+                this.access.task = Task::ready(());
+                this.access.step = step.clone();
+                this.fail(None);
+                cx.notify();
+            }))
+        });
+        v_flex().size_full().items_center().justify_center().child(
+            form.children(reason.map(|reason| div().text_color(cx.theme().danger).child(reason)))
+                .child(h_flex().gap_2().children(switch).child(self.language_button(cx))),
+        )
+    }
+
+    fn render_codes(&self, codes: &[String], cx: &mut Context<Self>) -> Div {
+        let all = codes.join("\n");
+        v_flex()
+            .gap_2()
+            .items_start()
+            .child(self.hint(self.language.get("codes_hint"), cx))
+            .child(v_flex().font_family(cx.theme().mono_font_family.clone()).children(codes.iter().cloned()))
+            .child(
+                Button::new("copy-codes")
+                    .small()
+                    .label(self.language.get("copy"))
+                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(all.clone()))),
+            )
+    }
+
+    pub fn render_access(&self, page: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let language = self.language;
+        let text = |key| language.get(key);
+        let Some(access) = &self.access.data else { return page.child(self.hint(text("loading"), cx)) };
+        let section = |title: &'static str| v_flex().w_full().max_w(px(640.)).gap_2().items_start().child(text(title));
+        let busy = self.access.busy;
+        let muted = cx.theme().muted_foreground;
+        let line = move |title: String, detail: String| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().child(title))
+                .child(div().text_sm().text_color(muted).truncate().child(detail))
+        };
+
+        let pair = section("connect_device").child(self.hint(text("connect_device_hint"), cx));
+        let pair = match &self.access.found {
+            _ if !WEB => pair.child(self.hint(text("only_browser"), cx)),
+            Some((code, info)) => {
+                let code = code.clone();
+                let detail = format!("{} · {}", kind(info.kind, language), info.address);
+                pair.child(h_flex().w_full().gap_2().child(line(info.name.clone(), detail)))
+                    .child(self.hint(text("allow_hint"), cx))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Button::new("pair-allow").small().primary().disabled(busy).label(text("allow")).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    let call = Call::AllowPair { code: code.clone() };
+                                    this.call_with_passkey(call, Pending::AccessChanged, window, cx);
+                                }),
+                            ))
+                            .child(Button::new("pair-cancel").small().ghost().label(text("cancel")).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.access.found = None;
+                                    cx.notify();
+                                },
+                            ))),
+                    )
+            }
+            None => pair.child(
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(200.)).child(Input::new(&self.access.code).small().aria_label(text("code"))))
+                    .child(
+                        Button::new("pair-find")
+                            .small()
+                            .label(text("next"))
+                            .on_click(cx.listener(|this, _, window, cx| this.submit_code(window, cx))),
+                    ),
+            ),
+        };
+
+        let mut keys = Vec::new();
+        for (ix, key) in access.keys.iter().enumerate() {
+            let id = key.id.clone();
+            let name = if key.name.is_empty() { kind(key.kind, language).to_string() } else { key.name.clone() };
+            let seen = if key.current { text("this_one") } else { ago(key.seen, language) };
+            let detail = format!("{} · {} · {seen}", kind(key.kind, language), key.address);
+            let block =
+                Button::new(("block", ix)).small().ghost().label(text("block")).on_click(cx.listener(move |this, _, _, cx| {
+                    this.call(Call::Revoke { id: id.clone() }, Pending::AccessChanged);
+                    cx.notify();
+                }));
+            keys.push(h_flex().w_full().gap_2().child(line(name, detail)).when(WEB && !key.current, |row| row.child(block)));
+        }
+
+        let mut passkeys = Vec::new();
+        for (ix, passkey) in access.passkeys.iter().enumerate() {
+            let id = passkey.id.clone();
+            let detail = format!("{}: {}", text("last_used"), ago(passkey.used, language));
+            let remove = Button::new(("passkey-remove", ix)).small().ghost().disabled(busy).label(text("remove"));
+            let remove = remove.on_click(cx.listener(move |this, _, window, cx| {
+                this.call_with_passkey(Call::RemovePasskey { id: id.clone() }, Pending::AccessChanged, window, cx);
+            }));
+            let more = WEB && access.passkeys.len() > 1;
+            passkeys
+                .push(h_flex().w_full().gap_2().child(line(passkey.name.clone(), detail)).when(more, |row| row.child(remove)));
+        }
+        let add = h_flex()
+            .gap_2()
+            .child(div().w(px(200.)).child(Input::new(&self.access.name).small().aria_label(text("passkey_name"))))
+            .child(Button::new("passkey-add").small().disabled(busy).label(text("add_passkey")).on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.page("login", Vec::new(), window, cx, |this, _, window, cx| this.register(None, window, cx));
+                },
+            )));
+
+        let recovery =
+            section("recovery_codes").child(self.hint(format!("{}: {}", text("codes_left"), access.recovery).into(), cx));
+        let recovery =
+            recovery.children(self.access.codes.as_ref().map(|codes| self.render_codes(codes, cx))).when(WEB, |list| {
+                list.child(Button::new("codes-new").small().disabled(busy).label(text("new_codes")).on_click(
+                    cx.listener(|this, _, window, cx| this.call_with_passkey(Call::NewRecovery, Pending::Access, window, cx)),
+                ))
+            });
+
+        let events = access.events.iter().map(|event| {
+            let what = language.get(&format!("event_{}", event.what));
+            let detail = [event.name.as_str(), event.address.as_str(), &ago(event.at, language)];
+            let detail = detail.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+            h_flex().w_full().child(line(what.to_string(), detail))
+        });
+        let events = section("recent_logins").children(events);
+        page.child(pair)
+            .child(section("logged_in").children(keys))
+            .child(section("passkeys").children(passkeys).when(WEB, |list| list.child(add)))
+            .child(recovery)
+            .child(events)
+    }
+}
+
+fn kind(kind: AccessKind, language: Language) -> SharedString {
+    language.get(match kind {
+        AccessKind::Browser => "kind_browser",
+        AccessKind::App => "kind_app",
+        AccessKind::Runner => "kind_runner",
+    })
+}
+
+fn ago(time: i64, language: Language) -> SharedString {
+    let minutes = (platform::now() - time) / 60_000;
+    language.get("ago").replace("{}", &length(minutes)).into()
+}

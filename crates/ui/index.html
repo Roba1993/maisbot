@@ -6,6 +6,52 @@
 <title>robos</title>
 <style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}canvas{display:block;touch-action:none}</style>
 <link data-trunk rel="rust" data-bin="robos-ui" data-cargo-profile="web" data-wasm-opt="0">
+<script>
+// Passkeys only exist here in the page. The interface calls these functions; answers are JSON.
+window.robos = (() => {
+  const encode = data => btoa(String.fromCharCode(...new Uint8Array(data)))
+    .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const decode = text => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
+  const ask = async (path, body) => {
+    const post = {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(body)};
+    const answer = await fetch("/auth/" + path, body ? post : {}).catch(error => { throw error.message });
+    const text = await answer.text();
+    if (!answer.ok) throw text || answer.statusText;
+    return text;
+  };
+  const passkey = async (action, options) => {
+    if (!navigator.credentials) throw "passkey_unsupported";
+    options.challenge = decode(options.challenge);
+    try {
+      return await navigator.credentials[action]({publicKey: options});
+    } catch (error) {
+      throw {NotAllowedError: "passkey_cancelled", InvalidStateError: "passkey_exists"}[error.name] || error.message;
+    }
+  };
+  const finish = (path, id, key, response) => ask(path, {id, credential:
+    {id: key.id, rawId: encode(key.rawId), type: key.type, response, extensions: {}}});
+  return {
+    state: () => ask("state"),
+    logout: () => ask("logout", {}),
+    login: async () => {
+      const {id, options} = JSON.parse(await ask("login", {}));
+      const key = await passkey("get", options.publicKey), given = key.response;
+      return finish("proof", id, key, {
+        authenticatorData: encode(given.authenticatorData), clientDataJSON: encode(given.clientDataJSON),
+        signature: encode(given.signature), userHandle: given.userHandle && encode(given.userHandle)});
+    },
+    register: async (code, name) => {
+      const {id, options} = JSON.parse(await ask("register", {code, name}));
+      const wanted = options.publicKey;
+      wanted.user.id = decode(wanted.user.id);
+      for (const known of wanted.excludeCredentials || []) known.id = decode(known.id);
+      const key = await passkey("create", wanted), given = key.response;
+      return finish("registered", id, key,
+        {attestationObject: encode(given.attestationObject), clientDataJSON: encode(given.clientDataJSON)});
+    },
+  };
+})();
+</script>
 </head>
 <body></body>
 </html>

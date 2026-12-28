@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+gethostname = "1.1.0"
+robos-pair.workspace = true
 robos-protocol.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true

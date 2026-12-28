@@ -13,11 +13,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use robos_api::{
-    API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, FolderPlace, Login, NewProject,
-    NewSession, Overview, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
+    API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, FolderPlace, LOGIN_NEEDED, Login,
+    NewProject, NewSession, Overview, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
 };
 
 use crate::{
+    access::AccessView,
     browser::{Browser, key_input},
     changes::{Changes, Range},
     chat::Chat,
@@ -47,7 +48,7 @@ const TABS: [(Tab, &str); 5] =
     [(Tab::Chat, "chat"), (Tab::Changes, "changes"), (Tab::Files, "files"), (Tab::Browser, "browser"), (Tab::Console, "console")];
 
 /// What to do with the answer to a call.
-enum Pending {
+pub enum Pending {
     OpenProject,
     OpenSession,
     Diff { session: String },
@@ -60,11 +61,14 @@ enum Pending {
     Apply { session: String },
     Usage { span: usize },
     Panel,
+    Access,
+    AccessChanged,
+    Pair { code: String },
     Nothing,
 }
 
-enum State {
-    /// Asks for address and code; with the reason if a login failed.
+pub enum State {
+    /// With the reason if a login failed.
     LoggedOut(Option<SharedString>),
     Connecting,
     Connected,
@@ -77,9 +81,10 @@ enum Form {
 }
 
 pub struct Robos {
-    settings: Settings,
-    language: Language,
-    state: State,
+    pub settings: Settings,
+    pub language: Language,
+    pub state: State,
+    pub access: AccessView,
     send: Option<UnboundedSender<String>>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -108,10 +113,9 @@ pub struct Robos {
     menu: bool,
     form: Option<Form>,
     name: Entity<InputState>,
-    hub: Entity<InputState>,
-    code: Entity<InputState>,
+    pub hub: Entity<InputState>,
     message: Entity<TextareaState>,
-    error: Option<SharedString>,
+    pub error: Option<SharedString>,
     connection: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -122,7 +126,7 @@ impl Robos {
         let language = Language::find(&settings.language);
         let name = cx.new(|cx| InputState::new(window, cx));
         let hub = cx.new(|cx| InputState::new(window, cx).default_value(settings.hub.clone()));
-        let code = cx.new(|cx| InputState::new(window, cx).masked(true).default_value(settings.code.clone()));
+        let access = AccessView::new(window, cx);
         let message = cx.new(|cx| {
             let state = TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true);
             state.placeholder(language.get("message_hint"))
@@ -139,14 +143,15 @@ impl Robos {
                     this.submit_form(window, cx);
                 }
             }),
-            cx.subscribe_in(&code, window, move |this, _, event, window, cx| {
+            cx.subscribe_in(&access.code, window, move |this, _, event, window, cx| {
                 if enter(event) {
-                    this.log_in(window, cx);
+                    this.submit_code(window, cx);
                 }
             }),
         ];
         let mut this = Self {
             state: State::LoggedOut(None),
+            access,
             changes: Changes::new(cx),
             files: Files::default(),
             browser: Browser::new(window, cx),
@@ -171,28 +176,19 @@ impl Robos {
             form: None,
             name,
             hub,
-            code,
             message,
             error: None,
             connection: Task::ready(()),
             _subscriptions: subscriptions,
         };
-        if !this.settings.code.is_empty() {
-            this.connect(window, cx);
-        }
+        this.begin(window, cx);
         this
     }
 
-    fn log_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.hub = self.hub.read(cx).value().trim().into();
-        self.settings.code = self.code.read(cx).value().trim().into();
-        if !self.settings.code.is_empty() {
-            self.connect(window, cx);
-        }
-    }
-
-    fn log_out(&mut self, reason: Option<SharedString>, cx: &mut Context<Self>) {
-        self.settings.code.clear();
+    pub fn log_out(&mut self, reason: Option<SharedString>, cx: &mut Context<Self>) {
+        self.settings.key.clear();
+        self.access.clear();
+        (self.panel, self.picker, self.menu) = (None, None, true);
         platform::save(&self.settings);
         self.connection = Task::ready(());
         self.send = None;
@@ -205,11 +201,11 @@ impl Robos {
     }
 
     /// Keeps a connection open until the login is refused. After a loss it goes on where it was.
-    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state = State::Connecting;
         cx.notify();
         let url = platform::socket_url(&self.settings.hub);
-        let login = Login { version: API_VERSION, code: self.settings.code.clone() };
+        let login = Login { version: API_VERSION, key: self.settings.key.clone() };
         let login = serde_json::to_string(&login).expect("login serializes");
         self.connection = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -247,7 +243,7 @@ impl Robos {
         });
     }
 
-    fn call(&mut self, call: Call, pending: Pending) {
+    pub fn call(&mut self, call: Call, pending: Pending) {
         let Some(send) = &self.send else { return };
         self.next_id += 1;
         let message = ClientMessage { id: self.next_id, call };
@@ -267,7 +263,10 @@ impl Robos {
 
     fn receive(&mut self, message: ServerMessage, send: &UnboundedSender<String>, window: &mut Window, cx: &mut Context<Self>) {
         match message {
-            ServerMessage::Refused(reason) => return self.log_out(Some(reason.into()), cx),
+            ServerMessage::Refused(reason) => {
+                let reason = (reason != LOGIN_NEEDED).then(|| reason.into());
+                return self.log_out(reason, cx);
+            }
             ServerMessage::Overview(overview) => {
                 self.overview = overview;
                 if !matches!(self.state, State::Connected) {
@@ -362,6 +361,17 @@ impl Robos {
                         panel.usage[span] = Some(rows);
                     }
                 }
+                (Some(Pending::Access), Ok(Reply::Access(data))) => self.access.data = Some(data),
+                (Some(Pending::Access), Ok(Reply::Recovery(codes))) => {
+                    self.access.codes = Some(codes);
+                    self.call(Call::Access, Pending::Access);
+                }
+                (Some(Pending::AccessChanged), Ok(_)) => {
+                    self.access.found = None;
+                    self.access.code.update(cx, |state, cx| state.set_value("", window, cx));
+                    self.call(Call::Access, Pending::Access);
+                }
+                (Some(Pending::Pair { code }), Ok(Reply::Pair(info))) => self.access.found = Some((code, info)),
                 (Some(Pending::Panel), Ok(_)) => self.panel = None,
                 (Some(Pending::FolderProject), Ok(Reply::Created(id))) => {
                     self.picker = None;
@@ -390,7 +400,7 @@ impl Robos {
                     if let Some(panel) = &mut self.panel {
                         (panel.busy, panel.confirm) = (false, false);
                     }
-                    self.error = Some(error.into());
+                    self.error = Some(self.language.get(&error));
                 }
                 _ => {}
             },
@@ -522,40 +532,11 @@ impl Robos {
         self.overview.projects.iter().any(|p| p.id == *project && p.role >= Role::Editor)
     }
 
-    fn render_login(&self, reason: Option<SharedString>, cx: &mut Context<Self>) -> Div {
-        let text = |key| self.language.get(key);
-        v_flex().size_full().items_center().justify_center().child(
-            v_flex()
-                .w(px(340.))
-                .max_w_full()
-                .p_4()
-                .gap_3()
-                .child(div().text_xl().child("robos"))
-                .when(cfg!(not(target_family = "wasm")), |form| {
-                    form.child(Input::new(&self.hub).aria_label(text("hub"))).child(self.hint(text("hub"), cx))
-                })
-                .child(Input::new(&self.code).aria_label(text("code")))
-                .child(self.hint(text("code"), cx))
-                .children(reason.map(|reason| div().text_color(cx.theme().danger).child(reason)))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("connect")
-                                .primary()
-                                .label(text("connect"))
-                                .on_click(cx.listener(|this, _, window, cx| this.log_in(window, cx))),
-                        )
-                        .child(self.language_button(cx)),
-                ),
-        )
-    }
-
-    fn hint(&self, text: SharedString, cx: &Context<Self>) -> Div {
+    pub fn hint(&self, text: SharedString, cx: &Context<Self>) -> Div {
         div().text_sm().text_color(cx.theme().muted_foreground).child(text)
     }
 
-    fn language_button(&self, cx: &mut Context<Self>) -> Button {
+    pub fn language_button(&self, cx: &mut Context<Self>) -> Button {
         let button = Button::new("language").ghost().small().label(self.language.get("language"));
         button.on_click(cx.listener(|this, _, window, cx| {
             this.language = this.language.next();
@@ -679,18 +660,26 @@ impl Robos {
             .child(self.hint(if online.is_empty() { text("no_device") } else { format!("● {online}").into() }, cx))
             .when(!self.overview.agents, |bar| bar.child(self.hint(text("agents_starting"), cx)))
             .child(
-                h_flex().child(
-                    Button::new("settings")
-                        .ghost()
-                        .small()
-                        .label(text("settings"))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Settings, window, cx))),
-                ),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("settings")
+                            .ghost()
+                            .small()
+                            .label(text("settings"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Settings, window, cx))),
+                    )
+                    .child(
+                        Button::new("access")
+                            .ghost()
+                            .small()
+                            .label(text("access"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Access, window, cx))),
+                    ),
             )
             .child(h_flex().gap_2().child(self.language_button(cx)).child(
                 Button::new("logout").ghost().small().label(text("logout")).on_click(cx.listener(|this, _, window, cx| {
-                    this.code.update(cx, |state, cx| state.set_value("", window, cx));
-                    this.log_out(None, cx);
+                    this.leave(window, cx);
                 })),
             ))
     }
@@ -730,7 +719,7 @@ impl Robos {
 
     fn open_panel(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         let (name, internet) = match &kind {
-            Kind::Settings => (String::new(), true),
+            Kind::Settings | Kind::Access => (String::new(), true),
             Kind::Project(id) => {
                 let project = self.overview.projects.iter().find(|project| project.id == *id);
                 project.map(|project| (project.name.clone(), project.internet)).unwrap_or_default()
@@ -745,6 +734,10 @@ impl Robos {
                 self.call(Call::Usage { since: since(days) }, Pending::Usage { span });
             }
         }
+        if kind == Kind::Access {
+            (self.access.found, self.access.codes) = (None, None);
+            self.call(Call::Access, Pending::Access);
+        }
         self.panel = Some(Panel::new(kind, &name, internet, window, cx));
         (self.menu, self.form, self.picker, self.error) = (false, None, None, None);
         cx.notify();
@@ -754,7 +747,7 @@ impl Robos {
         let Some(panel) = &mut self.panel else { return };
         let name = panel.name.read(cx).value().trim().to_owned();
         let call = match panel.kind.clone() {
-            Kind::Settings => return,
+            Kind::Settings | Kind::Access => return,
             Kind::Project(project) => Call::ChangeProject { project, name, internet: panel.internet },
             Kind::Session(session) => Call::RenameSession { session, title: name },
         };
@@ -770,7 +763,7 @@ impl Robos {
             return;
         }
         let call = match panel.kind.clone() {
-            Kind::Settings => return,
+            Kind::Settings | Kind::Access => return,
             Kind::Project(project) => Call::DeleteProject { project },
             Kind::Session(session) => Call::DeleteSession { session },
         };
@@ -986,7 +979,10 @@ impl Robos {
             .children(title.map(|title| self.hint(title, cx).truncate()));
         let view = match open {
             _ if self.panel.is_some() => {
-                let render = |panel: &Panel| panel.render(&self.overview, self.language, self.error.is_some(), cx);
+                let render = |panel: &Panel| match panel.kind {
+                    Kind::Access => self.render_access(panel.page(self.language, cx), cx).into_any_element(),
+                    _ => panel.render(&self.overview, self.language, self.error.is_some(), cx),
+                };
                 div().size_full().children(self.panel.as_ref().map(render)).into_any_element()
             }
             _ if self.picker.is_some() => {

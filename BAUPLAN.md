@@ -230,6 +230,14 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Mit einem echten Ablauf geprüft, mit und ohne Git: eigene Änderung an anderer Stelle wird zusammengeführt, an derselben Stelle als Konflikt gezeigt, Rückgängig stellt den Ordner wieder her.
 - Neue Sessions lesen den Ordner frisch ein.
 
+**Stand Meilenstein 7 (2026-12-29):** Der Schutz ist gebaut und mit einem simulierten Passkey getestet, aber noch nicht unter einer echten HTTPS-Adresse.
+- Anmeldung nur mit Passkey. Der erste entsteht mit dem Einmalcode aus dem Protokoll, weitere angemeldet oder mit einem Wiederherstellungscode.
+- Runner, App und Kommandozeile zeigen einen kurzen Code, den du im Browser unter „Zugang“ einträgst. Danach hat jedes Gerät seinen eigenen Schlüssel, der sich einzeln sperren lässt. Den gemeinsamen Gerätecode gibt es nicht mehr.
+- Geräte zulassen, Passkeys ändern und neue Wiederherstellungscodes brauchen den Passkey erneut. Fehlversuche werden gebremst, Anmeldungen protokolliert.
+- Der Schlüssel eines Runners öffnet nur die Verbindung des Runners, sonst nichts.
+- `robos-runner autostart` startet den Runner mit der Anmeldung am Gerät.
+- Nicht umgesetzt: Benutzer einladen und Projekte teilen. Datenbank und Prüfungen sind darauf vorbereitet.
+
 **Stand Meilenstein 6 (2026-12-28):** Grenzen, Warteschlange, Verbrauch, Projektregeln, Einstellungen, Löschen und Sicherung sind da. Es fehlt der Praxistest über eine Woche.
 
 - Höchstens 8 KIs gleichzeitig (`ROBOS_MAX_AGENTS`), weitere Aufgaben warten sichtbar. Sind alle VM-Plätze belegt, macht die am längsten ungenutzte VM Platz.

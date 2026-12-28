@@ -25,6 +25,8 @@ zune-jpeg = "0.5"
 image = { version = "0.25", default-features = false }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+gethostname = "1.1.0"
+robos-pair.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 

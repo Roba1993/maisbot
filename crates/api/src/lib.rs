@@ -183,6 +183,90 @@ pub struct DeviceInfo {
     pub max_vms: Option<u32>,
 }
 
+/// What an own key was given to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessKind {
+    /// A browser after a login with a passkey.
+    Browser,
+    /// The app or the command line.
+    App,
+    Runner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyInfo {
+    pub id: String,
+    pub name: String,
+    pub created: i64,
+    pub used: i64,
+}
+
+/// Somebody or something that is logged in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyInfo {
+    pub id: String,
+    pub kind: AccessKind,
+    pub name: String,
+    pub address: String,
+    pub created: i64,
+    pub seen: i64,
+    /// The one that asks.
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginEvent {
+    pub at: i64,
+    /// A short name such as `login`.
+    pub what: String,
+    pub name: String,
+    pub address: String,
+}
+
+/// Who can reach the hub in the name of the user.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Access {
+    pub passkeys: Vec<PasskeyInfo>,
+    pub keys: Vec<KeyInfo>,
+    /// Newest first.
+    pub events: Vec<LoginEvent>,
+    /// Unused recovery codes.
+    pub recovery: usize,
+}
+
+/// First message on `/pair`, from a program that wants its own key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairRequest {
+    pub kind: AccessKind,
+    pub name: String,
+    /// The permanent id of a runner's device.
+    pub device: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairAnswer {
+    /// The user types this code into a browser that is logged in.
+    Code(String),
+    /// The key. Whoever has it can use the hub, so it is stored like a password.
+    Key(String),
+    Refused(String),
+}
+
+/// Who waits behind a code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairInfo {
+    pub kind: AccessKind,
+    pub name: String,
+    pub address: String,
+}
+
+/// Why a connection is refused that has no valid login.
+pub const LOGIN_NEEDED: &str = "log in first";
+
+/// The answer to a call that needs a passkey right before it.
+pub const PROOF_NEEDED: &str = "confirm this with your passkey";
+
 /// Everything that the side bar shows.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overview {
@@ -200,11 +284,11 @@ pub struct Overview {
 /// Raise it with every change that an older interface would not understand.
 pub const API_VERSION: u32 = 1;
 
-/// First message of a client.
+/// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Login {
     pub version: u32,
-    pub code: String,
+    pub key: String,
 }
 
 /// `id` is chosen by the client and comes back with the answer.
@@ -270,6 +354,26 @@ pub enum Call {
     DeleteProject {
         project: String,
     },
+    Access,
+    /// Finds the program that shows this code.
+    FindPair {
+        code: String,
+    },
+    /// Gives it a key. Needs a fresh passkey, like all calls that let somebody in.
+    AllowPair {
+        code: String,
+    },
+    /// Gives the own key back.
+    LogOut,
+    /// Takes a key away.
+    Revoke {
+        id: String,
+    },
+    RemovePasskey {
+        id: String,
+    },
+    /// Replaces all recovery codes.
+    NewRecovery,
     /// Tokens since a time in milliseconds since 1970.
     Usage {
         since: i64,
@@ -426,6 +530,9 @@ pub enum Reply {
     },
     Undone(FolderPlan),
     Usage(Vec<UsageRow>),
+    Access(Access),
+    Pair(PairInfo),
+    Recovery(Vec<String>),
     /// Port of the hub and path that open the preview.
     Preview {
         port: u16,

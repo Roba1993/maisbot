@@ -49,7 +49,7 @@ RUN set -eu; cd /tmp; \
     claude --version; codex --version
 
 COPY --from=build /out/ /usr/local/bin/
-COPY docker/robos-login docker/robos-backup /usr/local/bin/
+COPY docker/robos-login docker/robos-backup docker/robos-reset-login /usr/local/bin/
 COPY --from=web /web/ /usr/local/share/robos/web/
 
 EXPOSE 8470 8471

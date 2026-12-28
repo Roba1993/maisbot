@@ -9,6 +9,16 @@ pub enum Event {
     Closed,
 }
 
+/// Whether this is a browser, which logs in with a passkey. The app gets its own key instead.
+pub const WEB: bool = cfg!(target_family = "wasm");
+
+/// How far the app is with getting its key.
+pub enum Paired {
+    Code(String),
+    Key(String),
+    Failed(String),
+}
+
 /// Dropping it closes the connection.
 pub struct Connection {
     pub send: UnboundedSender<String>,
@@ -16,9 +26,11 @@ pub struct Connection {
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub hub: String,
-    pub code: String,
+    /// Only in the app; browsers have a cookie that no script can read.
+    pub key: String,
     pub language: String,
 }
 
@@ -44,9 +56,10 @@ pub fn preview_url(hub: &str, port: u16, path: &str) -> Option<String> {
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
-    use std::{env, fs, io::Write, path::PathBuf, time::Duration};
+    use std::{env, fs, path::PathBuf, time::Duration};
 
     use futures_util::{SinkExt, StreamExt};
+    use robos_api::{AccessKind, PairRequest};
     use tokio_tungstenite::{connect_async, tungstenite::Message};
 
     use super::*;
@@ -80,6 +93,23 @@ mod native {
         Connection { send, events }
     }
 
+    pub async fn page(_: &str, _: Vec<Option<String>>) -> Result<serde_json::Value, String> {
+        Err("only_browser".into())
+    }
+
+    pub fn pair(hub: &str) -> UnboundedReceiver<Paired> {
+        let (send, steps) = unbounded();
+        let (hub, name) = (hub.to_owned(), format!("robos, {}", gethostname::gethostname().to_string_lossy()));
+        std::thread::spawn(move || {
+            let request = PairRequest { kind: AccessKind::App, name, device: None };
+            let show = |code: &str| drop(send.unbounded_send(Paired::Code(code.into())));
+            let result = robos_pair::pair(&hub, &request, show);
+            let result = result.map_or_else(|error| Paired::Failed(format!("{error:#}")), |login| Paired::Key(login.key));
+            send.unbounded_send(result).ok();
+        });
+        steps
+    }
+
     fn path() -> Option<PathBuf> {
         let folder = env::var_os("ROBOS_UI_DATA").map(PathBuf::from).or_else(|| Some(env::home_dir()?.join(".robos")))?;
         Some(folder.join("ui.json"))
@@ -99,19 +129,9 @@ mod native {
 
     pub fn save(settings: &Settings) {
         let Some(path) = path() else { return };
-        let write = || {
-            fs::create_dir_all(path.parent().expect("has a folder"))?;
-            let new = path.with_extension("new");
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            // The code gives access to the hub, so only the user may read it.
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            options.open(&new)?.write_all(&serde_json::to_vec(settings).expect("settings serialize"))?;
-            fs::rename(new, &path)
-        };
-        if let Err(error) = write() {
-            eprintln!("settings not saved: {error}");
+        let data = serde_json::to_vec(settings).expect("settings serialize");
+        if let Err(error) = robos_pair::save_private(&path, &data) {
+            eprintln!("settings not saved: {error:#}");
         }
     }
 }
@@ -121,7 +141,7 @@ mod web {
     use std::{cell::RefCell, rc::Rc};
 
     use futures_util::StreamExt;
-    use wasm_bindgen::{JsCast, closure::Closure};
+    use wasm_bindgen::{JsCast, JsValue, closure::Closure};
     use web_sys::{MessageEvent, WebSocket, window};
 
     use super::*;
@@ -175,6 +195,23 @@ mod web {
         Connection { send, events }
     }
 
+    /// Runs a function of the page, which speaks JSON; see `index.html`.
+    pub async fn page(action: &str, values: Vec<Option<String>>) -> Result<serde_json::Value, String> {
+        let run = async || {
+            let functions = js_sys::Reflect::get(&window().expect("runs in a page"), &"robos".into())?;
+            let function: js_sys::Function = js_sys::Reflect::get(&functions, &action.into())?.dyn_into()?;
+            let values: js_sys::Array = values.into_iter().map(|value| value.map_or(JsValue::NULL, Into::into)).collect();
+            let promise: js_sys::Promise = function.apply(&JsValue::NULL, &values)?.dyn_into()?;
+            wasm_bindgen_futures::JsFuture::from(promise).await
+        };
+        let answer = run().await.map_err(|error| error.as_string().unwrap_or_else(|| format!("{error:?}")))?;
+        serde_json::from_str(&answer.as_string().unwrap_or_default()).map_err(|error| error.to_string())
+    }
+
+    pub fn pair(_: &str) -> UnboundedReceiver<Paired> {
+        unbounded().1
+    }
+
     pub fn load() -> Settings {
         let window = window().expect("runs in a page");
         let stored = window.local_storage().ok().flatten().and_then(|storage| storage.get_item(KEY).ok().flatten());
@@ -204,9 +241,9 @@ pub fn now() -> i64 {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use native::{connect, load, save};
+pub use native::{connect, load, page, pair, save};
 #[cfg(target_family = "wasm")]
-pub use web::{connect, load, save};
+pub use web::{connect, load, page, pair, save};
 
 #[cfg(test)]
 mod tests {

@@ -32,7 +32,6 @@ pub fn write(data: &Path) -> Result<()> {
     // The database first: every file that it names is then still in the repositories.
     let connection = Connection::open(data.join("robos.db"))?;
     connection.execute("VACUUM INTO ?1", [folder.join("robos.db").to_str().context("the data folder has a strange name")?])?;
-    fs::copy(data.join("device-code"), folder.join("device-code"))?;
     fs::create_dir(folder.join("files"))?;
     for entry in fs::read_dir(data.join("files"))? {
         let entry = entry?;
@@ -43,5 +42,5 @@ pub fn write(data: &Path) -> Result<()> {
             .arg(entry.path())
             .arg(folder.join("files").join(entry.file_name())))?;
     }
-    run(Command::new("tar").arg("-C").arg(copy.0).args(["-cf", "-", "robos.db", "device-code", "files"]))
+    run(Command::new("tar").arg("-C").arg(copy.0).args(["-cf", "-", "robos.db", "files"]))
 }

@@ -7,14 +7,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use robos_pair::{Login, pair};
 use robos_protocol::{
-    Agent, Call, Created, Entry, ExecRequest, ExecResult, ExecSpec, FolderPlace, FolderPlan, NewProject, NewSession, ProjectInfo,
-    Record, Reply, SessionInfo, TurnRequest, TurnStarted, decode, encode,
+    AccessKind, Agent, Call, Created, Entry, ExecRequest, ExecResult, ExecSpec, FolderPlace, FolderPlan, NewProject, NewSession,
+    PairRequest, ProjectInfo, Record, Reply, SessionInfo, TurnRequest, TurnStarted, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_bytes::ByteBuf;
 
-const HELP: &str = "robos status
+const HELP: &str = "robos login <address>                                 connect this program to a hub
+robos logout                                          give the key back
+robos status
 robos sessions                                        list all sessions
 robos projects                                        list all projects
 robos project <name> [<device> <folder>]              create a project, if wanted from a folder of a device
@@ -32,18 +35,18 @@ robos preview <session> <port>                        open a port of the VM thro
 robos exec <session> <command> [arguments]            run a command in the VM
 robos latency <session>                               measure hub to VM and back
 
-Projects, sessions and devices are named by their id or name. A task goes on if this program ends. Set ROBOS_HUB (for example http://server:8470) and
-ROBOS_TOKEN (the device code).";
+Projects, sessions and devices are named by their id or name. A task goes on if this program ends.
+The key is kept in ~/.robos/cli.json; ROBOS_LOGIN names another file.";
 
 struct Hub {
     url: String,
-    code: String,
+    key: String,
 }
 
 impl Hub {
     fn send(&self, path: &str, body: Option<(&str, Vec<u8>)>) -> Result<Box<dyn Read>> {
         let url = format!("{}{path}", self.url);
-        let auth = format!("Bearer {}", self.code);
+        let auth = format!("Bearer {}", self.key);
         let response = match body {
             Some((kind, data)) => ureq::post(&url)
                 .config()
@@ -213,11 +216,25 @@ fn main() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let hub = Hub {
-        url: env::var("ROBOS_HUB").unwrap_or_else(|_| "http://127.0.0.1:8470".into()).trim_end_matches('/').into(),
-        code: env::var("ROBOS_TOKEN").context("set ROBOS_TOKEN to the hub's device code")?,
+    let file = match env::var_os("ROBOS_LOGIN") {
+        Some(file) => file.into(),
+        None => env::home_dir().context("no home folder; set ROBOS_LOGIN to a file")?.join(".robos/cli.json"),
     };
+    if let ["login", hub] = words[..] {
+        let name = format!("robos, {}", gethostname::gethostname().to_string_lossy());
+        let request = PairRequest { kind: AccessKind::App, name, device: None };
+        let show = |code: &str| println!("Open robos in your browser, choose \"Connect a device\" and enter: {code}");
+        pair(hub, &request, show)?.save(&file)?;
+        println!("Connected");
+        return Ok(());
+    }
+    let Login { hub: url, key } = Login::load(&file).context("not connected yet; run: robos login <address>")?;
+    let hub = Hub { url, key };
     match words[..] {
+        ["logout"] => {
+            hub.call(&Call::LogOut)?;
+            Ok(std::fs::remove_file(&file)?)
+        }
         ["status"] => {
             std::io::copy(&mut hub.send("/api/status", None)?, &mut std::io::stdout())?;
             println!();
