@@ -1,8 +1,15 @@
-# One image with hub and agents. build.sh puts the compiled programs into bin/.
+# The whole server in one image: hub and agents. Everything is compiled in here, so only Docker is needed.
+FROM rust:1.99.1-slim-trixie AS build
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p robos-hub -p robos-bridge -p robos-init \
+ && install -D -t /out target/release/robos-hub target/release/robos-bridge target/release/robos-init
+
 FROM debian:13-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 7001 hub && useradd -u 7001 -g hub -M -d /data/hub -s /usr/sbin/nologin hub \
  && groupadd -g 7002 agents && useradd -u 7002 -g agents -M -d /data/agents -s /bin/bash agents
@@ -25,9 +32,8 @@ RUN set -eu; cd /tmp; \
     ln -s "/opt/codex/vendor/$target-unknown-linux-musl/bin/codex" /usr/local/bin/codex; \
     claude --version; codex --version
 
-COPY bin /tmp/bin
-COPY robos-login /usr/local/bin/robos-login
-RUN install -m 755 "/tmp/bin/$(dpkg --print-architecture)"/robos-* /usr/local/bin/ && chmod 755 /usr/local/bin/robos-login && rm -rf /tmp/bin
+COPY --from=build /out/ /usr/local/bin/
+COPY docker/robos-login /usr/local/bin/
 
 EXPOSE 8470
 VOLUME /data

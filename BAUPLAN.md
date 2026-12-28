@@ -5,13 +5,15 @@ Mit **Vorschlag** markierte Punkte haben wir noch nicht besprochen.
 
 ## 1. Ziel
 
-Du öffnest robos auf dem Mac oder im Browser, legst aus einem Ordner ein Projekt an und startest darin eine oder mehrere Sessions mit Claude Code oder Codex. Jede Session arbeitet in ihrer eigenen VM. Du siehst die Änderungen, kommentierst einzelne Zeilen und übernimmst das Ergebnis per Klick in deinen Ordner. Der gesamte Verlauf liegt auf der Synology.
+robos ist ein eigenständiges Open-Source-Projekt. Es besteht aus einem Server, beliebig vielen Geräten und einer Oberfläche und setzt keine bestimmte Hardware voraus.
+
+Du öffnest robos als App oder im Browser, legst aus einem Ordner ein Projekt an und startest darin eine oder mehrere Sessions mit Claude Code oder Codex. Jede Session arbeitet in ihrer eigenen VM. Du siehst die Änderungen, kommentierst einzelne Zeilen und übernimmst das Ergebnis per Klick in deinen Ordner. Der gesamte Verlauf liegt auf dem Server.
 
 **Version 1 ist fertig, wenn das alles im Alltag klappt:**
 
 1. Zwei Sessions desselben Projekts laufen gleichzeitig, ohne sich zu stören.
-2. Eine Session, die am Mac begonnen wurde, lässt sich im Browser weiterführen.
-3. Nach einem Neustart von Hub, Mac oder VM geht keine abgeschlossene Antwort und keine Änderung daraus verloren.
+2. Eine Session, die in der App begonnen wurde, lässt sich im Browser weiterführen.
+3. Nach einem Neustart von Hub, Gerät oder VM geht keine abgeschlossene Antwort und keine Änderung daraus verloren.
 4. Dein Ordner ändert sich nur, wenn du auf Übernehmen klickst.
 
 **Nicht in Version 1:** lokale KIs, Chats ohne Projekt, Linux- und Windows-Runner, Push zu GitHub, Haupt-KI, Start aus Git-Issues, Tasks, Plugins, Handy-App.
@@ -19,22 +21,22 @@ Du öffnest robos auf dem Mac oder im Browser, legst aus einem Ordner ein Projek
 ## 2. Aufbau
 
 ```text
- Mac-App (GPUI)      Browser (GPUI als WebAssembly)
+ App (GPUI)          Browser (GPUI als WebAssembly)
         \                 /
          \  HTTPS + WebSocket
           v             v
- Synology  Reverse Proxy mit öffentlichem Zertifikat
+ Server    Reverse Proxy mit öffentlichem Zertifikat
                     │
           ┌─────────▼─── ein Container ───────────┐
           │ Bereich "hub"                         │
-          │ Oberfläche, Projekte, Verlauf, Git    │
+          │ Oberfläche, Projekte, Verlauf         │
           │              │ lokaler Socket         │
           │ Bereich "agents"                      │
           │ codex app-server, claude, Brücke      │
           └───────────────────▲───────────────────┘
                               │ Runner baut die Verbindung auf,
                               │ ebenfalls über den Reverse Proxy
- Mac      ┌───────────────────┴───────────────────┐
+ Geräte   ┌───────────────────┴───────────────────┐
           │ Runner: startet, stoppt, begrenzt VMs │
           │  VM Session A   VM Session B   ...    │
           └───────────────────────────────────────┘
@@ -42,15 +44,17 @@ Du öffnest robos auf dem Mac oder im Browser, legst aus einem Ordner ein Projek
 
 | Teil | Aufgabe | Sieht nicht |
 |---|---|---|
-| **Hub** | Anmeldung, Projekte, Verlauf, Git-Stände, Warteschlange, Verteilung | Abo-Logins |
-| **Agents** | Führt Claude Code und Codex mit deinen Abos aus | Datenbank, Git-Speicher, andere Geräte |
+| **Hub** | Anmeldung, Projekte, Verlauf, Warteschlange, Verteilung | Abo-Logins |
+| **Agents** | Führt Claude Code und Codex mit deinen Abos aus | Datenbank, andere Geräte |
 | **Runner** | VMs verwalten, Ordner einlesen, Änderungen zurückschreiben | Abo-Logins |
 | **VM** | Befehle und Dateien einer Session | Logins, deine Ordner, andere VMs |
 | **App** | Anzeige und Bedienung | Abo-Logins |
 
-Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht der Mac keinen offenen Port.
+Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen offenen Port.
 
-**Ein Container, zwei getrennte Bereiche:** Du startest genau einen Container mit einem Datenordner. Darin laufen Hub und Agents als zwei verschiedene Linux-Benutzer. Die Agents können Datenbank, Git-Speicher und Schlüssel des Hubs nicht lesen, der Hub nicht die Abo-Logins. Ein kleines Startprogramm überwacht beide und startet sie bei einem Absturz neu.
+**Mehrere Geräte:** An einem Server hängen beliebig viele Runner. Eine neue Session bekommt das verbundene Gerät mit den wenigsten Sessions oder das gewählte. Danach bleibt sie dort, weil ihre Dateien nur in dieser VM liegen.
+
+**Ein Container, zwei getrennte Bereiche:** Du startest genau einen Container mit einem Datenordner. Darin laufen Hub und Agents als zwei verschiedene Linux-Benutzer. Die Agents können Datenbank und Schlüssel des Hubs nicht lesen, der Hub nicht die Abo-Logins. Ein kleines Startprogramm überwacht beide und startet sie bei einem Absturz neu.
 
 ## 3. Wie eine Nachricht abläuft
 
@@ -58,7 +62,7 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht der Mac keinen offe
 2. Der Runner startet die VM der Session oder weckt sie auf.
 3. Der Hub gibt die Nachricht an den Bereich "agents". Codex oder Claude denkt dort und schickt jeden Werkzeugaufruf über Brücke, Hub und Runner in genau diese VM.
 4. Text, Werkzeugaufrufe und Status laufen live in alle offenen Fenster.
-5. Nach jeder Antwort sichert der Hub den Stand der VM als Git-Stand, auch wenn die KI nichts committet hat.
+5. Nach jeder Antwort hält robos den Stand der Dateien in der VM als Git-Stand fest, auch wenn die KI nichts committet hat.
 6. Du siehst den Diff. Zeilenkommentare gehen gesammelt oder einzeln als nächste Nachricht an die KI.
 
 ### Anbindung der Agenten
@@ -69,7 +73,9 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht der Mac keinen offe
 
 ## 4. Daten
 
-**Vorschlag:** SQLite für alles Strukturierte, normale Git-Repos auf der Platte für den Code. Beides liegt in einem Ordner der Synology und ist damit einfach zu sichern.
+Verlauf und Verwaltung liegen in SQLite auf dem Server. **Projektdateien liegen nur in der VM**, auch ihre Stände. Der Server merkt sich je Stand nur Nummer und Git-Kennung und liest Dateien und Änderungen bei Bedarf live über den Runner. SSH ist dafür nicht nötig.
+
+Folgen: Ist das Gerät aus, sind nur Chat und Verlauf sichtbar. Wird eine VM gelöscht, ist verloren, was noch nicht übernommen wurde. robos löscht VMs nie von selbst und meldet es, wenn eine fehlt. Beim Löschen über die Oberfläche warnt es vor nicht übernommenen Änderungen.
 
 | Tabelle | Inhalt |
 |---|---|
@@ -78,7 +84,7 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht der Mac keinen offe
 | `projects` | Name, Quelle, erlaubte Geräte, VM-Abbild, Netzregeln |
 | `sessions` | Projekt, Gerät, KI, Modell, Branch, Status, Chat-Kennung beim Agenten |
 | `events` | Fortlaufender Verlauf: Nachrichten, Werkzeugaufrufe, Status, Fehler |
-| `snapshots` | Git-Stand nach jeder Antwort |
+| `states` | Nummer und Git-Kennung des Dateistands nach jeder Antwort |
 | `comments` | Datei, Seite, Zeile, Stand, Text, gesendet oder offen |
 | `applies` | Was wann in welchen Ordner übernommen wurde |
 
@@ -87,8 +93,8 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht der Mac keinen offe
 ## 5. Ordner und Git
 
 **Einlesen**
-- Ist der Ordner ein Git-Repo, übernimmt der Hub die Historie. Noch nicht committete Änderungen kommen als eigener Stand dazu.
-- Sonst legt der Hub intern ein Git-Repo an. In deinem Ordner entsteht nichts.
+- Ist der Ordner ein Git-Repo, übernimmt robos die Historie in die VM. Noch nicht committete Änderungen kommen als eigener Stand dazu.
+- Sonst legt robos in der VM ein Git-Repo an. In deinem Ordner entsteht nichts.
 - `.gitignore` gilt. Dateien, die nach Geheimnissen aussehen (`.env`, Schlüssel), bleiben draußen und werden dir gezeigt.
 - Du siehst Anzahl und Größe, bevor etwas übertragen wird.
 
@@ -103,10 +109,10 @@ robos committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar nic
 ## 6. VMs
 
 - Eine VM je Session, gestartet aus einem Snapshot des Projektabbilds. Im Test dauerte das etwa 0,4 s.
-- **Vorschlag, Standardwerte:** 2 CPUs und 2 GB RAM je VM, höchstens 4 laufende VMs auf dem Mac, 8 gleichzeitige Agenten auf dem Hub. Alles einstellbar.
+- **Vorschlag, Standardwerte:** 2 CPUs und 2 GB RAM je VM, höchstens 4 laufende VMs je Gerät, 8 gleichzeitige Agenten auf dem Hub. Alles einstellbar.
 - **Vorschlag:** Nach 15 Minuten Ruhe wird die VM angehalten und bei der nächsten Nachricht geweckt.
 - Verliert der Runner den Hub länger als 5 Minuten (**Vorschlag**), hält er seine VMs an.
-- **Internet:** in den VMs offen, pro Projekt abschaltbar oder auf bestimmte Adressen begrenzbar. Dein Heimnetz, der Mac selbst und andere VMs sind immer gesperrt. Folge: Bösartiger Code in einem Projekt könnte dessen Dateien ins Internet schicken. Deine Logins und Ordner erreicht er nicht. Bevor später fremde Git-Issues Läufe starten, wird der Zugang für diese Läufe wieder enger.
+- **Internet:** in den VMs offen, pro Projekt abschaltbar oder auf bestimmte Adressen begrenzbar. Das lokale Netz, das Gerät selbst und andere VMs sind immer gesperrt. Folge: Bösartiger Code in einem Projekt könnte dessen Dateien ins Internet schicken. Deine Logins und Ordner erreicht er nicht. Bevor später fremde Git-Issues Läufe starten, wird der Zugang für diese Läufe wieder enger.
 - microsandbox steckt hinter einer eigenen Schnittstelle und bleibt austauschbar.
 
 ## 7. Sicherheit
@@ -119,13 +125,13 @@ robos committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar nic
 
 ### Öffentlicher Zugang
 
-robos ist über deine eigene Adresse aus dem Internet erreichbar, mit öffentlichem Zertifikat am Reverse Proxy der Synology. Wer hineinkommt, steuert KIs und sieht deinen Code. Deshalb gilt:
+robos ist über deine eigene Adresse aus dem Internet erreichbar, mit öffentlichem Zertifikat an einem vorgeschalteten Reverse Proxy. Wer hineinkommt, steuert KIs und sieht deinen Code. Deshalb gilt:
 
 - **Anmeldung nur mit Passkey**, also Touch ID, Face ID oder Sicherheitsschlüssel. Es gibt kein Passwort, das man erraten oder abfischen kann. Grundlage ist die fertige Bibliothek `webauthn-rs`.
 - **Ersteinrichtung** nur mit einem Einmalcode aus dem Container-Protokoll. Danach ist die Registrierung geschlossen. Weitere Passkeys fügst du angemeldet hinzu.
 - **Ausgesperrt?** Dafür gibt es Wiederherstellungscodes zum Ausdrucken und einen Befehl im Container.
 - **Vor der Anmeldung** ist nur die Anmeldeseite erreichbar. Alles andere, auch jede WebSocket-Verbindung, verlangt eine gültige Anmeldung.
-- **Mac-App und Runner** bekommen keine Kopie deines Passkeys. Du bestätigst sie einmal im Browser, danach hat jedes Gerät einen eigenen Schlüssel, den du einzeln sperren kannst.
+- **App und Runner** bekommen keine Kopie deines Passkeys. Du bestätigst sie einmal im Browser, danach hat jedes Gerät einen eigenen Schlüssel, den du einzeln sperren kannst.
 - **Heikle Aktionen** verlangen den Passkey erneut: neues Gerät, neuer Passkey, geänderte KI-Logins. Später gilt das auch für Pushes.
 - **Bremse und Protokoll:** Fehlversuche werden gebremst. Jede Anmeldung steht mit Zeit, Gerät und Adresse im Protokoll.
 - **Prüfung vor der Freigabe:** Erst nach bestandenem Meilenstein 7 wird die Adresse öffentlich.
@@ -159,17 +165,17 @@ Auf schmalen Bildschirmen werden daraus Reiter. Aus Test 2 übernehmen wir:
 robos/
 ├── crates/
 │   ├── protocol/   Nachrichten zwischen App, Hub, Runner und Brücke
-│   ├── hub/        Server mit Datenbank, Git und Verteilung (axum, SQLite)
+│   ├── hub/        Server mit Datenbank und Verteilung (axum, SQLite)
 │   ├── bridge/     Anbindung von Codex und Claude im Bereich "agents"
-│   ├── runner/     Programm auf dem Mac
+│   ├── runner/     Programm auf jedem Gerät
 │   ├── vm/         Schnittstelle zu microsandbox
-│   └── ui/         GPUI-Oberfläche für Mac und Browser
-├── deploy/         Ein Dockerfile und eine Compose-Datei
+│   └── ui/         GPUI-Oberfläche für App und Browser
+├── Dockerfile, compose.yaml
 └── spike/          Wegwerf-Tests, bleiben als Nachweis
 ```
 
 - Durchgehend Rust. `protocol` hängt von keinem anderen Teil ab und hat eine Versionsnummer, damit alte Runner sauber abgewiesen werden.
-- **Ein Image für x86:** Auf deinem Mac ist kein Docker installiert. Ich baue die Linux-Programme deshalb auf dem Mac. Das Image entsteht im Container Manager deiner Synology (DSM 7.2) als Projekt.
+- **Bau im Container:** `docker compose up --build` übersetzt alles im Container und braucht nur Docker. Das Dockerfile gilt für x86-64 und ARM64.
 - Versionen von microsandbox, Codex, Claude Code und GPUI Kit sind fest eingetragen. Aktualisiert wird bewusst und mit Tests.
 - **Lizenz: GPL-3.0.** Damit dürfen wir Code aus Zed und OxideTerm übernehmen, mit Nennung der Herkunft. Den Quellcode offenlegen müssen wir erst, wenn wir robos an andere weitergeben.
 
@@ -179,38 +185,38 @@ Jeder Meilenstein endet mit etwas, das du selbst ausprobieren kannst. Die Reihen
 
 | Nr. | Ergebnis | Fertig, wenn |
 |---|---|---|
-| **1. Durchstich** | Der eine Container auf der Synology, Runner auf dem Mac, Eingabe noch über die Kommandozeile | Codex und Claude auf der Synology ändern Code in einer VM auf dem Mac. Verzögerung je Aufruf ist gemessen. |
+| **1. Durchstich** | Ein Container als Server, ein Runner, Eingabe noch über die Kommandozeile | Codex und Claude auf dem Server ändern Code in einer VM auf dem Gerät. Verzögerung je Aufruf ist gemessen. |
 | **2. Verlauf und Neustart** | Datenbank, Ereignisse, Fortsetzen, Git-Stand nach jeder Antwort | Hub, Runner und VM werden mitten in der Arbeit beendet. Danach geht es ohne Verlust abgeschlossener Antworten weiter. |
-| **3. Oberfläche** | Projekte, Sessions und Chat auf Mac und im Browser | Du beginnst am Mac und machst im Browser weiter. |
+| **3. Oberfläche** | Projekte, Sessions und Chat in App und Browser | Du beginnst in der App und machst im Browser weiter. |
 | **4. Code und Feedback** | Dateien, Diff zwischen Ständen, Zeilenkommentare | Ein Kommentar führt zu einer neuen Änderung, die du sofort siehst. |
 | **5. Ordner** | Einlesen, Übernehmen, Konflikte, Rückgängig | Eigene Änderungen im Ordner gehen in keinem Testfall verloren. |
-| **6. Alltag** | Grenzen, Warteschlange, Verbrauch, Fehlermeldungen, Sicherung, Autostart, Projektregeln | Du arbeitest eine Woche damit im Heimnetz an einem echten Projekt. |
-| **7. Schutz** | Passkey, Kopplung, Reverse Proxy, Netzregeln, Sitzungsschlüssel | Tests belegen: Ohne Anmeldung ist nur die Anmeldeseite erreichbar. Ein Agent liest keine Logins. Eine VM erreicht weder Heimnetz noch andere VMs. |
+| **6. Alltag** | Grenzen, Warteschlange, Verbrauch, Fehlermeldungen, Sicherung, Autostart, Projektregeln | Du arbeitest eine Woche damit im lokalen Netz an einem echten Projekt. |
+| **7. Schutz** | Passkey, Kopplung, Reverse Proxy, Netzregeln, Sitzungsschlüssel | Tests belegen: Ohne Anmeldung ist nur die Anmeldeseite erreichbar. Ein Agent liest keine Logins. Eine VM erreicht weder das lokale Netz noch andere VMs. |
 
-Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein 7 fertig ist, läuft robos nur im Heimnetz und mit einem einfachen Gerätecode als Übergangsschutz. Bis Meilenstein 6 nur mit Testprojekten.
+Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein 7 fertig ist, läuft robos nur im lokalen Netz und mit einem einfachen Gerätecode als Übergangsschutz. Bis Meilenstein 6 nur mit Testprojekten.
 
-**Stand Meilenstein 1 (2026-12-28):** Die ganze Kette läuft auf dem Mac, auch mit dem fertigen Container in einer Test-VM. Offen ist nur die Synology selbst: Start, beide Logins und die Verzögerung im Heimnetz. Anleitung: `deploy/README.md`.
+**Stand Meilenstein 1 (2026-12-28):** Die ganze Kette läuft, auch mit dem fertigen Container. Offen: beide Logins im Container und die Verzögerung über ein echtes Netz. Anleitung: `README.md`.
 
 - Beide KIs haben die Aufgabe aus Test 1 gelöst, die versteckten Tests bestehen 8 von 8. Rückfragen im selben Chat funktionieren.
-- Ein kleinster Aufruf vom Hub in die VM und zurück dauert im Mittel 18 bis 20 ms, ohne Heimnetz dazwischen.
+- Ein kleinster Aufruf vom Hub in die VM und zurück dauert im Mittel 18 bis 20 ms, ohne echtes Netz dazwischen.
 - Codex bekommt standardmäßig die verbundenen Apps des ChatGPT-Kontos. robos schaltet sie, Plugins, Browser und Websuche ab. Bei jedem Codex-Update die Werkzeugliste neu prüfen.
 - Codex behält eine VM-Verbindung unter ihrer Kennung. Deshalb bekommt jede Runde eine neue Kennung.
 
-**Stand Meilenstein 2 (2026-12-28):** Verlauf, Sessions und Dateistände liegen dauerhaft im Hub (`data/hub/robos.db`, `data/hub/files`).
+**Stand Meilenstein 2 (2026-12-28):** Verlauf und Sessions liegen dauerhaft im Hub, Dateien und ihre Stände in der VM.
 
 - Eine Aufgabe läuft weiter, auch wenn der Client weg ist. Weitere Nachrichten an dieselbe Session warten, bis sie an der Reihe sind.
-- Mit beiden KIs geprüft: Hub, Agenten, Runner und VM mitten in der Arbeit beendet, VM ganz gelöscht, Aufgabe gestoppt. Abgeschlossene Antworten, Chat und gesicherte Dateien blieben erhalten.
+- Mit beiden KIs geprüft: Hub, Agenten, Runner und VM mitten in der Arbeit beendet, Aufgabe gestoppt. Abgeschlossene Antworten, Chat und Dateien blieben erhalten.
 - Wird der Hub oder der Agentenbereich beendet, gilt die laufende Aufgabe als unterbrochen und wird nicht von selbst wiederholt. Wartende Nachrichten starten danach von selbst.
 - Fällt nur der Runner oder die VM kurz aus, arbeitet die KI nach bis zu 60 Sekunden Wartezeit weiter. Der gerade laufende Befehl schlägt fehl.
-- Nach jeder Aufgabe sichert der Hub alle Dateien samt Branches und Tags. Nicht gesichert werden Dateien aus `.gitignore` und Git-Repos innerhalb des Projekts, Letztere werden im Verlauf genannt.
+- Nach jeder Aufgabe hält robos den Stand in der VM fest. Nicht darin enthalten sind Dateien aus `.gitignore` und Git-Repos innerhalb des Projekts, Letztere werden im Verlauf genannt.
 - Noch nicht umgesetzt: Projekte als eigene Ebene über den Sessions (kommt mit der Oberfläche), Aufräumen alter Stände, Grenze für gleichzeitige Agenten (Meilenstein 6).
 
 ## 11. Größte Risiken
 
 | Risiko | Wann geklärt | Ausweg |
 |---|---|---|
-| Netzwerk zwischen Synology und Mac macht Agenten langsam | Meilenstein 1 | Aufrufe bündeln, notfalls Agenten auf dem Mac ausführen |
-| CPU oder Kernel der DS716+ sind zu alt für Claude Code oder Codex | Meilenstein 1, auf nachgebildeter CPU ohne AVX bestanden, am Gerät offen | Container auf ein anderes Gerät legen |
+| Netzwerk zwischen Server und Gerät macht Agenten langsam | Meilenstein 1 | Aufrufe bündeln, notfalls Agenten auf dem Gerät ausführen |
+| Ältere Server-CPU oder alter Kernel reichen für Claude Code oder Codex nicht | ohne AVX in Emulation bestanden, alter Kernel ungetestet | Mindestanforderungen nennen; der Bau startet beide zur Probe |
 | Lücke in robos ist aus dem Internet angreifbar | Meilenstein 7, dann laufend | Wenig Fläche vor der Anmeldung, Updates, notfalls Zugang wieder auf VPN beschränken |
 | microsandbox ist noch Beta | laufend | Austausch hinter der Schnittstelle `vm` |
 | Codex-Schnittstelle für VMs ist als experimentell markiert | bei jedem Update | Version festhalten, eigene Werkzeuge wie bei Claude |
@@ -219,9 +225,8 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 
 ## 12. Entschieden und noch offen
 
-**Entschieden am 28.12.2026:** ein einziger Container, offenes Internet in den VMs, öffentlicher Zugang über den Reverse Proxy der Synology, Lizenz GPL-3.0. Die Synology hat DSM 7.2, eine x86-CPU und den Container Manager.
+**Entschieden am 28.12.2026:** ein einziger Container, offenes Internet in den VMs, öffentlicher Zugang über einen Reverse Proxy, Lizenz GPL-3.0. Dateien nur in der VM, Bau im Container, keine Bindung an bestimmte Hardware.
 
 **Noch offen:**
 
-1. **Synology:** Es ist eine DS716+ (Celeron N3150, kein AVX). Claude Code 2.1.352 und Codex 0.180.0 laufen auf einer nachgebildeten CPU ohne AVX. Offen ist der Test am Gerät selbst (Kernel, Tempo, Speicher). Notfalls läuft der Container woanders.
-2. **Adresse:** Unter welcher Domain soll robos laufen? Nötig ab Meilenstein 7.
+1. **Skalierung über einen Server hinaus:** Version 1 hat einen Hub mit SQLite, beliebig viele Geräte und einen Benutzer. Mehrere Benutzer oder mehrere Hubs sind noch nicht entworfen.

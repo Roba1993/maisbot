@@ -43,11 +43,12 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
     if !matches!(end, Entry::Done { .. }) {
         tokio::time::sleep(COMMANDS_END).await;
     }
-    let link = hub.runner.borrow().clone();
+    let device = hub.db.device_of(&turn.session).ok().flatten();
+    let link = device.and_then(|(id, _)| hub.runners.borrow().get(&id).cloned());
     if let Some(link) = link
         && *link.ready(&turn.session).lock().await
     {
-        save(&hub, &link, &turn.session, Some(turn.id)).await;
+        record_files(&hub, &link, &turn.session, Some(turn.id)).await;
     }
     hub.state.lock().unwrap().working.remove(&turn.session);
     if let Err(error) = start(&hub, &turn.session) {
@@ -55,11 +56,11 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
     }
 }
 
-/// Files that cannot be stored are no reason to stop working, but the user must know.
-async fn save(hub: &Hub, link: &Arc<Link>, session: &str, turn: Option<i64>) {
-    if let Err(error) = hub.save_files(link, session, turn).await {
-        tracing::warn!(session, "files not stored: {error:#}");
-        let text = format!("the files could not be stored: {error:#}");
+/// Files that cannot be recorded are no reason to stop working, but the user must know.
+async fn record_files(hub: &Hub, link: &Arc<Link>, session: &str, turn: Option<i64>) {
+    if let Err(error) = hub.record_files(link, session, turn).await {
+        tracing::warn!(session, "files not recorded: {error:#}");
+        let text = format!("the state of the files could not be recorded: {error:#}");
         hub.db.append(session, turn, &Entry::Note { text }).ok();
     }
 }
@@ -84,12 +85,12 @@ impl Drop for Access<'_> {
 
 async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
     let record = |entry: Entry| hub.db.append(&turn.session, Some(turn.id), &entry);
-    if hub.runner.borrow().is_none() {
-        record(Entry::Waiting { reason: "no device is connected".into() })?;
+    if let Some(reason) = hub.missing_device(&turn.session)? {
+        record(Entry::Waiting { reason })?;
     }
     let link = hub.machine(&turn.session, true).await?;
-    // Changes that are not stored yet, for example of a turn that was cut off, get their own state.
-    save(hub, &link, &turn.session, None).await;
+    // Changes without a state yet, for example of a turn that was cut off, get their own state.
+    record_files(hub, &link, &turn.session, None).await;
     if hub.bridge.borrow().is_none() {
         record(Entry::Waiting { reason: "the agents are starting".into() })?;
     }

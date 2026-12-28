@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 futures-util.workspace = true
+gethostname = "1.1.0"
+rand.workspace = true
 robos-protocol.workspace = true
 robos-vm.workspace = true
 serde_bytes.workspace = true

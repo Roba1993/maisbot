@@ -10,21 +10,22 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use robos_protocol::{
-    Agent, Entry, ExecRequest, ExecResult, ExecSpec, Record, SessionInfo, TurnRequest, TurnStarted, decode, encode,
+    Agent, Entry, ExecRequest, ExecResult, ExecSpec, NewSession, Record, SessionInfo, TurnRequest, TurnStarted, decode, encode,
 };
 use serde_bytes::ByteBuf;
 
 const HELP: &str = "robos status
 robos sessions                                        list all sessions
+robos new <session> [device]                          choose the device for a new session
 robos import <session> <folder>                       copy a folder into the session's VM
 robos turn <session> claude|codex [--model M] <text>  give the agent a task and watch it
 robos log <session> [--follow]                        show the stored history
 robos stop <session>                                  stop the current and all waiting tasks
-robos diff <session>                                  show all stored changes since the import
+robos diff <session>                                  show all changes since the import
 robos exec <session> <command> [arguments]            run a command in the VM
 robos latency <session>                               measure hub to VM and back
 
-A task goes on if this program ends. Set ROBOS_HUB (for example http://synology:8470) and
+A task goes on if this program ends. Set ROBOS_HUB (for example http://server:8470) and
 ROBOS_TOKEN (the device code).";
 
 struct Hub {
@@ -198,9 +199,14 @@ fn main() -> Result<()> {
             for info in serde_json::from_reader::<_, Vec<SessionInfo>>(hub.send("/api/sessions", None)?)? {
                 let state = if info.working { "working" } else { "idle" };
                 let saved = info.saved.map_or("no files".into(), |number| format!("state {number}"));
-                println!("{}: {state}, {} tasks, {} waiting, {saved}", info.session, info.turns, info.waiting);
+                let device = info.device.as_deref().unwrap_or("no device");
+                println!("{}: {state}, {} tasks, {} waiting, {saved}, on {device}", info.session, info.turns, info.waiting);
             }
             Ok(())
+        }
+        ["new", session, ref device @ ..] if device.len() < 2 => {
+            let request = NewSession { session: session.into(), device: device.first().map(|name| name.to_string()) };
+            hub.send("/api/sessions", Some(("application/json", serde_json::to_vec(&request)?))).map(drop)
         }
         ["import", session, folder] => {
             hub.send(&format!("/api/import/{session}"), Some(("application/gzip", pack(Path::new(folder))?)))?;

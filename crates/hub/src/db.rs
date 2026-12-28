@@ -11,9 +11,15 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::watch;
 
 const SCHEMA: &str = "
+CREATE TABLE devices (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    seen INTEGER NOT NULL
+) STRICT;
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
-    created INTEGER NOT NULL
+    created INTEGER NOT NULL,
+    device TEXT REFERENCES devices
 ) STRICT;
 CREATE TABLE threads (
     session TEXT NOT NULL REFERENCES sessions,
@@ -38,14 +44,12 @@ CREATE TABLE events (
     entry TEXT NOT NULL
 ) STRICT;
 CREATE INDEX events_session ON events (session, seq);
-CREATE TABLE snapshots (
+CREATE TABLE states (
     session TEXT NOT NULL REFERENCES sessions,
     number INTEGER NOT NULL,
     turn INTEGER REFERENCES turns,
     at INTEGER NOT NULL,
     commit_id TEXT NOT NULL,
-    head TEXT NOT NULL,
-    branch TEXT NOT NULL,
     PRIMARY KEY (session, number)
 ) STRICT;
 ";
@@ -65,15 +69,11 @@ pub struct TurnRow {
     pub prompt: String,
 }
 
-/// A stored state of the files. `commit` holds the files, `head` and `branch` what Git showed in the VM.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Snapshot {
+/// A recorded state of the files. The files themselves are in the VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileState {
     pub number: i64,
     pub commit: String,
-    /// Empty before the first commit.
-    pub head: String,
-    /// Empty if no branch was checked out.
-    pub branch: String,
 }
 
 fn agent_name(agent: Agent) -> &'static str {
@@ -121,8 +121,9 @@ impl Db {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
         let tx = connection.transaction()?;
         match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 1;"))?,
-            1 => {}
+            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 2;"))?,
+            2 => {}
+            1 => bail!("the database comes from an early test version; start with an empty data folder"),
             newer => bail!("the database has version {newer}; it needs a newer robos"),
         }
         let latest = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |row| row.get(0))?;
@@ -261,7 +262,8 @@ impl Db {
                     (SELECT count(*) FROM turns WHERE session = s.id AND state = 'queued'),
                     EXISTS (SELECT 1 FROM turns WHERE session = s.id AND state = 'running'),
                     (SELECT count(*) FROM turns WHERE session = s.id),
-                    (SELECT max(number) FROM snapshots WHERE session = s.id)
+                    (SELECT max(number) FROM states WHERE session = s.id),
+                    (SELECT name FROM devices WHERE id = s.device)
                  FROM sessions s ORDER BY created, id",
             )?;
             let rows = statement.query_map([], |row| {
@@ -271,6 +273,7 @@ impl Db {
                     working: row.get(2)?,
                     turns: row.get(3)?,
                     saved: row.get(4)?,
+                    device: row.get(5)?,
                 })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -294,34 +297,78 @@ impl Db {
         })
     }
 
-    pub fn last_snapshot(&self, session: &str) -> Result<Option<Snapshot>> {
-        self.snapshot(session, "DESC")
+    pub fn first_state(&self, session: &str) -> Result<Option<FileState>> {
+        self.state(session, "ASC")
     }
 
-    pub fn first_snapshot(&self, session: &str) -> Result<Option<Snapshot>> {
-        self.snapshot(session, "ASC")
+    pub fn last_state(&self, session: &str) -> Result<Option<FileState>> {
+        self.state(session, "DESC")
     }
 
-    fn snapshot(&self, session: &str, order: &str) -> Result<Option<Snapshot>> {
+    fn state(&self, session: &str, order: &str) -> Result<Option<FileState>> {
         self.read(|connection| {
-            let sql = format!(
-                "SELECT number, commit_id, head, branch FROM snapshots WHERE session = ?1 ORDER BY number {order} LIMIT 1"
-            );
-            let snapshot = connection.query_row(&sql, [session], |row| {
-                Ok(Snapshot { number: row.get(0)?, commit: row.get(1)?, head: row.get(2)?, branch: row.get(3)? })
-            });
-            Ok(snapshot.optional()?)
+            let sql = format!("SELECT number, commit_id FROM states WHERE session = ?1 ORDER BY number {order} LIMIT 1");
+            let state = connection.query_row(&sql, [session], |row| Ok(FileState { number: row.get(0)?, commit: row.get(1)? }));
+            Ok(state.optional()?)
         })
     }
 
-    pub fn add_snapshot(&self, session: &str, turn: Option<i64>, snapshot: &Snapshot, files: usize) -> Result<()> {
+    pub fn add_state(&self, session: &str, turn: Option<i64>, state: &FileState, files: usize) -> Result<()> {
         self.write(|tx| {
             create_session(tx, session)?;
+            let values = params![session, state.number, turn, now(), state.commit];
+            tx.execute("INSERT INTO states VALUES (?1, ?2, ?3, ?4, ?5)", values)?;
+            append(tx, session, turn, &Entry::Saved { number: state.number, files })?;
+            Ok(())
+        })
+    }
+
+    /// The VM with the files is gone. Returns whether there were any.
+    pub fn forget_states(&self, session: &str) -> Result<bool> {
+        self.write(|tx| Ok(tx.execute("DELETE FROM states WHERE session = ?1", [session])? > 0))
+    }
+
+    /// Remembers a connected device under its current name.
+    pub fn see_device(&self, id: &str, name: &str) -> Result<()> {
+        self.write(|tx| {
             tx.execute(
-                "INSERT INTO snapshots VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![session, snapshot.number, turn, now(), snapshot.commit, snapshot.head, snapshot.branch],
+                "INSERT INTO devices VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET name = ?2, seen = ?3",
+                params![id, name, now()],
             )?;
-            append(tx, session, turn, &Entry::Saved { number: snapshot.number, files })?;
+            Ok(())
+        })
+    }
+
+    /// Id and name of the device that holds the session's VM.
+    pub fn device_of(&self, session: &str) -> Result<Option<(String, String)>> {
+        self.read(|connection| {
+            let mut statement = connection
+                .prepare_cached("SELECT d.id, d.name FROM sessions s JOIN devices d ON d.id = s.device WHERE s.id = ?1")?;
+            Ok(statement.query_row([session], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+        })
+    }
+
+    pub fn devices_named(&self, name: &str) -> Result<Vec<String>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare("SELECT id FROM devices WHERE name = ?1")?;
+            Ok(statement.query_map([name], |row| row.get(0))?.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// Gives the session to the device with the fewest sessions. An earlier choice stays.
+    pub fn assign_device(&self, session: &str, devices: &[String]) -> Result<()> {
+        self.write(|tx| {
+            create_session(tx, session)?;
+            let mut best: Option<(i64, &String)> = None;
+            for device in devices {
+                let count = tx.query_row("SELECT count(*) FROM sessions WHERE device = ?1", [device], |row| row.get(0))?;
+                if best.is_none_or(|(fewest, _)| count < fewest) {
+                    best = Some((count, device));
+                }
+            }
+            if let Some((_, device)) = best {
+                tx.execute("UPDATE sessions SET device = ?2 WHERE id = ?1 AND device IS NULL", [session, device])?;
+            }
             Ok(())
         })
     }
@@ -377,5 +424,22 @@ mod tests {
         assert_eq!(db.stop_waiting("a").unwrap(), 1);
         let info = &db.sessions().unwrap()[0];
         assert_eq!((info.waiting, info.working, info.turns), (0, true, 2));
+    }
+
+    #[test]
+    fn sessions_spread_over_devices_and_stay_there() {
+        let db = Db::memory();
+        let devices = ["d1".to_owned(), "d2".to_owned()];
+        for id in &devices {
+            db.see_device(id, "same name").unwrap();
+        }
+        for session in ["a", "b", "c", "d"] {
+            db.assign_device(session, &devices).unwrap();
+        }
+        let of = |session| db.device_of(session).unwrap().unwrap().0;
+        assert_eq!([of("a"), of("b"), of("c"), of("d")], ["d1", "d2", "d1", "d2"]);
+        db.assign_device("a", &devices[1..]).unwrap();
+        assert_eq!(of("a"), "d1");
+        assert_eq!(db.devices_named("same name").unwrap().len(), 2);
     }
 }

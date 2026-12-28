@@ -8,7 +8,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -79,9 +79,21 @@ pub enum ToRunner {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum FromRunner {
-    Hello { version: u32, device: String },
-    VmReady { request: u32, error: Option<String> },
-    Output { stream: u32, output: ExecOutput },
+    /// `id` stays the same for the life of the device, `name` is for people.
+    Hello {
+        version: u32,
+        id: String,
+        name: String,
+    },
+    /// Whether the VM is new, or why it could not start.
+    VmReady {
+        request: u32,
+        result: Result<bool, String>,
+    },
+    Output {
+        stream: u32,
+        output: ExecOutput,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -178,7 +190,7 @@ pub enum Entry {
         name: String,
         detail: String,
     },
-    /// The files of the session were stored in the hub.
+    /// The VM recorded a new state of the files.
     Saved {
         number: i64,
         files: usize,
@@ -204,6 +216,14 @@ impl Entry {
     }
 }
 
+/// Body of the hub's `/api/sessions`. A session stays on its device, because its files live there.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NewSession {
+    pub session: String,
+    /// Name of a known device; without one the hub chooses.
+    pub device: Option<String>,
+}
+
 /// `seq` only grows, so a client continues after the last number it has seen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -217,10 +237,12 @@ pub struct Record {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub session: String,
+    /// Name of the device that holds the session's VM.
+    pub device: Option<String>,
     pub waiting: i64,
     pub working: bool,
     pub turns: i64,
-    /// Number of the newest stored state of the files.
+    /// Number of the newest recorded state of the files.
     pub saved: Option<i64>,
 }
 

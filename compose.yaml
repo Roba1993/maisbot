@@ -9,15 +9,17 @@ services:
     ports:
       - "8470:8470"
     volumes:
-      - ./data:/data
+      - data:/data
     # Only what the start program needs to create the folders and to switch users.
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID]
     security_opt:
       - no-new-privileges:true
-    mem_limit: 4g
     logging:
       driver: json-file
       options:
         max-size: 10m
         max-file: "3"
+
+volumes:
+  data:

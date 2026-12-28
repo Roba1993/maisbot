@@ -30,8 +30,8 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt, stream};
 use robos_protocol::{
-    AgentEvent, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner, Local, LocalHello, SessionInfo,
-    ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
+    AgentEvent, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner, Local, LocalHello, NewSession,
+    SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -41,8 +41,8 @@ use tokio::{
     time::{interval, timeout},
 };
 
-use db::{Db, Snapshot};
-use files::{Files, Saved};
+use db::{Db, FileState};
+use files::Recorded;
 use runner_link::Link;
 
 const OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
@@ -54,8 +54,8 @@ const RUNNER_BACK: Duration = Duration::from_secs(60);
 struct Hub {
     code: String,
     db: Db,
-    files: Files,
-    runner: watch::Sender<Option<Arc<Link>>>,
+    /// Connected devices by id.
+    runners: watch::Sender<HashMap<String, Arc<Link>>>,
     bridge: watch::Sender<Option<mpsc::UnboundedSender<ToBridge>>>,
     state: Mutex<HubState>,
 }
@@ -122,39 +122,47 @@ fn device_code(data: &Path) -> Result<String> {
 }
 
 impl Hub {
-    fn new(code: String, db: Db, files: Files) -> Arc<Self> {
-        Arc::new(Self {
-            code,
-            db,
-            files,
-            runner: watch::Sender::new(None),
-            bridge: watch::Sender::new(None),
-            state: Default::default(),
+    fn new(code: String, db: Db) -> Arc<Self> {
+        Arc::new(Self { code, db, runners: Default::default(), bridge: watch::Sender::new(None), state: Default::default() })
+    }
+
+    /// Why the session cannot work right now, if its device is missing.
+    fn missing_device(&self, session: &str) -> Result<Option<String>> {
+        let runners = self.runners.borrow();
+        Ok(match self.db.device_of(session)? {
+            Some((id, name)) => (!runners.contains_key(&id)).then(|| format!("the device {name} is not connected")),
+            None => runners.is_empty().then(|| "no device is connected".into()),
         })
     }
 
-    /// The device with the session's VM running and its files in place. Waits until one is connected.
+    /// Waits for the session's device. A new session gets one of the connected devices.
+    async fn device(&self, session: &str) -> Result<Arc<Link>> {
+        let mut runners = self.runners.subscribe();
+        loop {
+            if let Some((id, _)) = self.db.device_of(session)? {
+                let runners = runners.wait_for(|all| all.contains_key(&id)).await?;
+                return Ok(runners[&id].clone());
+            }
+            let connected: Vec<String> = runners.wait_for(|all| !all.is_empty()).await?.keys().cloned().collect();
+            self.db.assign_device(session, &connected)?;
+        }
+    }
+
+    /// The device with the session's VM running. Waits until it is connected.
     async fn machine(&self, session: &str, wake: bool) -> Result<Arc<Link>> {
         loop {
-            let link = self.runner.subscribe().wait_for(Option::is_some).await?.clone().context("no device")?;
+            let link = self.device(session).await?;
             let ready = link.ready(session);
             let mut ready = ready.lock().await;
             if *ready && !wake {
-                return Ok(link);
+                return Ok(link.clone());
             }
-            let prepare = async {
-                link.ensure_vm(session).await?;
-                if let Some(snapshot) = self.db.last_snapshot(session)?
-                    && self.files.restore(&link, session, &snapshot).await?
-                {
-                    let text = format!("the files were restored from state {} into a new VM", snapshot.number);
-                    self.db.append(session, None, &Entry::Note { text })?;
-                }
-                anyhow::Ok(())
-            };
-            match prepare.await {
-                Ok(()) => {
+            match link.ensure_vm(session).await {
+                Ok(new) => {
                     *ready = true;
+                    if new && self.db.forget_states(session)? {
+                        bail!("the VM of this session was deleted and its files with it; the next message starts in an empty VM");
+                    }
                     return Ok(link.clone());
                 }
                 // The device went away meanwhile; wait for it again.
@@ -166,23 +174,23 @@ impl Hub {
 
     /// For requests that should fail rather than wait for a device.
     async fn machine_now(&self, session: &str) -> Result<Arc<Link>> {
-        if self.runner.borrow().is_none() {
-            bail!("no device is connected");
+        if let Some(reason) = self.missing_device(session)? {
+            bail!(reason);
         }
         timeout(RUNNER_BACK, self.machine(session, true)).await.context("the device does not answer")?
     }
 
-    /// Stores the files of the session if they changed since the last time.
-    async fn save_files(&self, link: &Arc<Link>, session: &str, turn: Option<i64>) -> Result<()> {
-        let last = self.db.last_snapshot(session)?;
-        let Some(Saved { snapshot, files, skipped }) = self.files.save(link, session, last.as_ref()).await? else {
-            return Ok(());
-        };
-        let state = |s: &Snapshot| (s.commit.clone(), s.head.clone(), s.branch.clone());
-        if last.as_ref().map(state) != Some(state(&snapshot)) {
-            self.db.add_snapshot(session, turn, &snapshot, files)?;
+    /// Records the files of the session in its VM if they changed since the last time.
+    async fn record_files(&self, link: &Arc<Link>, session: &str, turn: Option<i64>) -> Result<()> {
+        let last = self.db.last_state(session)?.unwrap_or(FileState { number: 0, commit: String::new() });
+        let number = last.number + 1;
+        if let Some(Recorded { commit, files, skipped }) = files::record(link, session, number, &last.commit).await?
+            && commit != last.commit
+        {
+            self.db.add_state(session, turn, &FileState { number, commit }, files)?;
             if !skipped.is_empty() {
-                let text = format!("not stored, because they are Git repositories of their own: {}", skipped.join(", "));
+                let text =
+                    format!("not part of this state, because they are Git repositories of their own: {}", skipped.join(", "));
                 self.db.append(session, turn, &Entry::Note { text })?;
             }
         }
@@ -209,19 +217,27 @@ async fn runner_socket(State(hub): State<Arc<Hub>>, upgrade: WebSocketUpgrade) -
 async fn serve_runner(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
     let (mut sink, mut source) = socket.split();
     let hello = timeout(Duration::from_secs(10), source.next()).await?.context("closed before hello")??;
-    let FromRunner::Hello { version, device } = decode(&hello.into_data())? else { bail!("no hello") };
+    let FromRunner::Hello { version, id, name } = decode(&hello.into_data())? else { bail!("no hello") };
     if version != VERSION {
         let reason = format!("hub speaks protocol {VERSION}, runner {version}; update both to the same version");
         sink.send(Message::Binary(encode(&ToRunner::Refused(reason.clone())).into())).await?;
         bail!(reason);
     }
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid device id");
+    }
+    let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+    hub.db.see_device(&id, &name)?;
     sink.send(Message::Binary(encode(&ToRunner::Welcome).into())).await?;
     let (to, mut outgoing) = mpsc::channel(64);
-    let link = Link::new(device, to);
-    tracing::info!(device = link.device, "runner connected");
-    if let Some(old) = hub.runner.send_replace(Some(link.clone())) {
-        old.close();
-    }
+    let link = Link::new(id, name, to);
+    tracing::info!(device = link.name, "runner connected");
+    // A device that connects again replaces its old, dead connection.
+    hub.runners.send_modify(|all| {
+        if let Some(old) = all.insert(link.id.clone(), link.clone()) {
+            old.close();
+        }
+    });
 
     let write = async {
         let mut ping = interval(PING);
@@ -246,10 +262,10 @@ async fn serve_runner(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
     };
     let result: Result<()> = tokio::select! { r = write => r, r = read => r };
     link.close();
-    hub.runner.send_if_modified(|current| {
-        let ours = current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &link));
+    hub.runners.send_if_modified(|all| {
+        let ours = all.get(&link.id).is_some_and(|current| Arc::ptr_eq(current, &link));
         if ours {
-            *current = None;
+            all.remove(&link.id);
         }
         ours
     });
@@ -421,12 +437,33 @@ async fn sessions(State(hub): State<Arc<Hub>>) -> Result<Json<Vec<SessionInfo>>,
     Ok(Json(hub.db.sessions()?))
 }
 
-/// All changes since the first stored state, from the hub's own copy. Works without the device.
+/// Creates a session on a chosen device. Without this call a session starts with its first use.
+async fn create(State(hub): State<Arc<Hub>>, Json(request): Json<NewSession>) -> Result<StatusCode, ApiError> {
+    check_session(&request.session)?;
+    if hub.db.device_of(&request.session)?.is_some() {
+        return Err(ApiError(StatusCode::CONFLICT, "this session already has a device".into()));
+    }
+    let devices: Vec<String> = match &request.device {
+        Some(name) => hub.db.devices_named(name)?,
+        None => hub.runners.borrow().keys().cloned().collect(),
+    };
+    match (&request.device, devices.len()) {
+        (_, 0) => return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into())),
+        (Some(_), 2..) => return Err(ApiError(StatusCode::CONFLICT, "several devices have this name; rename one".into())),
+        _ => hub.db.assign_device(&request.session, &devices)?,
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// All changes since the first recorded state, read from the VM.
 async fn diff(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>) -> Result<Vec<u8>, ApiError> {
     check_session(&session)?;
-    match (hub.db.first_snapshot(&session)?, hub.db.last_snapshot(&session)?) {
-        (Some(first), Some(last)) => Ok(hub.files.diff(&session, &first, &last).await?),
-        _ => Err(ApiError(StatusCode::NOT_FOUND, "no files are stored for this session".into())),
+    match (hub.db.first_state(&session)?, hub.db.last_state(&session)?) {
+        (Some(first), Some(last)) => {
+            let link = hub.machine_now(&session).await?;
+            Ok(files::diff(&link, &session, &first.commit, &last.commit, OUTPUT_LIMIT).await?)
+        }
+        _ => Err(ApiError(StatusCode::NOT_FOUND, "this session has no files".into())),
     }
 }
 
@@ -445,7 +482,7 @@ async fn import(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>, 
     if result.code != 0 {
         return Err(bad_request(String::from_utf8_lossy(&result.stderr).trim()));
     }
-    hub.save_files(&link, &session, None).await?;
+    hub.record_files(&link, &session, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -473,7 +510,7 @@ async fn latency(State(hub): State<Arc<Hub>>, UrlPath(session): UrlPath<String>)
 async fn status(State(hub): State<Arc<Hub>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "runner": hub.runner.borrow().as_ref().map(|r| r.device.clone()),
+        "devices": hub.runners.borrow().values().map(|r| r.name.clone()).collect::<Vec<_>>(),
         "agents": hub.bridge.borrow().is_some(),
         "working": hub.state.lock().unwrap().working.keys().collect::<Vec<_>>(),
     }))
@@ -485,7 +522,7 @@ fn app(hub: Arc<Hub>) -> Router {
         .route("/api/turn", post(turn))
         .route("/api/stop/{session}", post(stop))
         .route("/api/events/{session}", get(events))
-        .route("/api/sessions", get(sessions))
+        .route("/api/sessions", get(sessions).post(create))
         .route("/api/diff/{session}", get(diff))
         .route("/api/import/{session}", post(import))
         .route("/api/exec", post(exec))
@@ -510,7 +547,7 @@ async fn main() -> Result<()> {
     let data = PathBuf::from(env::var("ROBOS_DATA").context("set ROBOS_DATA to the hub's data folder")?);
     let socket = PathBuf::from(env::var("ROBOS_SOCKET").context("set ROBOS_SOCKET to the path of the local socket")?);
     let listen = env::var("ROBOS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8470".into());
-    let hub = Hub::new(device_code(&data)?, Db::open(&data.join("robos.db"))?, Files::new(&data.join("files"))?);
+    let hub = Hub::new(device_code(&data)?, Db::open(&data.join("robos.db"))?);
     let waiting = hub.db.recover()?;
 
     // A socket left over from the last run would block the new one.
@@ -538,8 +575,7 @@ mod tests {
     use super::*;
 
     async fn start() -> (String, Arc<Hub>) {
-        let folder = env::temp_dir().join(format!("robos-hub-{}", std::process::id()));
-        let hub = Hub::new("c".repeat(64), Db::memory(), Files::new(&folder).unwrap());
+        let hub = Hub::new("c".repeat(64), Db::memory());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         tokio::spawn(axum::serve(listener, app(hub.clone())).into_future());

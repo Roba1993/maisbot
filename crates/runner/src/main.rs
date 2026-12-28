@@ -1,7 +1,9 @@
 //! Runs on a device, connects to the hub and executes commands in session VMs.
 use std::{
     collections::HashMap,
-    env,
+    env, fs,
+    io::ErrorKind,
+    path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -53,15 +55,16 @@ impl Drop for InUse {
 }
 
 impl Runner {
-    async fn ensure(&self, session: &str) -> Result<()> {
+    /// Returns whether the VM is new.
+    async fn ensure(&self, session: &str) -> Result<bool> {
         let _guard = self.changes.lock().await;
         let running = self.vms.running().await?;
         if !running.iter().any(|s| s == session) && running.len() >= self.max_vms {
             bail!("all {} VMs of this device are in use", self.max_vms);
         }
-        self.vms.ensure(session).await?;
+        let new = self.vms.ensure(session).await?;
         self.usage.lock().unwrap().entry(session.into()).or_insert((Instant::now(), 0)).0 = Instant::now();
-        Ok(())
+        Ok(new)
     }
 
     /// Stops running VMs that have been unused for `idle`.
@@ -137,12 +140,15 @@ struct Open {
     _kill: oneshot::Sender<()>,
 }
 
-async fn serve(runner: &Arc<Runner>, url: &str, token: &str, device: &str) -> Result<()> {
+async fn serve(runner: &Arc<Runner>, url: &str, token: &str, device: &Device, lost_since: &Mutex<Option<Instant>>) -> Result<()> {
     let mut request = url.into_client_request().context("invalid ROBOS_HUB_URL")?;
     request.headers_mut().insert("authorization", format!("Bearer {token}").parse()?);
     let (socket, _) = timeout(Duration::from_secs(20), connect_async(request)).await??;
     let (mut sink, mut source) = socket.split();
-    sink.send(Message::Binary(encode(&FromRunner::Hello { version: VERSION, device: device.into() }).into())).await?;
+    sink.send(Message::Binary(
+        encode(&FromRunner::Hello { version: VERSION, id: device.id.clone(), name: device.name.clone() }).into(),
+    ))
+    .await?;
 
     let (to, mut outgoing) = mpsc::channel::<FromRunner>(64);
     let mut open = HashMap::<u32, Open>::new();
@@ -167,13 +173,16 @@ async fn serve(runner: &Arc<Runner>, url: &str, token: &str, device: &str) -> Re
                 last_seen = Instant::now();
                 let Message::Binary(data) = message else { continue };
                 match decode::<ToRunner>(&data)? {
-                    ToRunner::Welcome => tracing::info!("connected to the hub"),
+                    ToRunner::Welcome => {
+                        *lost_since.lock().unwrap() = None;
+                        tracing::info!("connected to the hub as {}", device.name);
+                    }
                     ToRunner::Refused(reason) => bail!("hub refused this device: {reason}"),
                     ToRunner::EnsureVm { request, session } => {
                         let (runner, to) = (runner.clone(), to.clone());
                         tokio::spawn(async move {
-                            let error = runner.ensure(&session).await.err().map(|e| format!("{e:#}"));
-                            to.send(FromRunner::VmReady { request, error }).await.ok();
+                            let result = runner.ensure(&session).await.map_err(|e| format!("{e:#}"));
+                            to.send(FromRunner::VmReady { request, result }).await.ok();
                         });
                     }
                     ToRunner::Open { stream, session, spec } => {
@@ -194,6 +203,34 @@ async fn serve(runner: &Arc<Runner>, url: &str, token: &str, device: &str) -> Re
     }
 }
 
+struct Device {
+    id: String,
+    name: String,
+}
+
+impl Device {
+    /// The id is created once, so the hub finds the device and its VMs again after any restart or rename.
+    fn load() -> Result<Self> {
+        let folder = match env::var_os("ROBOS_RUNNER_DATA") {
+            Some(folder) => PathBuf::from(folder),
+            None => env::home_dir().context("no home folder; set ROBOS_RUNNER_DATA")?.join(".robos/runner"),
+        };
+        let file = folder.join("device-id");
+        let id = match fs::read_to_string(&file) {
+            Ok(id) => id.trim().to_owned(),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let id: String = rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect();
+                fs::create_dir_all(&folder)?;
+                fs::write(&file, &id)?;
+                id
+            }
+            Err(error) => return Err(error).context(format!("cannot read {}", file.display())),
+        };
+        let name = env::var("ROBOS_DEVICE").unwrap_or_else(|_| gethostname::gethostname().to_string_lossy().into_owned());
+        Ok(Self { id, name })
+    }
+}
+
 fn setting(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.into())
 }
@@ -206,7 +243,7 @@ async fn main() -> Result<()> {
         .init();
     let url = env::var("ROBOS_HUB_URL").context("set ROBOS_HUB_URL, for example wss://robos.example.com/runner")?;
     let token = env::var("ROBOS_TOKEN").context("set ROBOS_TOKEN to the hub's device code")?;
-    let device = setting("ROBOS_DEVICE", "Mac");
+    let device = Device::load()?;
     let limits = Limits { cpus: setting("ROBOS_VM_CPUS", "2").parse()?, memory: setting("ROBOS_VM_MEMORY", "2G") };
     let runner = Arc::new(Runner {
         vms: Box::new(Microsandbox { limits }),
@@ -232,8 +269,7 @@ async fn main() -> Result<()> {
         let mut wait = 1;
         loop {
             let started = Instant::now();
-            *lost_since.lock().unwrap() = None;
-            let error = serve(&runner, &url, &token, &device).await.expect_err("serve only ends with an error");
+            let error = serve(&runner, &url, &token, &device, &lost_since).await.expect_err("serve only ends with an error");
             // A connection that held for a while resets the waiting time.
             wait = if started.elapsed() > Duration::from_secs(60) { 1 } else { (wait * 2).min(30) };
             lost_since.lock().unwrap().get_or_insert_with(Instant::now);

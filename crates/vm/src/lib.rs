@@ -9,8 +9,8 @@ use tokio::process::Command;
 pub trait VmRuntime: Send + Sync {
     /// Prepares what all VMs share. Slow the first time only.
     async fn prepare(&self) -> Result<()>;
-    /// Creates the VM or starts it again with its files intact.
-    async fn ensure(&self, name: &str) -> Result<()>;
+    /// Creates the VM or starts it again with its files intact. Returns whether it is new.
+    async fn ensure(&self, name: &str) -> Result<bool>;
     async fn stop(&self, name: &str) -> Result<()>;
     /// Names of the running VMs that belong to robos.
     async fn running(&self) -> Result<Vec<String>>;
@@ -77,7 +77,7 @@ impl VmRuntime for Microsandbox {
         Ok(())
     }
 
-    async fn ensure(&self, name: &str) -> Result<()> {
+    async fn ensure(&self, name: &str) -> Result<bool> {
         let vm = valid(name)?;
         match parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) {
             Some((_, true)) => {}
@@ -99,9 +99,10 @@ impl VmRuntime for Microsandbox {
                     BASE,
                 ])
                 .await?;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn stop(&self, name: &str) -> Result<()> {
