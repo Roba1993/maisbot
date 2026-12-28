@@ -9,7 +9,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 FROM debian:13-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
+ && apt-get install -y --no-install-recommends ca-certificates curl git \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 7001 hub && useradd -u 7001 -g hub -M -d /data/hub -s /usr/sbin/nologin hub \
  && groupadd -g 7002 agents && useradd -u 7002 -g agents -M -d /data/agents -s /bin/bash agents

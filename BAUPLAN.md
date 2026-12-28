@@ -212,7 +212,7 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Codex bekommt standardmäßig die verbundenen Apps des ChatGPT-Kontos. robos schaltet sie, Plugins, Browser und Websuche ab. Bei jedem Codex-Update die Werkzeugliste neu prüfen.
 - Codex behält eine VM-Verbindung unter ihrer Kennung. Deshalb bekommt jede Runde eine neue Kennung.
 
-**Stand Meilenstein 2 (2026-12-28):** Verlauf und Sessions liegen dauerhaft im Hub. Dateistände liegen noch nur in der VM, der Abgleich zum Hub folgt.
+**Stand Meilenstein 2 (2026-12-28):** Verlauf und Sessions liegen dauerhaft im Hub. Dateien gehen während der Arbeit etwa alle 2 Sekunden an den Hub, bei großen Projekten seltener.
 
 - Eine Aufgabe läuft weiter, auch wenn der Client weg ist. Weitere Nachrichten an dieselbe Session warten, bis sie an der Reihe sind.
 - Mit beiden KIs geprüft: Hub, Agenten, Runner und VM mitten in der Arbeit beendet, Aufgabe gestoppt. Abgeschlossene Antworten, Chat und Dateien blieben erhalten.

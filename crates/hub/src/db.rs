@@ -6,21 +6,47 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use robos_protocol::{Agent, Entry, Record, SessionInfo};
+use robos_protocol::{Agent, Entry, ProjectInfo, Record, Role, SessionInfo};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::watch;
 
 const SCHEMA: &str = "
+CREATE TABLE hub (
+    id TEXT PRIMARY KEY
+) STRICT;
+CREATE TABLE users (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created INTEGER NOT NULL
+) STRICT;
 CREATE TABLE devices (
     id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL REFERENCES users,
     name TEXT NOT NULL,
     seen INTEGER NOT NULL
 ) STRICT;
+-- origin: the hub that created the project, for projects shared between hubs later.
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created INTEGER NOT NULL
+) STRICT;
+CREATE TABLE members (
+    project TEXT NOT NULL REFERENCES projects,
+    user TEXT NOT NULL REFERENCES users,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'viewer')),
+    PRIMARY KEY (project, user)
+) STRICT;
+CREATE INDEX members_user ON members (user);
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
+    project TEXT NOT NULL REFERENCES projects,
+    title TEXT NOT NULL,
     created INTEGER NOT NULL,
     device TEXT REFERENCES devices
 ) STRICT;
+CREATE INDEX sessions_project ON sessions (project);
 CREATE TABLE threads (
     session TEXT NOT NULL REFERENCES sessions,
     agent TEXT NOT NULL,
@@ -50,7 +76,17 @@ CREATE TABLE states (
     turn INTEGER REFERENCES turns,
     at INTEGER NOT NULL,
     commit_id TEXT NOT NULL,
+    head TEXT NOT NULL,
+    branch TEXT NOT NULL,
     PRIMARY KEY (session, number)
+) STRICT;
+-- The files as last synchronized, also in the middle of a turn.
+CREATE TABLE live (
+    session TEXT PRIMARY KEY REFERENCES sessions,
+    at INTEGER NOT NULL,
+    commit_id TEXT NOT NULL,
+    head TEXT NOT NULL,
+    branch TEXT NOT NULL
 ) STRICT;
 ";
 
@@ -69,11 +105,13 @@ pub struct TurnRow {
     pub prompt: String,
 }
 
-/// A recorded state of the files. The files themselves are in the VM.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileState {
+/// A stored state of the files. `commit` holds all files, `head` is the agent's own last commit.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Snapshot {
     pub number: i64,
     pub commit: String,
+    pub head: String,
+    pub branch: String,
 }
 
 fn agent_name(agent: Agent) -> &'static str {
@@ -106,9 +144,17 @@ fn append(tx: &Transaction, session: &str, turn: Option<i64>, entry: &Entry) -> 
     Ok(tx.last_insert_rowid())
 }
 
-fn create_session(tx: &Transaction, session: &str) -> Result<()> {
-    tx.execute("INSERT INTO sessions (id, created) VALUES (?1, ?2) ON CONFLICT DO NOTHING", params![session, now()])?;
-    Ok(())
+pub fn new_id() -> String {
+    rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn role(name: &str) -> Result<Role> {
+    Ok(match name {
+        "owner" => Role::Owner,
+        "editor" => Role::Editor,
+        "viewer" => Role::Viewer,
+        _ => bail!("unknown role in the database"),
+    })
 }
 
 impl Db {
@@ -121,9 +167,9 @@ impl Db {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
         let tx = connection.transaction()?;
         match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 2;"))?,
-            2 => {}
-            1 => bail!("the database comes from an early test version; start with an empty data folder"),
+            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 3;"))?,
+            3 => {}
+            1 | 2 => bail!("the database comes from an early test version; start with an empty data folder"),
             newer => bail!("the database has version {newer}; it needs a newer robos"),
         }
         let latest = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |row| row.get(0))?;
@@ -160,16 +206,12 @@ impl Db {
     }
 
     pub fn append(&self, session: &str, turn: Option<i64>, entry: &Entry) -> Result<i64> {
-        self.write(|tx| {
-            create_session(tx, session)?;
-            append(tx, session, turn, entry)
-        })
+        self.write(|tx| append(tx, session, turn, entry))
     }
 
     /// Stores the message and queues its turn. Returns the turn and the number of the message.
     pub fn queue_turn(&self, session: &str, agent: Agent, model: Option<&str>, prompt: &str) -> Result<(i64, i64)> {
         self.write(|tx| {
-            create_session(tx, session)?;
             tx.execute(
                 "INSERT INTO turns (session, agent, model, prompt, state) VALUES (?1, ?2, ?3, ?4, 'queued')",
                 params![session, agent_name(agent), model, prompt],
@@ -255,25 +297,99 @@ impl Db {
         })
     }
 
-    pub fn sessions(&self) -> Result<Vec<SessionInfo>> {
+    /// The only user of a fresh hub. Everything belongs to somebody from the start.
+    pub fn first_user(&self) -> Result<String> {
+        self.write(|tx| {
+            let known = tx.query_row("SELECT id FROM users ORDER BY rowid LIMIT 1", [], |row| row.get(0)).optional()?;
+            if let Some(id) = known {
+                return Ok(id);
+            }
+            let id = new_id();
+            tx.execute("INSERT INTO users VALUES (?1, 'admin', ?2)", params![id, now()])?;
+            tx.execute("INSERT INTO hub VALUES (?1)", [new_id()])?;
+            Ok(id)
+        })
+    }
+
+    pub fn create_project(&self, user: &str, name: &str) -> Result<String> {
+        self.write(|tx| {
+            let id = new_id();
+            tx.execute("INSERT INTO projects SELECT ?1, id, ?2, ?3 FROM hub", params![id, name, now()])?;
+            tx.execute("INSERT INTO members VALUES (?1, ?2, 'owner')", [&id, user])?;
+            Ok(id)
+        })
+    }
+
+    /// The projects that the user is a member of.
+    pub fn projects(&self, user: &str) -> Result<Vec<ProjectInfo>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT id,
+                "SELECT p.id, p.name, m.role FROM projects p JOIN members m ON m.project = p.id
+                 WHERE m.user = ?1 ORDER BY p.created, p.id",
+            )?;
+            let rows = statement.query_map([user], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)))?;
+            rows.map(|row| {
+                let (id, name, role_name) = row?;
+                Ok(ProjectInfo { id, name, role: role(&role_name)? })
+            })
+            .collect()
+        })
+    }
+
+    /// What the user may do in the project; nothing if it is not theirs or does not exist.
+    pub fn role_in_project(&self, user: &str, project: &str) -> Result<Option<Role>> {
+        self.role(user, "SELECT role FROM members WHERE user = ?1 AND project = ?2", project)
+    }
+
+    pub fn role_in_session(&self, user: &str, session: &str) -> Result<Option<Role>> {
+        let sql = "SELECT m.role FROM members m JOIN sessions s ON s.project = m.project WHERE m.user = ?1 AND s.id = ?2";
+        self.role(user, sql, session)
+    }
+
+    fn role(&self, user: &str, sql: &str, id: &str) -> Result<Option<Role>> {
+        self.read(|connection| {
+            let name: Option<String> = connection.query_row(sql, [user, id], |row| row.get(0)).optional()?;
+            name.as_deref().map(role).transpose()
+        })
+    }
+
+    pub fn create_session(&self, project: &str, title: &str, device: Option<&str>) -> Result<String> {
+        self.write(|tx| {
+            let id = new_id();
+            tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?3, ?4, ?5)", params![id, project, title, now(), device])?;
+            Ok(id)
+        })
+    }
+
+    pub fn project_of(&self, session: &str) -> Result<String> {
+        self.read(|connection| {
+            Ok(connection.query_row("SELECT project FROM sessions WHERE id = ?1", [session], |row| row.get(0))?)
+        })
+    }
+
+    /// All sessions in projects of the user.
+    pub fn sessions(&self, user: &str) -> Result<Vec<SessionInfo>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT s.id, s.project, s.title,
+                    (SELECT name FROM devices WHERE id = s.device),
                     (SELECT count(*) FROM turns WHERE session = s.id AND state = 'queued'),
                     EXISTS (SELECT 1 FROM turns WHERE session = s.id AND state = 'running'),
                     (SELECT count(*) FROM turns WHERE session = s.id),
-                    (SELECT max(number) FROM states WHERE session = s.id),
-                    (SELECT name FROM devices WHERE id = s.device)
-                 FROM sessions s ORDER BY created, id",
+                    (SELECT max(number) FROM states WHERE session = s.id)
+                 FROM sessions s JOIN members m ON m.project = s.project
+                 WHERE m.user = ?1 ORDER BY s.created, s.id",
             )?;
-            let rows = statement.query_map([], |row| {
+            let rows = statement.query_map([user], |row| {
                 Ok(SessionInfo {
-                    session: row.get(0)?,
-                    waiting: row.get(1)?,
-                    working: row.get(2)?,
-                    turns: row.get(3)?,
-                    saved: row.get(4)?,
-                    device: row.get(5)?,
+                    id: row.get(0)?,
+                    project: row.get(1)?,
+                    title: row.get(2)?,
+                    device: row.get(3)?,
+                    waiting: row.get(4)?,
+                    working: row.get(5)?,
+                    turns: row.get(6)?,
+                    saved: row.get(7)?,
                 })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -297,45 +413,72 @@ impl Db {
         })
     }
 
-    pub fn first_state(&self, session: &str) -> Result<Option<FileState>> {
-        self.state(session, "ASC")
+    pub fn first_snapshot(&self, session: &str) -> Result<Option<Snapshot>> {
+        self.snapshot(session, "ASC")
     }
 
-    pub fn last_state(&self, session: &str) -> Result<Option<FileState>> {
-        self.state(session, "DESC")
+    pub fn last_snapshot(&self, session: &str) -> Result<Option<Snapshot>> {
+        self.snapshot(session, "DESC")
     }
 
-    fn state(&self, session: &str, order: &str) -> Result<Option<FileState>> {
+    fn snapshot(&self, session: &str, order: &str) -> Result<Option<Snapshot>> {
         self.read(|connection| {
-            let sql = format!("SELECT number, commit_id FROM states WHERE session = ?1 ORDER BY number {order} LIMIT 1");
-            let state = connection.query_row(&sql, [session], |row| Ok(FileState { number: row.get(0)?, commit: row.get(1)? }));
-            Ok(state.optional()?)
+            let sql =
+                format!("SELECT number, commit_id, head, branch FROM states WHERE session = ?1 ORDER BY number {order} LIMIT 1");
+            let snapshot = connection.query_row(&sql, [session], |row| {
+                Ok(Snapshot { number: row.get(0)?, commit: row.get(1)?, head: row.get(2)?, branch: row.get(3)? })
+            });
+            Ok(snapshot.optional()?)
         })
     }
 
-    pub fn add_state(&self, session: &str, turn: Option<i64>, state: &FileState, files: usize) -> Result<()> {
+    pub fn add_snapshot(&self, session: &str, turn: Option<i64>, new: &Snapshot, files: usize) -> Result<()> {
         self.write(|tx| {
-            create_session(tx, session)?;
-            let values = params![session, state.number, turn, now(), state.commit];
-            tx.execute("INSERT INTO states VALUES (?1, ?2, ?3, ?4, ?5)", values)?;
-            append(tx, session, turn, &Entry::Saved { number: state.number, files })?;
+            let values = params![session, new.number, turn, now(), new.commit, new.head, new.branch];
+            tx.execute("INSERT INTO states VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", values)?;
+            append(tx, session, turn, &Entry::Saved { number: new.number, files })?;
             Ok(())
         })
     }
 
-    /// The VM with the files is gone. Returns whether there were any.
-    pub fn forget_states(&self, session: &str) -> Result<bool> {
-        self.write(|tx| Ok(tx.execute("DELETE FROM states WHERE session = ?1", [session])? > 0))
+    /// The newest files that the hub has. The number is not set.
+    pub fn live(&self, session: &str) -> Result<Option<Snapshot>> {
+        self.read(|connection| {
+            let sql = "SELECT commit_id, head, branch FROM live WHERE session = ?1";
+            let live = connection.query_row(sql, [session], |row| {
+                Ok(Snapshot { number: 0, commit: row.get(0)?, head: row.get(1)?, branch: row.get(2)? })
+            });
+            Ok(live.optional()?)
+        })
     }
 
-    /// Remembers a connected device under its current name.
-    pub fn see_device(&self, id: &str, name: &str) -> Result<()> {
+    pub fn set_live(&self, session: &str, new: &Snapshot) -> Result<()> {
         self.write(|tx| {
-            tx.execute(
-                "INSERT INTO devices VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET name = ?2, seen = ?3",
-                params![id, name, now()],
+            let values = params![session, now(), new.commit, new.head, new.branch];
+            tx.execute("INSERT OR REPLACE INTO live VALUES (?1, ?2, ?3, ?4, ?5)", values)?;
+            Ok(())
+        })
+    }
+
+    /// Remembers a connected device under its current name. A device never changes its owner this way.
+    pub fn see_device(&self, id: &str, owner: &str, name: &str) -> Result<()> {
+        self.write(|tx| {
+            let changed = tx.execute(
+                "INSERT INTO devices VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (id) DO UPDATE SET name = ?3, seen = ?4 WHERE owner = ?2",
+                params![id, owner, name, now()],
             )?;
+            if changed == 0 {
+                bail!("this device belongs to another user");
+            }
             Ok(())
+        })
+    }
+
+    pub fn owns_device(&self, user: &str, device: &str) -> Result<bool> {
+        self.read(|connection| {
+            let sql = "SELECT EXISTS (SELECT 1 FROM devices WHERE id = ?1 AND owner = ?2)";
+            Ok(connection.query_row(sql, [device, user], |row| row.get(0))?)
         })
     }
 
@@ -348,19 +491,21 @@ impl Db {
         })
     }
 
-    pub fn devices_named(&self, name: &str) -> Result<Vec<String>> {
-        self.read(|connection| {
-            let mut statement = connection.prepare("SELECT id FROM devices WHERE name = ?1")?;
-            Ok(statement.query_map([name], |row| row.get(0))?.collect::<Result<_, _>>()?)
-        })
-    }
-
-    /// Gives the session to the device with the fewest sessions. An earlier choice stays.
-    pub fn assign_device(&self, session: &str, devices: &[String]) -> Result<()> {
+    /// Gives the session to the device with the fewest sessions. An earlier choice stays. Returns whether
+    /// the session has a device now; only devices of the project's members are considered.
+    pub fn assign_device(&self, session: &str, devices: &[String]) -> Result<bool> {
         self.write(|tx| {
-            create_session(tx, session)?;
             let mut best: Option<(i64, &String)> = None;
             for device in devices {
+                let allowed: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM devices d JOIN members m ON m.user = d.owner JOIN sessions s ON s.project = m.project
+                     WHERE d.id = ?1 AND s.id = ?2 AND m.role != 'viewer')",
+                    [device.as_str(), session],
+                    |row| row.get(0),
+                )?;
+                if !allowed {
+                    continue;
+                }
                 let count = tx.query_row("SELECT count(*) FROM sessions WHERE device = ?1", [device], |row| row.get(0))?;
                 if best.is_none_or(|(fewest, _)| count < fewest) {
                     best = Some((count, device));
@@ -369,7 +514,7 @@ impl Db {
             if let Some((_, device)) = best {
                 tx.execute("UPDATE sessions SET device = ?2 WHERE id = ?1 AND device IS NULL", [session, device])?;
             }
-            Ok(())
+            Ok(tx.query_row("SELECT device IS NOT NULL FROM sessions WHERE id = ?1", [session], |row| row.get(0))?)
         })
     }
 }
@@ -378,9 +523,23 @@ impl Db {
 mod tests {
     use super::*;
 
+    /// A database with a user and sessions of the given names.
+    fn fill(db: Db, sessions: &[&str]) -> (Db, String, String) {
+        let user = db.first_user().unwrap();
+        let project = db.create_project(&user, "p").unwrap();
+        for id in sessions {
+            db.write(|tx| {
+                tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?1, 0, NULL)", [*id, &project])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        (db, user, project)
+    }
+
     #[test]
     fn turns_run_one_after_the_other() {
-        let db = Db::memory();
+        let (db, ..) = fill(Db::memory(), &["a"]);
         let (first, _) = db.queue_turn("a", Agent::Claude, None, "one").unwrap();
         let (second, _) = db.queue_turn("a", Agent::Codex, Some("m"), "two").unwrap();
         assert_eq!(db.start_next("a").unwrap().unwrap().id, first);
@@ -397,7 +556,7 @@ mod tests {
         let path = folder.join("test.db");
         let answer = Entry::Text { text: "done with ünicode".into() };
         let (turn, seq) = {
-            let db = Db::open(&path).unwrap();
+            let (db, ..) = fill(Db::open(&path).unwrap(), &["a"]);
             let ids = db.queue_turn("a", Agent::Claude, None, "one").unwrap();
             db.start_next("a").unwrap();
             db.append("a", Some(ids.0), &answer).unwrap();
@@ -417,29 +576,44 @@ mod tests {
 
     #[test]
     fn stopping_ends_waiting_turns_only() {
-        let db = Db::memory();
+        let (db, user, _) = fill(Db::memory(), &["a"]);
         db.queue_turn("a", Agent::Claude, None, "one").unwrap();
         db.start_next("a").unwrap();
         db.queue_turn("a", Agent::Claude, None, "two").unwrap();
         assert_eq!(db.stop_waiting("a").unwrap(), 1);
-        let info = &db.sessions().unwrap()[0];
+        let info = &db.sessions(&user).unwrap()[0];
         assert_eq!((info.waiting, info.working, info.turns), (0, true, 2));
     }
 
     #[test]
     fn sessions_spread_over_devices_and_stay_there() {
-        let db = Db::memory();
+        let (db, user, _) = fill(Db::memory(), &["a", "b", "c", "d"]);
         let devices = ["d1".to_owned(), "d2".to_owned()];
         for id in &devices {
-            db.see_device(id, "same name").unwrap();
+            db.see_device(id, &user, "same name").unwrap();
         }
         for session in ["a", "b", "c", "d"] {
-            db.assign_device(session, &devices).unwrap();
+            assert!(db.assign_device(session, &devices).unwrap());
         }
         let of = |session| db.device_of(session).unwrap().unwrap().0;
         assert_eq!([of("a"), of("b"), of("c"), of("d")], ["d1", "d2", "d1", "d2"]);
         db.assign_device("a", &devices[1..]).unwrap();
         assert_eq!(of("a"), "d1");
-        assert_eq!(db.devices_named("same name").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn users_only_see_and_use_what_is_theirs() {
+        let (db, user, project) = fill(Db::memory(), &["a"]);
+        db.write(|tx| Ok(tx.execute("INSERT INTO users VALUES ('other', 'other', 1)", [])?)).unwrap();
+        assert_eq!(db.role_in_session(&user, "a").unwrap(), Some(Role::Owner));
+        assert_eq!(db.role_in_session("other", "a").unwrap(), None);
+        assert_eq!(db.role_in_project("other", &project).unwrap(), None);
+        assert!(db.projects("other").unwrap().is_empty() && db.sessions("other").unwrap().is_empty());
+        // Nobody else's device gets the session, and no device changes its owner.
+        db.see_device("d", "other", "x").unwrap();
+        assert!(!db.assign_device("a", &["d".into()]).unwrap());
+        assert!(db.see_device("d", &user, "x").is_err());
+        // The clock may have been wrong; the first one stays the first.
+        assert_eq!(db.first_user().unwrap(), user);
     }
 }

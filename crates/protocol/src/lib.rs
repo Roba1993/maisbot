@@ -216,11 +216,12 @@ impl Entry {
     }
 }
 
-/// Body of the hub's `/api/sessions`. A session stays on its device, because its files live there.
+/// Body of the hub's `/api/sessions`. A session stays on its device, because its VM is there.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NewSession {
-    pub session: String,
-    /// Name of a known device; without one the hub chooses.
+    pub project: String,
+    pub title: String,
+    /// Id of a device; without one the hub chooses.
     pub device: Option<String>,
 }
 
@@ -234,16 +235,45 @@ pub struct Record {
     pub entry: Entry,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// What a member may do: a viewer only looks, an editor works, an owner also manages the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Editor,
+    Owner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
-    pub session: String,
+    pub id: String,
+    pub project: String,
+    pub title: String,
     /// Name of the device that holds the session's VM.
     pub device: Option<String>,
     pub waiting: i64,
     pub working: bool,
     pub turns: i64,
-    /// Number of the newest recorded state of the files.
+    /// Number of the newest stored state of the files.
     pub saved: Option<i64>,
+}
+
+/// Answer to a request that created something.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Created {
+    pub id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NewProject {
+    pub name: String,
 }
 
 /// First message on the hub's local socket; it decides what the connection is for.

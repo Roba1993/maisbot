@@ -1,89 +1,331 @@
-//! Records the state of a session's files. The files and all their states stay in the VM; the hub only
-//! keeps the number and the commit id of each state and asks the VM when somebody wants to look.
-use std::sync::Arc;
+//! Keeps the files of all sessions as Git objects and brings them back into a new VM. Each project has
+//! one bare repository; every session has its own references in it.
+//!
+//! The VM is not trusted: the hub only stores its objects in a bare repository after Git has checked
+//! them. It never checks files out and never runs anything from the repository.
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::ExecSpec;
+use robos_protocol::{ExecOutput, ExecSpec};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
-use crate::runner_link::Link;
+use crate::{db::Snapshot, runner_link::Link};
 
-/// Ends with code 3 if there are no files. `$1`: number of the new state, `$2`: commit of the last one.
+const MAX_PACK: usize = 1024 * 1024 * 1024;
+const MAX_REFS: usize = 5000;
+
+/// Ends with code 3 if there are no files. `$1` and `$2`: commit and head of the last snapshot.
 /// Uses its own index, so what the agent has staged stays as it is.
-const RECORD: &str = r#"set -e
+const SNAPSHOT: &str = r#"set -e
 [ -e .git ] || { [ -n "$(ls -A)" ] || exit 3; git init -q; }
 head=$(git rev-parse -q --verify 'HEAD^{commit}' || true)
+branch=$(git symbolic-ref -q --short HEAD || true)
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 cp "$(git rev-parse --git-path index)" "$work/index" 2>/dev/null || true
 export GIT_INDEX_FILE="$work/index"
 git add -A --ignore-errors >&2 || true
 tree=$(git write-tree)
-last=
-if [ -n "$2" ] && git cat-file -e "$2^{commit}" 2>/dev/null; then last=$2; fi
-if [ -n "$last" ] && [ "$(git rev-parse "$last^{tree}")" = "$tree" ]; then
-  echo "commit $last"
-  exit 0
+commit= last=
+if [ -n "$1" ] && git cat-file -e "$1^{commit}" 2>/dev/null; then
+  last=$1
+  if [ "$(git rev-parse "$1^{tree}")" = "$tree" ] && [ "$2" = "$head" ]; then commit=$1; fi
 fi
-export GIT_AUTHOR_NAME=robos GIT_AUTHOR_EMAIL=agent@robos.invalid GIT_COMMITTER_NAME=robos GIT_COMMITTER_EMAIL=agent@robos.invalid
-commit=$(git commit-tree ${head:+-p "$head"} ${last:+-p "$last"} -m 'robos state' "$tree")
-git update-ref "refs/robos/$1" "$commit"
+if [ -z "$commit" ]; then
+  export GIT_AUTHOR_NAME=robos GIT_AUTHOR_EMAIL=agent@robos.invalid GIT_COMMITTER_NAME=robos GIT_COMMITTER_EMAIL=agent@robos.invalid
+  commit=$(git commit-tree ${head:+-p "$head"} ${last:+-p "$last"} -m 'robos snapshot' "$tree")
+fi
+git update-ref refs/robos/last "$commit"
 sync
 echo "commit $commit"
-if [ -n "$last" ]; then git diff-tree -r --name-only -z "$last" "$commit"; else git ls-tree -r --name-only -z "$commit"; fi |
-  tr -dc '\000' | wc -c | sed 's/^ */files /'
 # Repositories inside the project are not part of it for Git.
-{ git ls-files -s | sed -n 's/^160000 [^\t]*\t//p'; git ls-files -o --exclude-standard --directory; } | head -n 20 | sed 's/^/skipped /'"#;
+{ git ls-files -s | sed -n 's/^160000 [^\t]*\t//p'; git ls-files -o --exclude-standard --directory; } | head -n 20 | sed 's/^/skipped /'
+echo "head $head"
+echo "branch $branch"
+git for-each-ref --format='ref %(objectname) %(refname)' refs/heads refs/tags"#;
 
-/// A recorded state of the files.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Recorded {
-    pub commit: String,
-    pub files: usize,
-    /// Paths that Git could not take in.
+/// Objects of the ids on the standard input that are not yet part of the snapshot `$1`.
+const PACK: &str = r#"{
+  cat
+  if [ -n "$1" ] && git cat-file -e "$1^{commit}" 2>/dev/null; then echo "^$1"; fi
+} | git pack-objects -q --revs --thin --stdout --delta-base-offset"#;
+
+const IS_EMPTY: &str = r#"[ ! -e repo ] || [ -z "$(ls -A repo)" ]"#;
+
+/// Unpacks into a fresh folder and prints its name.
+const UNPACK: &str = r#"set -e
+new=$(mktemp -d /work/restore.XXXXXX)
+git init -q "$new"
+git -C "$new" index-pack --stdin >/dev/null
+echo "$new""#;
+
+/// `$1` folder, `$2` commit, `$3` head, `$4` branch. The folder replaces the empty project folder
+/// in the last step, so a restore is either complete or did not happen.
+const CHECK_OUT: &str = r#"set -e
+git -C "$1" update-ref --stdin
+git -C "$1" update-ref refs/robos/last "$2"
+if [ -n "$4" ]; then git -C "$1" symbolic-ref HEAD "refs/heads/$4"; fi
+if [ -z "$4" ] && [ -n "$3" ]; then git -C "$1" update-ref --no-deref HEAD "$3"; fi
+git -C "$1" read-tree --reset -u "$2"
+if [ -n "$3" ]; then git -C "$1" read-tree "$3"; else git -C "$1" read-tree --empty; fi
+git -C "$1" update-index -q --refresh || true
+if [ -e repo ]; then rmdir repo; fi
+mv "$1" repo"#;
+
+/// Where the files of a session are stored.
+#[derive(Debug, Clone)]
+pub struct Place {
+    pub project: String,
+    pub session: String,
+}
+
+pub struct Files {
+    folder: PathBuf,
+}
+
+/// A stored state and paths that Git could not take in.
+pub struct Saved {
+    pub snapshot: Snapshot,
     pub skipped: Vec<String>,
+}
+
+struct State {
+    snapshot: Snapshot,
+    skipped: Vec<String>,
+    refs: Vec<(String, String)>,
 }
 
 fn is_id(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Reads the answer of `RECORD`. It comes from the VM, so only expected values pass.
-fn parse(text: &str) -> Result<Recorded> {
-    let mut recorded = Recorded::default();
+/// Reads the answer of `SNAPSHOT`. It comes from the VM, so only expected values pass.
+fn parse(text: &str) -> Result<State> {
+    let mut state = State { snapshot: Snapshot::default(), skipped: Vec::new(), refs: Vec::new() };
     for line in text.lines() {
-        match line.split_once(' ').context("unexpected answer from the VM")? {
-            ("commit", id) if is_id(id) => recorded.commit = id.into(),
-            ("files", count) => recorded.files = count.parse().context("unexpected answer from the VM")?,
-            ("skipped", path) => recorded.skipped.push(path.into()),
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "commit" if is_id(value) => state.snapshot.commit = value.into(),
+            "head" if value.is_empty() || is_id(value) => state.snapshot.head = value.into(),
+            "branch" if !value.starts_with('-') => state.snapshot.branch = value.into(),
+            "skipped" => state.skipped.push(value.into()),
+            "ref" => {
+                let (id, name) = value.split_once(' ').context("unreadable ref")?;
+                let known = name.starts_with("refs/heads/") || name.starts_with("refs/tags/");
+                if !is_id(id) || !known || name.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                    bail!("unexpected ref in the VM");
+                }
+                state.refs.push((id.into(), name.into()));
+            }
             _ => bail!("unexpected answer from the VM"),
         }
     }
-    if recorded.commit.is_empty() {
+    if state.snapshot.commit.is_empty() {
         bail!("the VM named no commit");
     }
-    Ok(recorded)
+    if state.refs.len() > MAX_REFS {
+        bail!("more than {MAX_REFS} branches and tags");
+    }
+    Ok(state)
 }
 
-/// Records the current files as state `number`. Without files there is nothing to record; without
-/// changes the answer holds the commit `last` again.
-pub async fn record(link: &Arc<Link>, session: &str, number: i64, last: &str) -> Result<Option<Recorded>> {
-    let spec = ExecSpec::sh(RECORD, [number.to_string().as_str(), last]);
-    let answer = link.open(session, spec).await?.collect(&[][..], 1024 * 1024).await?;
-    match answer.code {
-        0 => parse(&String::from_utf8_lossy(&answer.stdout)).map(Some),
-        3 => Ok(None),
-        _ => bail!("{}", String::from_utf8_lossy(&answer.stderr).trim()),
+async fn finish(mut command: Command, stdin: &[u8]) -> Result<Vec<u8>> {
+    let mut child =
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("git is not installed")?;
+    let mut input = child.stdin.take().context("no stdin")?;
+    let feed = async {
+        input.write_all(stdin).await.ok();
+        drop(input);
+    };
+    let ((), output) = tokio::join!(feed, child.wait_with_output());
+    let output = output?;
+    if !output.status.success() {
+        bail!("git: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
+    Ok(output.stdout)
 }
 
-/// Changes between two states as a patch.
-pub async fn diff(link: &Arc<Link>, session: &str, from: &str, to: &str, limit: usize) -> Result<Vec<u8>> {
-    let spec = ExecSpec::new(["git", "diff", "--no-color", "--no-ext-diff", from, to]);
-    let answer = link.open(session, spec).await?.collect(&[][..], limit).await?;
-    if answer.code != 0 {
-        bail!("{}", String::from_utf8_lossy(&answer.stderr).trim());
+impl Files {
+    pub fn new(folder: &Path) -> Result<Self> {
+        std::fs::create_dir_all(folder)?;
+        Ok(Self { folder: folder.into() })
     }
-    Ok(answer.stdout.into_vec())
+
+    /// Git without any configuration from outside the repository.
+    fn git(&self, place: &Place, args: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .envs([("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("LC_ALL", "C")])
+            .arg("--git-dir")
+            .arg(self.folder.join(format!("{}.git", place.project)))
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsync=all", "-c", "gc.autoDetach=false"])
+            .args(args)
+            .kill_on_drop(true);
+        command
+    }
+
+    /// Copies the current files of the VM to the hub. `last` is what the hub already has. Without files
+    /// there is nothing to store.
+    pub async fn sync(&self, link: &Arc<Link>, place: &Place, last: Option<&Snapshot>) -> Result<Option<Saved>> {
+        let none = Snapshot::default();
+        let last = last.unwrap_or(&none);
+        let spec = ExecSpec::sh(SNAPSHOT, [last.commit.as_str(), &last.head]);
+        let answer = link.open(&place.session, spec).await?.collect(&[][..], 4 * 1024 * 1024).await?;
+        match answer.code {
+            0 => {}
+            3 => return Ok(None),
+            _ => bail!("{}", String::from_utf8_lossy(&answer.stderr).trim()),
+        }
+        let State { snapshot, skipped, refs } = parse(&String::from_utf8_lossy(&answer.stdout))?;
+        // Harmless if the repository exists.
+        finish(self.git(place, &["init", "-q", "--bare"]), b"").await?;
+
+        let mut ids: Vec<&str> = refs.iter().map(|(id, _)| id.as_str()).chain([snapshot.commit.as_str()]).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let ids = ids.join("\n") + "\n";
+        self.receive(link, place, &last.commit, &ids).await?;
+        self.point(place, "live", &snapshot, &refs).await?;
+        Ok(Some(Saved { snapshot, skipped }))
+    }
+
+    /// Makes the references under `name` equal to the state, so nothing of it is ever cleaned up.
+    async fn point(&self, place: &Place, name: &str, snapshot: &Snapshot, refs: &[(String, String)]) -> Result<()> {
+        let folder = format!("refs/robos/{}/{name}", place.session);
+        let mut wanted: BTreeMap<String, &str> =
+            refs.iter().map(|(id, name)| (format!("{folder}/{}", name.trim_start_matches("refs/")), id.as_str())).collect();
+        wanted.insert(format!("{folder}/snapshot"), &snapshot.commit);
+        let current = finish(self.git(place, &["for-each-ref", "--format=%(refname)", &format!("{folder}/")]), b"").await?;
+        let current = String::from_utf8_lossy(&current);
+        let old: String = current.lines().filter(|n| !wanted.contains_key(*n)).map(|n| format!("delete {n}\n")).collect();
+        // Deleted first: a branch `a` and a branch `a/b` cannot exist at the same time.
+        if !old.is_empty() {
+            finish(self.git(place, &["update-ref", "--stdin"]), old.as_bytes()).await?;
+        }
+        let new: String = wanted.iter().map(|(name, id)| format!("update {name} {id}\n")).collect();
+        finish(self.git(place, &["update-ref", "--stdin"]), new.as_bytes()).await?;
+        Ok(())
+    }
+
+    /// Keeps the synchronized state for good under its number. Returns how many files changed since `last`.
+    pub async fn keep(&self, place: &Place, last: Option<&Snapshot>, new: &Snapshot) -> Result<usize> {
+        let refs = self.refs(place, "live").await?;
+        let refs: Vec<_> = refs.into_iter().filter(|(_, name)| name != "refs/snapshot").collect();
+        self.point(place, &new.number.to_string(), new, &refs).await?;
+        let changed = match last {
+            Some(last) => self.git(place, &["diff-tree", "-r", "--name-only", "-z", &last.commit, &new.commit]),
+            None => self.git(place, &["ls-tree", "-r", "--name-only", "-z", &new.commit]),
+        };
+        let files = finish(changed, b"").await?.iter().filter(|b| **b == 0).count();
+        finish(self.git(place, &["gc", "-q", "--auto"]), b"").await?;
+        Ok(files)
+    }
+
+    /// The references of a state with the names that they have in the VM.
+    async fn refs(&self, place: &Place, name: &str) -> Result<Vec<(String, String)>> {
+        let folder = format!("refs/robos/{}/{name}/", place.session);
+        let refs = finish(self.git(place, &["for-each-ref", "--format=%(objectname) %(refname)", &folder]), b"").await?;
+        let refs = String::from_utf8_lossy(&refs);
+        let split = |line: &str| {
+            let (id, name) = line.split_once(' ').context("unreadable ref")?;
+            Ok((id.to_owned(), format!("refs/{}", name.trim_start_matches(&folder))))
+        };
+        refs.lines().map(split).collect()
+    }
+
+    /// Copies missing objects from the VM and makes sure that nothing is broken or left out.
+    async fn receive(&self, link: &Arc<Link>, place: &Place, last: &str, ids: &str) -> Result<()> {
+        let mut pack = link.open(&place.session, ExecSpec::sh(PACK, [last])).await?;
+        pack.feed(ids.as_bytes()).await?;
+        let mut child = self
+            .git(place, &["index-pack", "--stdin", "--fix-thin", "--strict"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("git is not installed")?;
+        let mut input = child.stdin.take().context("no stdin")?;
+        let (mut size, mut errors) = (0, Vec::new());
+        loop {
+            match pack.next().await {
+                ExecOutput::Stdout(data) => {
+                    size += data.len();
+                    if size > MAX_PACK {
+                        bail!("the files are larger than 1 GB");
+                    }
+                    if input.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                ExecOutput::Stderr(data) => errors.extend_from_slice(&data[..data.len().min(4096)]),
+                ExecOutput::Exit(0) => break,
+                ExecOutput::Exit(_) => bail!("the VM could not pack its files: {}", String::from_utf8_lossy(&errors).trim()),
+                ExecOutput::Failed(error) => bail!(error),
+            }
+        }
+        drop(input);
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            bail!("the files were refused: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        finish(self.git(place, &["rev-list", "--objects", "--quiet", "--stdin", "--not", "--all"]), ids.as_bytes())
+            .await
+            .context("the files are incomplete")?;
+        Ok(())
+    }
+
+    /// Fills the VM with the synchronized files if its project folder is empty. Returns whether it did.
+    pub async fn restore(&self, link: &Arc<Link>, place: &Place, snapshot: &Snapshot) -> Result<bool> {
+        let run = async |spec: ExecSpec, stdin: &[u8]| {
+            let answer = link.open(&place.session, spec.cwd("/work")).await?.collect(stdin, 1024 * 1024).await?;
+            anyhow::Ok(answer)
+        };
+        if run(ExecSpec::sh(IS_EMPTY, []), b"").await?.code != 0 {
+            return Ok(false);
+        }
+        let (mut ids, mut updates) = (String::new(), String::new());
+        for (id, name) in self.refs(place, "live").await? {
+            ids.push_str(&format!("{id}\n"));
+            if name != "refs/snapshot" {
+                updates.push_str(&format!("create {name} {id}\n"));
+            }
+        }
+        let mut child = self
+            .git(place, &["pack-objects", "-q", "--revs", "--stdout", "--delta-base-offset"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("git is not installed")?;
+        child.stdin.take().context("no stdin")?.write_all(ids.as_bytes()).await?;
+        let pack = child.stdout.take().context("no stdout")?.take(2 * MAX_PACK as u64);
+        let unpacked = link.open(&place.session, ExecSpec::sh(UNPACK, []).cwd("/work")).await?.collect(pack, 1024 * 1024).await?;
+        if unpacked.code != 0 || !child.wait().await?.success() {
+            bail!("the VM could not unpack the files: {}", String::from_utf8_lossy(&unpacked.stderr).trim());
+        }
+        let folder = String::from_utf8_lossy(&unpacked.stdout).trim().to_owned();
+        let spec = ExecSpec::sh(CHECK_OUT, [folder.as_str(), &snapshot.commit, &snapshot.head, &snapshot.branch]);
+        let done = run(spec, updates.as_bytes()).await?;
+        if done.code != 0 {
+            bail!("the VM could not restore the files: {}", String::from_utf8_lossy(&done.stderr).trim());
+        }
+        Ok(true)
+    }
+
+    /// Changes between two snapshots as a patch.
+    pub async fn diff(&self, place: &Place, from: &Snapshot, to: &Snapshot) -> Result<Vec<u8>> {
+        finish(self.git(place, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", &from.commit, &to.commit]), b"").await
+    }
 }
 
 #[cfg(test)]
@@ -93,10 +335,16 @@ mod tests {
     #[test]
     fn answers_of_the_vm_are_checked() {
         let id = "a".repeat(40);
-        let good = parse(&format!("commit {id}\nfiles 3\nskipped a b/\n")).unwrap();
-        assert_eq!(good, Recorded { commit: id.clone(), files: 3, skipped: vec!["a b/".into()] });
-        for bad in ["".into(), "commit --output=x\n".into(), format!("commit {id}\nfiles x\n"), format!("commit {id}\nother 1\n")]
-        {
+        let good = format!("commit {id}\nhead \nbranch main\nref {id} refs/heads/a/b\n");
+        assert_eq!(parse(&good).unwrap().refs, [(id.clone(), "refs/heads/a/b".into())]);
+        for bad in [
+            String::new(),
+            "commit --output=x\n".into(),
+            format!("commit {id}\nbranch --x\n"),
+            format!("commit {id}\nref {id} refs/robos/1/snapshot\n"),
+            format!("commit {id}\nref {id} refs/heads/a b\n"),
+            format!("commit {id}\nref --x refs/heads/a\n"),
+        ] {
             assert!(parse(&bad).is_err(), "{bad}");
         }
     }

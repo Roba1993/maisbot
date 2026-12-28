@@ -48,8 +48,9 @@ ROBOS_HUB_URL=ws://SERVER:8470/runner ROBOS_TOKEN=DEVICE_CODE cargo run --releas
 | `ROBOS_MAX_VMS` | VMs that may run at the same time | 4 |
 | `ROBOS_VM_CPUS`, `ROBOS_VM_MEMORY` | Size of each VM | 2, 2G |
 
-A new session goes to the connected device with the fewest sessions and stays there. **Its files exist
-only in its VM**; deleting the VM deletes them. The server reads them from the VM when needed.
+A new session goes to the connected device with the fewest sessions and stays there. Its files are in its
+VM; the server copies changes shortly after they happen, also in the middle of a task. If a VM is lost, the
+next message restores the files in a new one. Files that `.gitignore` excludes are not copied.
 
 ## Command line
 

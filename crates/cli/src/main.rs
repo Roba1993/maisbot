@@ -10,13 +10,17 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use robos_protocol::{
-    Agent, Entry, ExecRequest, ExecResult, ExecSpec, NewSession, Record, SessionInfo, TurnRequest, TurnStarted, decode, encode,
+    Agent, Created, Entry, ExecRequest, ExecResult, ExecSpec, NewProject, NewSession, ProjectInfo, Record, SessionInfo,
+    TurnRequest, TurnStarted, decode, encode,
 };
+use serde::{Serialize, de::DeserializeOwned};
 use serde_bytes::ByteBuf;
 
 const HELP: &str = "robos status
 robos sessions                                        list all sessions
-robos new <session> [device]                          choose the device for a new session
+robos projects                                        list all projects
+robos project <name>                                  create a project
+robos new <project> <session> [device]                create a session, if wanted on a certain device
 robos import <session> <folder>                       copy a folder into the session's VM
 robos turn <session> claude|codex [--model M] <text>  give the agent a task and watch it
 robos log <session> [--follow]                        show the stored history
@@ -25,7 +29,7 @@ robos diff <session>                                  show all changes since the
 robos exec <session> <command> [arguments]            run a command in the VM
 robos latency <session>                               measure hub to VM and back
 
-A task goes on if this program ends. Set ROBOS_HUB (for example http://server:8470) and
+Projects, sessions and devices are named by their id or name. A task goes on if this program ends. Set ROBOS_HUB (for example http://server:8470) and
 ROBOS_TOKEN (the device code).";
 
 struct Hub {
@@ -58,11 +62,48 @@ impl Hub {
         Ok(Box::new(reader))
     }
 
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        Ok(serde_json::from_reader(self.send(path, None)?)?)
+    }
+
+    fn create(&self, path: &str, request: &impl Serialize) -> Result<()> {
+        let answer = self.send(path, Some(("application/json", serde_json::to_vec(request)?)))?;
+        println!("{}", serde_json::from_reader::<_, Created>(answer)?.id);
+        Ok(())
+    }
+
+    fn session(&self, name: &str) -> Result<String> {
+        let all: Vec<SessionInfo> = self.get("/api/sessions")?;
+        find("session", name, all.into_iter().map(|s| (s.id, s.title)))
+    }
+
+    fn project(&self, name: &str) -> Result<String> {
+        let all: Vec<ProjectInfo> = self.get("/api/projects")?;
+        find("project", name, all.into_iter().map(|p| (p.id, p.name)))
+    }
+
+    fn device(&self, name: &str) -> Result<String> {
+        let status: serde_json::Value = self.get("/api/status")?;
+        let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+        let devices = status["devices"].as_array().cloned().unwrap_or_default();
+        find("connected device", name, devices.iter().map(|d| (text(&d["id"]), text(&d["name"]))))
+    }
+
     fn exec(&self, session: &str, spec: ExecSpec, stdin: Vec<u8>) -> Result<ExecResult> {
         let request = ExecRequest { session: session.into(), spec, stdin: ByteBuf::from(stdin) };
         let mut data = Vec::new();
         self.send("/api/exec", Some(("application/msgpack", encode(&request))))?.read_to_end(&mut data)?;
         decode(&data)
+    }
+}
+
+/// The id of the only thing with this id or name.
+fn find(kind: &str, wanted: &str, all: impl Iterator<Item = (String, String)>) -> Result<String> {
+    let mut found: Vec<String> = all.filter(|(id, name)| id == wanted || name == wanted).map(|(id, _)| id).collect();
+    match found.len() {
+        0 => bail!("there is no {kind} {wanted}"),
+        1 => Ok(found.remove(0)),
+        _ => bail!("several have this name, use an id: {}", found.join(" ")),
     }
 }
 
@@ -196,36 +237,46 @@ fn main() -> Result<()> {
             Ok(())
         }
         ["sessions"] => {
-            for info in serde_json::from_reader::<_, Vec<SessionInfo>>(hub.send("/api/sessions", None)?)? {
+            for info in hub.get::<Vec<SessionInfo>>("/api/sessions")? {
                 let state = if info.working { "working" } else { "idle" };
                 let saved = info.saved.map_or("no files".into(), |number| format!("state {number}"));
                 let device = info.device.as_deref().unwrap_or("no device");
-                println!("{}: {state}, {} tasks, {} waiting, {saved}, on {device}", info.session, info.turns, info.waiting);
+                println!("{}: {state}, {} tasks, {} waiting, {saved}, on {device}", info.title, info.turns, info.waiting);
             }
             Ok(())
         }
-        ["new", session, ref device @ ..] if device.len() < 2 => {
-            let request = NewSession { session: session.into(), device: device.first().map(|name| name.to_string()) };
-            hub.send("/api/sessions", Some(("application/json", serde_json::to_vec(&request)?))).map(drop)
+        ["projects"] => {
+            for project in hub.get::<Vec<ProjectInfo>>("/api/projects")? {
+                println!("{} {} ({:?})", project.id, project.name, project.role);
+            }
+            Ok(())
+        }
+        ["project", name] => hub.create("/api/projects", &NewProject { name: name.into() }),
+        ["new", project, title, ref device @ ..] if device.len() < 2 => {
+            let device = device.first().map(|name| hub.device(name)).transpose()?;
+            hub.create("/api/sessions", &NewSession { project: hub.project(project)?, title: title.into(), device })
         }
         ["import", session, folder] => {
-            hub.send(&format!("/api/import/{session}"), Some(("application/gzip", pack(Path::new(folder))?)))?;
+            hub.send(&format!("/api/import/{}", hub.session(session)?), Some(("application/gzip", pack(Path::new(folder))?)))?;
             Ok(())
         }
-        ["log", session] => log(&hub, session).map(drop),
+        ["log", session] => log(&hub, &hub.session(session)?).map(drop),
         ["log", session, "--follow"] => {
-            let last = log(&hub, session)?;
-            follow(&hub, session, last, |_| false).map(drop)
+            let last = log(&hub, &hub.session(session)?)?;
+            follow(&hub, &hub.session(session)?, last, |_| false).map(drop)
         }
-        ["stop", session] => hub.send(&format!("/api/stop/{session}"), Some(("application/json", Vec::new()))).map(drop),
-        ["turn", session, agent, ..] => turn(&hub, session, agent, &args[3..]),
+        ["stop", session] => {
+            hub.send(&format!("/api/stop/{}", hub.session(session)?), Some(("application/json", Vec::new()))).map(drop)
+        }
+        ["turn", session, agent, ..] => turn(&hub, &hub.session(session)?, agent, &args[3..]),
         ["diff", session] => {
-            std::io::copy(&mut hub.send(&format!("/api/diff/{session}"), None)?, &mut std::io::stdout())?;
+            std::io::copy(&mut hub.send(&format!("/api/diff/{}", hub.session(session)?), None)?, &mut std::io::stdout())?;
             Ok(())
         }
-        ["exec", session, _, ..] => show(hub.exec(session, ExecSpec::new(args[2..].to_vec()), Vec::new())?),
+        ["exec", session, _, ..] => show(hub.exec(&hub.session(session)?, ExecSpec::new(args[2..].to_vec()), Vec::new())?),
         ["latency", session] => {
-            let mut times: Vec<f64> = serde_json::from_reader(hub.send(&format!("/api/latency/{session}"), None)?)?;
+            let mut times: Vec<f64> =
+                serde_json::from_reader(hub.send(&format!("/api/latency/{}", hub.session(session)?), None)?)?;
             times.sort_by(f64::total_cmp);
             println!("{} calls: median {:.0} ms, slowest {:.0} ms", times.len(), times[times.len() / 2], times[times.len() - 1]);
             Ok(())

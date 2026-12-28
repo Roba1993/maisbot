@@ -754,6 +754,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "robos-protocol",
+ "serde",
  "serde_bytes",
  "serde_json",
  "ureq",

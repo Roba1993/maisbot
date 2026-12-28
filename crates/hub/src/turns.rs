@@ -48,7 +48,7 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
     if let Some(link) = link
         && *link.ready(&turn.session).lock().await
     {
-        record_files(&hub, &link, &turn.session, Some(turn.id)).await;
+        save(&hub, &link, &turn.session, Some(turn.id)).await;
     }
     hub.state.lock().unwrap().working.remove(&turn.session);
     if let Err(error) = start(&hub, &turn.session) {
@@ -56,11 +56,11 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
     }
 }
 
-/// Files that cannot be recorded are no reason to stop working, but the user must know.
-async fn record_files(hub: &Hub, link: &Arc<Link>, session: &str, turn: Option<i64>) {
-    if let Err(error) = hub.record_files(link, session, turn).await {
-        tracing::warn!(session, "files not recorded: {error:#}");
-        let text = format!("the state of the files could not be recorded: {error:#}");
+/// Files that cannot be stored are no reason to stop working, but the user must know.
+async fn save(hub: &Hub, link: &Arc<Link>, session: &str, turn: Option<i64>) {
+    if let Err(error) = hub.save_files(link, session, turn).await {
+        tracing::warn!(session, "files not stored: {error:#}");
+        let text = format!("the files could not be stored: {error:#}");
         hub.db.append(session, turn, &Entry::Note { text }).ok();
     }
 }
@@ -90,7 +90,7 @@ async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
     }
     let link = hub.machine(&turn.session, true).await?;
     // Changes without a state yet, for example of a turn that was cut off, get their own state.
-    record_files(hub, &link, &turn.session, None).await;
+    save(hub, &link, &turn.session, None).await;
     if hub.bridge.borrow().is_none() {
         record(Entry::Waiting { reason: "the agents are starting".into() })?;
     }
@@ -116,7 +116,14 @@ async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
     if bridge.send(ToBridge::Turn(message)).is_err() {
         return Ok(Entry::Interrupted);
     }
-    while let Some(event) = events.recv().await {
+    let follow = hub.follow_files(&link, &turn.session);
+    tokio::pin!(follow);
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            () = &mut follow => unreachable!("runs until it is dropped"),
+        };
+        let Some(event) = event else { break };
         match event {
             AgentEvent::Thread { id } => hub.db.set_thread(&turn.session, turn.agent, Some(&id))?,
             AgentEvent::ThreadLost => hub.db.set_thread(&turn.session, turn.agent, None)?,

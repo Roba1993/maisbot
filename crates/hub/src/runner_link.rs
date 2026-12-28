@@ -122,6 +122,11 @@ impl Exec {
         Input { to: self.link.to.clone(), stream: self.stream }
     }
 
+    /// Sends all input at once.
+    pub async fn feed(&self, stdin: impl AsyncRead + Unpin) -> Result<()> {
+        Self::feed_to(self.input(), stdin).await
+    }
+
     async fn feed_to(input: Input, mut stdin: impl AsyncRead + Unpin) -> Result<()> {
         let mut buffer = vec![0; CHUNK];
         loop {
