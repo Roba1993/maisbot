@@ -11,6 +11,11 @@ use tokio::{
 
 use crate::{Events, Settings, short};
 
+/// Claude's own message names a command of its terminal, which nobody sees here.
+fn is_no_login(text: &str) -> bool {
+    text.len() < 200 && text.contains("Please run /login")
+}
+
 /// Events that one line of Claude's output stands for.
 fn events(message: &Value) -> Vec<AgentEvent> {
     match message["type"].as_str() {
@@ -23,6 +28,8 @@ fn events(message: &Value) -> Vec<AgentEvent> {
             blocks
                 .iter()
                 .filter_map(|block| match block["type"].as_str()? {
+                    // The failure that follows says it better.
+                    "text" if block["text"].as_str().is_some_and(is_no_login) => None,
                     "text" => Some(AgentEvent::Text { text: block["text"].as_str()?.into() }),
                     "tool_use" => {
                         let input = &block["input"];
@@ -118,6 +125,7 @@ pub async fn turn(settings: &Settings, turn: &Turn, send: &Events) -> Result<()>
         for event in events(&message) {
             let last = matches!(event, AgentEvent::Done { .. } | AgentEvent::Failed { .. });
             match event {
+                AgentEvent::Failed { error } if is_no_login(&error) => send.fail(crate::no_login(turn.agent)),
                 AgentEvent::Failed { error } => send.fail(error),
                 event => send.send(event),
             }
@@ -142,6 +150,9 @@ mod tests {
             {"type": "text", "text": "Hi"}, {"type": "tool_use", "name": "mcp__vm__Bash", "input": {"command": "ls"}}]}});
         assert!(matches!(&events(&tool)[..], [AgentEvent::Text { text }, AgentEvent::Tool { name, detail }]
             if text == "Hi" && name == "Bash" && detail == "ls"));
+        let login = json!({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "Not logged in · Please run /login"}]}});
+        assert!(events(&login).is_empty());
         let failed = json!({"type": "result", "subtype": "success", "is_error": true, "result": "Not logged in"});
         assert!(matches!(&events(&failed)[..], [AgentEvent::Failed { error }] if error == "Not logged in"));
         let done =

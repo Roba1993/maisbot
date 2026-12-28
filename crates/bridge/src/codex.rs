@@ -248,6 +248,13 @@ impl Codex {
         self.tokens.lock().unwrap().insert(turn.token.clone());
         let _grant = Grant(self.tokens.clone(), turn.token.clone());
         let server = self.server().await?;
+        // Without a login Codex would repeat its request for a long time.
+        let state = server.request("account/read", json!({})).await?;
+        if state["account"].is_null() && state["requiresOpenaiAuth"] == true {
+            // Only a new process knows of a login made meanwhile.
+            *self.server.lock().await = None;
+            bail!(crate::no_login(turn.agent));
+        }
         // A chat keeps using the connection it knows under an id, so every turn needs a new one.
         let environment = format!("vm-{}", &turn.token[..16]);
         let add = json!({"environmentId": environment, "execServerUrl": self.endpoint, "authBearerToken": turn.token});

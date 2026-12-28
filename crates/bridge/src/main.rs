@@ -49,6 +49,11 @@ fn is_thread_lost(error: &str) -> bool {
     error.contains("No conversation found with session ID") || error.contains("no rollout found for thread")
 }
 
+fn no_login(agent: Agent) -> String {
+    let name = format!("{agent:?}");
+    format!("{name} is not logged in on the server; run there: docker compose exec robos robos-login {}", name.to_lowercase())
+}
+
 /// First line, at most 160 characters.
 fn short(text: &str) -> String {
     let mut lines = text.lines();
