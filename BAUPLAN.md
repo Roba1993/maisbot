@@ -65,7 +65,7 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht der Mac keinen offe
 
 - **Codex:** ein dauerhafter `codex app-server` für alle Sessions. Der Hub meldet jede VM mit `environment/add` an, Chats laufen über `thread/start` und `thread/resume`. In der VM läuft `codex exec-server`. Der lokale Ausführungsort bleibt abgeschaltet.
 - **Claude Code:** ein Prozess je aktiver Session, eigene Werkzeuge aus. Ersatz sind die MCP-Werkzeuge der Brücke: Befehl ausführen, Lesen, Schreiben, Ändern, dazu neu Suchen und Hintergrundbefehle. Fortsetzen über `--resume`.
-- **Projektregeln:** Codex liest `AGENTS.md` aus der VM, soweit Meilenstein 3 das bestätigt. Bei Claude liest robos `CLAUDE.md` aus der VM und gibt sie als Text mit. Hooks, Skills und MCP-Server aus dem Repo werden in Version 1 **nicht** ausgeführt, weil sie sonst neben deinen Logins laufen würden.
+- **Projektregeln:** Codex liest `AGENTS.md` aus der VM, soweit Meilenstein 6 das bestätigt. Bei Claude liest robos `CLAUDE.md` aus der VM und gibt sie als Text mit. Hooks, Skills und MCP-Server aus dem Repo werden in Version 1 **nicht** ausgeführt, weil sie sonst neben deinen Logins laufen würden.
 
 ## 4. Daten
 
@@ -128,7 +128,7 @@ robos ist über deine eigene Adresse aus dem Internet erreichbar, mit öffentlic
 - **Mac-App und Runner** bekommen keine Kopie deines Passkeys. Du bestätigst sie einmal im Browser, danach hat jedes Gerät einen eigenen Schlüssel, den du einzeln sperren kannst.
 - **Heikle Aktionen** verlangen den Passkey erneut: neues Gerät, neuer Passkey, geänderte KI-Logins. Später gilt das auch für Pushes.
 - **Bremse und Protokoll:** Fehlversuche werden gebremst. Jede Anmeldung steht mit Zeit, Gerät und Adresse im Protokoll.
-- **Prüfung vor der Freigabe:** Erst nach bestandenem Meilenstein 3 wird die Adresse öffentlich.
+- **Prüfung vor der Freigabe:** Erst nach bestandenem Meilenstein 7 wird die Adresse öffentlich.
 
 **Einstellungen am Reverse Proxy:** WebSocket-Header einschalten, HTTP auf HTTPS umleiten und HSTS aktivieren. robos hält die Verbindungen mit Lebenszeichen offen und vertraut Adressangaben nur vom Proxy. Der Container-Port selbst wird nicht im Router freigegeben.
 
@@ -181,13 +181,13 @@ Jeder Meilenstein endet mit etwas, das du selbst ausprobieren kannst. Die Reihen
 |---|---|---|
 | **1. Durchstich** | Der eine Container auf der Synology, Runner auf dem Mac, Eingabe noch über die Kommandozeile | Codex und Claude auf der Synology ändern Code in einer VM auf dem Mac. Verzögerung je Aufruf ist gemessen. |
 | **2. Verlauf und Neustart** | Datenbank, Ereignisse, Fortsetzen, Git-Stand nach jeder Antwort | Hub, Runner und VM werden mitten in der Arbeit beendet. Danach geht es ohne Verlust abgeschlossener Antworten weiter. |
-| **3. Schutz** | Passkey, Kopplung, Reverse Proxy, Netzregeln, Sitzungsschlüssel, Projektregeln | Tests belegen: Ohne Anmeldung ist nur die Anmeldeseite erreichbar. Ein Agent liest keine Logins. Eine VM erreicht weder Heimnetz noch andere VMs. |
-| **4. Oberfläche** | Projekte, Sessions und Chat auf Mac und im Browser | Du beginnst am Mac und machst im Browser weiter. |
-| **5. Code und Feedback** | Dateien, Diff zwischen Ständen, Zeilenkommentare | Ein Kommentar führt zu einer neuen Änderung, die du sofort siehst. |
-| **6. Ordner** | Einlesen, Übernehmen, Konflikte, Rückgängig | Eigene Änderungen im Ordner gehen in keinem Testfall verloren. |
-| **7. Alltag** | Grenzen, Warteschlange, Verbrauch, Fehlermeldungen, Sicherung, Autostart | Du arbeitest eine Woche damit an einem echten Projekt. |
+| **3. Oberfläche** | Projekte, Sessions und Chat auf Mac und im Browser | Du beginnst am Mac und machst im Browser weiter. |
+| **4. Code und Feedback** | Dateien, Diff zwischen Ständen, Zeilenkommentare | Ein Kommentar führt zu einer neuen Änderung, die du sofort siehst. |
+| **5. Ordner** | Einlesen, Übernehmen, Konflikte, Rückgängig | Eigene Änderungen im Ordner gehen in keinem Testfall verloren. |
+| **6. Alltag** | Grenzen, Warteschlange, Verbrauch, Fehlermeldungen, Sicherung, Autostart, Projektregeln | Du arbeitest eine Woche damit im Heimnetz an einem echten Projekt. |
+| **7. Schutz** | Passkey, Kopplung, Reverse Proxy, Netzregeln, Sitzungsschlüssel | Tests belegen: Ohne Anmeldung ist nur die Anmeldeseite erreichbar. Ein Agent liest keine Logins. Eine VM erreicht weder Heimnetz noch andere VMs. |
 
-Bis Meilenstein 3 fertig ist, läuft robos nur im Heimnetz, nur mit Testprojekten und mit einem einfachen Gerätecode als Übergangsschutz.
+Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein 7 fertig ist, läuft robos nur im Heimnetz und mit einem einfachen Gerätecode als Übergangsschutz. Bis Meilenstein 6 nur mit Testprojekten.
 
 **Stand Meilenstein 1 (2026-12-28):** Die ganze Kette läuft auf dem Mac, auch mit dem fertigen Container in einer Test-VM. Offen ist nur die Synology selbst: Start, beide Logins und die Verzögerung im Heimnetz. Anleitung: `deploy/README.md`.
 
@@ -203,7 +203,7 @@ Bis Meilenstein 3 fertig ist, läuft robos nur im Heimnetz, nur mit Testprojekte
 - Wird der Hub oder der Agentenbereich beendet, gilt die laufende Aufgabe als unterbrochen und wird nicht von selbst wiederholt. Wartende Nachrichten starten danach von selbst.
 - Fällt nur der Runner oder die VM kurz aus, arbeitet die KI nach bis zu 60 Sekunden Wartezeit weiter. Der gerade laufende Befehl schlägt fehl.
 - Nach jeder Aufgabe sichert der Hub alle Dateien samt Branches und Tags. Nicht gesichert werden Dateien aus `.gitignore` und Git-Repos innerhalb des Projekts, Letztere werden im Verlauf genannt.
-- Noch nicht umgesetzt: Projekte als eigene Ebene über den Sessions (kommt mit der Oberfläche), Aufräumen alter Stände, Grenze für gleichzeitige Agenten (Meilenstein 7).
+- Noch nicht umgesetzt: Projekte als eigene Ebene über den Sessions (kommt mit der Oberfläche), Aufräumen alter Stände, Grenze für gleichzeitige Agenten (Meilenstein 6).
 
 ## 11. Größte Risiken
 
@@ -211,11 +211,11 @@ Bis Meilenstein 3 fertig ist, läuft robos nur im Heimnetz, nur mit Testprojekte
 |---|---|---|
 | Netzwerk zwischen Synology und Mac macht Agenten langsam | Meilenstein 1 | Aufrufe bündeln, notfalls Agenten auf dem Mac ausführen |
 | CPU oder Kernel der DS716+ sind zu alt für Claude Code oder Codex | Meilenstein 1, auf nachgebildeter CPU ohne AVX bestanden, am Gerät offen | Container auf ein anderes Gerät legen |
-| Lücke in robos ist aus dem Internet angreifbar | Meilenstein 3, dann laufend | Wenig Fläche vor der Anmeldung, Updates, notfalls Zugang wieder auf VPN beschränken |
+| Lücke in robos ist aus dem Internet angreifbar | Meilenstein 7, dann laufend | Wenig Fläche vor der Anmeldung, Updates, notfalls Zugang wieder auf VPN beschränken |
 | microsandbox ist noch Beta | laufend | Austausch hinter der Schnittstelle `vm` |
 | Codex-Schnittstelle für VMs ist als experimentell markiert | bei jedem Update | Version festhalten, eigene Werkzeuge wie bei Claude |
-| Lange Claude-Sessions sind mit ersetzten Werkzeugen schlechter | Meilenstein 7 | Claude in der VM ausführen, mit eigenem Schutz für den Login |
-| Handy im Browser funktioniert nicht gut genug | nach Meilenstein 4 | Handy zunächst nur zum Lesen, App später |
+| Lange Claude-Sessions sind mit ersetzten Werkzeugen schlechter | Meilenstein 6 | Claude in der VM ausführen, mit eigenem Schutz für den Login |
+| Handy im Browser funktioniert nicht gut genug | nach Meilenstein 3 | Handy zunächst nur zum Lesen, App später |
 
 ## 12. Entschieden und noch offen
 
@@ -224,4 +224,4 @@ Bis Meilenstein 3 fertig ist, läuft robos nur im Heimnetz, nur mit Testprojekte
 **Noch offen:**
 
 1. **Synology:** Es ist eine DS716+ (Celeron N3150, kein AVX). Claude Code 2.1.352 und Codex 0.180.0 laufen auf einer nachgebildeten CPU ohne AVX. Offen ist der Test am Gerät selbst (Kernel, Tempo, Speicher). Notfalls läuft der Container woanders.
-2. **Adresse:** Unter welcher Domain soll robos laufen? Nötig ab Meilenstein 3.
+2. **Adresse:** Unter welcher Domain soll robos laufen? Nötig ab Meilenstein 7.

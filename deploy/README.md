@@ -1,6 +1,6 @@
 # robos auf der Synology
 
-Bis Meilenstein 3 nur im Heimnetz und nur mit Testprojekten: Die Verbindung ist noch unverschlüsselt.
+Bis Meilenstein 7 (Schutz) nur im Heimnetz, bis Meilenstein 6 nur mit Testprojekten: Die Verbindung ist noch unverschlüsselt.
 
 ## Container
 
