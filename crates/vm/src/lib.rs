@@ -107,6 +107,9 @@ impl VmRuntime for Microsandbox {
                     "create",
                     "--name",
                     &vm,
+                    // The long name would fill half of every prompt.
+                    "--hostname",
+                    "vm",
                     "--cpus",
                     &cpus,
                     "--memory",

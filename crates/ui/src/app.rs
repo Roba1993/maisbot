@@ -570,8 +570,10 @@ impl Robos {
         button.on_click(cx.listener(|this, _, window, cx| this.set_language(this.language.next(), window, cx)))
     }
 
-    fn more_button(&self, id: impl Into<ElementId>, kind: Kind, cx: &mut Context<Self>) -> Button {
-        let button = Button::new(id).small().ghost().icon(IconName::Ellipsis).tooltip(self.language.get("settings"));
+    fn more_button(&self, id: impl Into<ElementId>, name: &str, kind: Kind, cx: &mut Context<Self>) -> Button {
+        // With the name, because screen readers only have this text.
+        let hint = format!("{}: {name}", self.language.get("settings"));
+        let button = Button::new(id).small().ghost().icon(IconName::Ellipsis).tooltip(hint);
         button.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
     }
 
@@ -624,7 +626,7 @@ impl Robos {
                 this.project = Some(id.clone());
                 cx.notify();
             }));
-            let more = open.then(|| self.more_button(("project-more", ix), Kind::Project(project.id.clone()), cx));
+            let more = open.then(|| self.more_button(("project-more", ix), &project.name, Kind::Project(project.id.clone()), cx));
             rows.push(self.tree_row(button, Row::new(Some(icon), project.name.clone(), 8.), more, cx));
             if !open {
                 continue;
@@ -643,7 +645,7 @@ impl Robos {
                 let shown = self.chat.as_ref().is_some_and(|chat| chat.session == info.id);
                 let button = Button::new(("session", ix)).toggled(shown);
                 let button = button.on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)));
-                let more = shown.then(|| self.more_button(("session-more", ix), Kind::Session(info.id.clone()), cx));
+                let more = shown.then(|| self.more_button(("session-more", ix), &info.title, Kind::Session(info.id.clone()), cx));
                 let look = Row { selected: shown, ..Row::new(None, format!("{sign}{}", info.title), 28.) };
                 rows.push(self.tree_row(button, look, more, cx));
             }
