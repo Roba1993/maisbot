@@ -1,0 +1,378 @@
+//! Runs turns through one permanent `codex app-server`. Codex reaches the VM through a WebSocket on
+//! this machine, which the bridge connects to `codex-exec-server` in the VM.
+use std::{
+    collections::{HashMap, HashSet},
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::{SinkExt, StreamExt};
+use robos_protocol::{AgentEvent, ExecInput, ExecOutput, ExecSpec, REPO_DIR, Turn};
+use serde_bytes::ByteBuf;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    sync::{mpsc, oneshot},
+};
+use tokio_tungstenite::{
+    accept_hdr_async,
+    tungstenite::{
+        Message,
+        handshake::server::{ErrorResponse, Request, Response},
+    },
+};
+
+use crate::{Events, Settings, exec, short};
+
+type Shared<T> = Arc<Mutex<T>>;
+
+pub struct Codex {
+    settings: Settings,
+    server: tokio::sync::Mutex<Option<Arc<Server>>>,
+    endpoint: String,
+    /// Tokens of turns in progress; only these may open the endpoint.
+    tokens: Shared<HashSet<String>>,
+}
+
+struct Server {
+    to: mpsc::UnboundedSender<Value>,
+    next: AtomicU64,
+    routes: Shared<Routes>,
+    /// Chats this process already knows.
+    loaded: Mutex<HashSet<String>>,
+    _child: Child,
+}
+
+#[derive(Default)]
+struct Routes {
+    closed: bool,
+    answers: HashMap<u64, oneshot::Sender<Result<Value>>>,
+    threads: HashMap<String, mpsc::UnboundedSender<Value>>,
+}
+
+/// Only the VM exists for Codex; without this file it would also offer the server itself.
+const ENVIRONMENTS: &str = "include_local = false\n";
+
+/// Everything that reaches beyond the VM or into the user's account, such as connected apps.
+const OFF: [&str; 18] = [
+    "apps",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "computer_use",
+    "external_agent_memory_import",
+    "hooks",
+    "image_generation",
+    "in_app_browser",
+    "in_app_local_automation",
+    "multi_agent",
+    "pets",
+    "plugin_sharing",
+    "plugins",
+    "remote_plugin",
+    "skill_mcp_dependency_install",
+    "tool_suggest",
+    "workspace_dependencies",
+];
+
+impl Server {
+    async fn start(settings: &Settings) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&settings.codex_home)?;
+        std::fs::write(settings.codex_home.join("environments.toml"), ENVIRONMENTS)?;
+        let mut child = Command::new(&settings.codex)
+            .arg("app-server")
+            .args(OFF.iter().flat_map(|feature| ["--disable", feature]))
+            .args(["-c", "web_search=\"disabled\""])
+            .env("CODEX_HOME", &settings.codex_home)
+            .current_dir(&settings.work)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("Codex could not start")?;
+        let mut stdin = child.stdin.take().context("no stdin")?;
+        let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).lines();
+        let (to, mut outgoing) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            while let Some(message) = outgoing.recv().await {
+                if stdin.write_all(format!("{message}\n").as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let routes = Shared::<Routes>::default();
+        tokio::spawn({
+            let (routes, to) = (routes.clone(), to.downgrade());
+            async move {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let is_request = message["method"].is_string();
+                    if is_request && !message["id"].is_null() {
+                        // With approvals off nothing should ask; refuse instead of waiting forever.
+                        tracing::warn!(method = %message["method"], "refused a request of Codex");
+                        if let Some(to) = to.upgrade() {
+                            to.send(json!({"id": message["id"], "error": {"code": -32601, "message": "not supported"}})).ok();
+                        }
+                    } else if is_request {
+                        let mut routes = routes.lock().unwrap();
+                        let thread = message["params"]["threadId"].as_str().unwrap_or_default();
+                        if let Some(tx) = routes.threads.get(thread)
+                            && tx.send(message.clone()).is_err()
+                        {
+                            let thread = thread.to_owned();
+                            routes.threads.remove(&thread);
+                        }
+                    } else if let Some(tx) = message["id"].as_u64().and_then(|id| routes.lock().unwrap().answers.remove(&id)) {
+                        let answer = match message.get("error") {
+                            Some(error) => Err(anyhow!("Codex: {}", error["message"].as_str().unwrap_or("unknown error"))),
+                            None => Ok(message["result"].take()),
+                        };
+                        tx.send(answer).ok();
+                    }
+                }
+                // Dropping the senders wakes everyone who still waits.
+                *routes.lock().unwrap() = Routes { closed: true, ..Default::default() };
+            }
+        });
+        let server = Self { to, next: AtomicU64::new(1), routes, loaded: Default::default(), _child: child };
+        let client = json!({"name": "robos", "title": "robos", "version": env!("CARGO_PKG_VERSION")});
+        server.request("initialize", json!({"clientInfo": client, "capabilities": {"experimentalApi": true}})).await?;
+        server.to.send(json!({"method": "initialized", "params": {}})).ok();
+        Ok(Arc::new(server))
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut routes = self.routes.lock().unwrap();
+            if routes.closed {
+                bail!("Codex has stopped");
+            }
+            routes.answers.insert(id, tx);
+        }
+        self.to.send(json!({"id": id, "method": method, "params": params})).ok();
+        rx.await.context("Codex has stopped")?
+    }
+}
+
+/// Stops the turn in Codex if ours ends first.
+struct Running {
+    server: Arc<Server>,
+    thread: String,
+    turn: Option<String>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.server.routes.lock().unwrap().threads.remove(&self.thread);
+        if let Some(turn) = &self.turn {
+            let id = self.server.next.fetch_add(1, Ordering::Relaxed);
+            let params = json!({"threadId": self.thread, "turnId": turn});
+            self.server.to.send(json!({"id": id, "method": "turn/interrupt", "params": params})).ok();
+        }
+    }
+}
+
+struct Grant(Shared<HashSet<String>>, String);
+
+impl Drop for Grant {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+fn event(message: &Value) -> Option<AgentEvent> {
+    let item = &message["params"]["item"];
+    if message["method"] != "item/completed" {
+        return None;
+    }
+    Some(match item["type"].as_str()? {
+        "agentMessage" => AgentEvent::Text { text: item["text"].as_str()?.into() },
+        "commandExecution" => AgentEvent::Tool { name: "Bash".into(), detail: short(item["command"].as_str()?) },
+        "fileChange" => {
+            let paths: Vec<_> = item["changes"].as_array()?.iter().filter_map(|c| c["path"].as_str()).collect();
+            AgentEvent::Tool { name: "Edit".into(), detail: short(&paths.join(", ")) }
+        }
+        _ => return None,
+    })
+}
+
+impl Codex {
+    pub async fn new(settings: Settings) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("ws://{}", listener.local_addr()?);
+        let tokens = Shared::<HashSet<String>>::default();
+        tokio::spawn(accept(listener, settings.clone(), tokens.clone()));
+        Ok(Self { settings, server: Default::default(), endpoint, tokens })
+    }
+
+    async fn server(&self) -> Result<Arc<Server>> {
+        let mut current = self.server.lock().await;
+        if let Some(server) = current.as_ref().filter(|s| !s.routes.lock().unwrap().closed) {
+            return Ok(server.clone());
+        }
+        Ok(current.insert(Server::start(&self.settings).await?).clone())
+    }
+
+    pub async fn turn(&self, turn: &Turn, send: &Events) -> Result<()> {
+        self.tokens.lock().unwrap().insert(turn.token.clone());
+        let _grant = Grant(self.tokens.clone(), turn.token.clone());
+        let server = self.server().await?;
+        // A chat keeps using the connection it knows under an id, so every turn needs a new one.
+        let environment = format!("vm-{}", &turn.token[..16]);
+        let add = json!({"environmentId": environment, "execServerUrl": self.endpoint, "authBearerToken": turn.token});
+        server.request("environment/add", add).await?;
+
+        let places = json!([{"environmentId": environment, "cwd": REPO_DIR}]);
+        // The VM is the sandbox, so Codex needs none of its own.
+        let mut start = json!({"approvalPolicy": "never", "sandbox": "danger-full-access"});
+        if let Some(model) = &turn.model {
+            start["model"] = json!(model);
+        }
+        let thread = match &turn.thread {
+            Some(id) => {
+                if !server.loaded.lock().unwrap().contains(id) {
+                    start["threadId"] = json!(id);
+                    start["excludeTurns"] = json!(true);
+                    server.request("thread/resume", start).await?;
+                }
+                id.clone()
+            }
+            None => {
+                start["environments"] = places.clone();
+                let answer = server.request("thread/start", start).await?;
+                answer["thread"]["id"].as_str().context("Codex gave no chat id")?.to_owned()
+            }
+        };
+        server.loaded.lock().unwrap().insert(thread.clone());
+        send.send(AgentEvent::Thread { id: thread.clone() });
+
+        let (tx, mut messages) = mpsc::unbounded_channel();
+        server.routes.lock().unwrap().threads.insert(thread.clone(), tx);
+        let mut running = Running { server: server.clone(), thread: thread.clone(), turn: None };
+        let mut input = json!({"threadId": thread, "environments": places, "input": [{"type": "text", "text": turn.prompt}]});
+        if let Some(model) = &turn.model {
+            input["model"] = json!(model);
+        }
+        let answer = server.request("turn/start", input).await?;
+        running.turn = answer["turn"]["id"].as_str().map(Into::into);
+
+        let mut usage = String::new();
+        while let Some(message) = messages.recv().await {
+            if let Some(event) = event(&message) {
+                send.send(event);
+            }
+            let params = &message["params"];
+            match message["method"].as_str().unwrap_or_default() {
+                "thread/tokenUsage/updated" => {
+                    let last = &params["tokenUsage"]["total"];
+                    usage = format!("{} tokens in, {} out (whole chat)", last["inputTokens"], last["outputTokens"]);
+                }
+                "turn/completed" if params["turn"]["id"].as_str() == running.turn.as_deref() => {
+                    running.turn = None;
+                    let turn = &params["turn"];
+                    if turn["status"] != "completed" {
+                        let status = turn["status"].as_str().unwrap_or("failed");
+                        bail!("{}", turn["error"]["message"].as_str().unwrap_or(status));
+                    }
+                    send.send(AgentEvent::Done { usage });
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        bail!("Codex has stopped")
+    }
+}
+
+async fn accept(listener: TcpListener, settings: Settings, tokens: Shared<HashSet<String>>) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let (settings, tokens) = (settings.clone(), tokens.clone());
+        tokio::spawn(async move {
+            if let Err(error) = connect(stream, &settings, tokens).await {
+                tracing::warn!("Codex connection to the VM: {error:#}");
+            }
+        });
+    }
+}
+
+/// Connects one WebSocket of Codex to `codex-exec-server` in the VM: one message is one line.
+async fn connect(stream: TcpStream, settings: &Settings, tokens: Shared<HashSet<String>>) -> Result<()> {
+    let mut token = String::new();
+    #[allow(clippy::result_large_err, clippy::unnecessary_wraps)]
+    // The signature comes from tungstenite.
+    let check = |request: &Request, response: Response| {
+        let given = request.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        token = given.unwrap_or_default().to_owned();
+        Ok::<_, ErrorResponse>(response)
+    };
+    let (mut sink, mut source) = accept_hdr_async(stream, check).await?.split();
+    if !tokens.lock().unwrap().contains(&token) {
+        // Codex repeats a refused connection for 50 s, but takes this answer as final.
+        while let Some(message) = source.next().await {
+            let Ok(request) = serde_json::from_slice::<Value>(&message?.into_data()) else {
+                continue;
+            };
+            if !request["id"].is_null() {
+                let error = json!({"code": -32000, "message": "this turn is over"});
+                sink.send(Message::text(json!({"id": request["id"], "error": error}).to_string())).await?;
+                break;
+            }
+        }
+        return Ok(());
+    }
+    let (mut tx, mut rx) =
+        exec::open(&settings.socket, &token, ExecSpec::new(["codex-exec-server", "--listen", "stdio"])).await?;
+    let forward = async {
+        while let Some(message) = source.next().await {
+            let mut line = match message? {
+                Message::Text(text) => text.as_bytes().to_vec(),
+                Message::Binary(data) => data.to_vec(),
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            line.push(b'\n');
+            for chunk in line.chunks(robos_protocol::CHUNK) {
+                tx.send(&ExecInput::Data(ByteBuf::from(chunk))).await?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    let back = async {
+        let mut buffer = Vec::new();
+        while let Some(output) = rx.next().await? {
+            match output {
+                ExecOutput::Stdout(data) => {
+                    // Only the new part can hold line ends.
+                    let mut from = buffer.len();
+                    buffer.extend_from_slice(&data);
+                    while let Some(end) = buffer[from..].iter().position(|b| *b == b'\n').map(|p| p + from) {
+                        let line: Vec<u8> = buffer.drain(..=end).collect();
+                        from = 0;
+                        sink.send(Message::text(String::from_utf8_lossy(&line[..end]).into_owned())).await?;
+                    }
+                }
+                ExecOutput::Stderr(data) => {
+                    tracing::debug!("exec-server: {}", String::from_utf8_lossy(&data))
+                }
+                ExecOutput::Exit(code) => bail!("exec-server ended with code {code}"),
+                ExecOutput::Failed(error) => bail!(error),
+            }
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! { r = forward => r, r = back => r }
+}

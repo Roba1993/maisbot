@@ -1,0 +1,9 @@
+# Drives the native window: start, chat with umlauts, comment, narrow layout.
+wait 1500
+screenshot shots/n1-start.png
+click label:Nachricht
+type Grüße, bitte prüfe die Änderung
+key enter
+wait 2500
+screenshot shots/n2-chat.png
+find role:button

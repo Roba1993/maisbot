@@ -1,0 +1,272 @@
+diff --git a/pylib/argparse.py b/pylib/argparse.py
+index fd1c551..2a8b501 100644
+--- a/pylib/argparse.py
++++ b/pylib/argparse.py
+@@ -2500,7 +2500,7 @@ class ArgumentParser(_AttributeHolder, _ActionsContainer):
+         elif (not arg_strings and action.nargs == ZERO_OR_MORE and
+               not action.option_strings):
+             if action.default is not None:
+-                value = []
++                value = action.default
+                 self._check_value(action, value)
+             else:
+                 # since arg_strings is always [] at this point
+diff --git a/pylib/configparser.py b/pylib/configparser.py
+index c6ba882..ba3c25c 100644
+--- a/pylib/configparser.py
++++ b/pylib/configparser.py
+@@ -812,6 +812,15 @@ class RawConfigParser(MutableMapping):
+         return self._get_conv(section, option, self._convert_to_boolean,
+                               raw=raw, vars=vars, fallback=fallback, **kwargs)
+ 
++    def getlist(self, section, option, *, sep=',', raw=False, vars=None,
++                fallback=_UNSET, **kwargs):
++        """Return the value split at `sep`, with entries stripped and
++        empty entries dropped."""
++        def conv(value):
++            return [item.strip() for item in value.split(sep) if item.strip()]
++        return self._get_conv(section, option, conv, raw=raw, vars=vars,
++                              fallback=fallback, **kwargs)
++
+     def items(self, section=_UNSET, raw=False, vars=None):
+         """Return a list of (name, value) tuples for each option in a section.
+ 
+@@ -1145,7 +1154,7 @@ class RawConfigParser(MutableMapping):
+                 if value is not None:
+                     value = str(value)
+                 vardict[self.optionxform(key)] = value
+-        return _ChainMap(sectiondict, vardict, self._defaults)
++        return _ChainMap(vardict, sectiondict, self._defaults)
+ 
+     def _convert_to_boolean(self, value):
+         """Return a boolean value translating from other types if necessary.
+diff --git a/pylib/textwrap.py b/pylib/textwrap.py
+index b07e479..47b88ae 100644
+--- a/pylib/textwrap.py
++++ b/pylib/textwrap.py
+@@ -7,7 +7,8 @@
+ 
+ import re
+ 
+-__all__ = ['TextWrapper', 'wrap', 'fill', 'dedent', 'indent', 'shorten']
++__all__ = ['TextWrapper', 'wrap', 'fill', 'wrap_paragraphs', 'dedent', 'indent',
++           'shorten']
+ 
+ # Hardcode the recognized whitespace characters to the US-ASCII
+ # whitespace characters.  The main reason for doing this is that
+@@ -281,7 +282,7 @@ class TextWrapper:
+ 
+             # First chunk on line is whitespace -- drop it, unless this
+             # is the very beginning of the text (ie. no lines started yet).
+-            if self.drop_whitespace and chunks[-1].strip() == '':
++            if self.drop_whitespace and chunks[-1].strip() == '' and lines:
+                 del chunks[-1]
+ 
+             while chunks:
+@@ -395,6 +396,27 @@ def fill(text, width=70, **kwargs):
+     w = TextWrapper(width=width, **kwargs)
+     return w.fill(text)
+ 
++def wrap_paragraphs(text, width=70, **kwargs):
++    """Wrap each paragraph of text separately, returning a new string.
++
++    Paragraphs are separated by one or more blank (empty or
++    whitespace-only) lines.  Each paragraph is filled on its own as by
++    fill(), and the results are joined with exactly one blank line.
++    See TextWrapper class for available keyword args.
++    """
++    w = TextWrapper(width=width, **kwargs)
++    paragraphs = []
++    current = []
++    for line in text.splitlines():
++        if line.strip():
++            current.append(line)
++        elif current:
++            paragraphs.append(current)
++            current = []
++    if current:
++        paragraphs.append(current)
++    return "\n\n".join(w.fill("\n".join(p)) for p in paragraphs)
++
+ def shorten(text, width, **kwargs):
+     """Collapse and truncate the given text to fit in the given width.
+ 
+diff --git a/tests/test_fixes.py b/tests/test_fixes.py
+new file mode 100644
+index 0000000..077b8f8
+--- /dev/null
++++ b/tests/test_fixes.py
+@@ -0,0 +1,173 @@
++import unittest
++
++from pylib import argparse, configparser, textwrap
++
++
++class ConfigParserVarsTest(unittest.TestCase):
++    """Bug A: vars= must take priority over section and DEFAULT values."""
++
++    def setUp(self):
++        self.c = configparser.ConfigParser()
++        self.c.read_string("[DEFAULT]\nd = def\n[a]\nx = section\n")
++
++    def test_vars_override_section(self):
++        self.assertEqual(self.c.get("a", "x", vars={"x": "var"}), "var")
++
++    def test_vars_override_default(self):
++        self.assertEqual(self.c.get("a", "d", vars={"d": "var"}), "var")
++
++    def test_vars_override_with_converter(self):
++        c = configparser.ConfigParser()
++        c.read_string("[a]\nn = 1\n")
++        self.assertEqual(c.getint("a", "n", vars={"n": "5"}), 5)
++
++    def test_section_used_without_vars(self):
++        self.assertEqual(self.c.get("a", "x"), "section")
++        self.assertEqual(self.c.get("a", "x", vars={"other": "1"}), "section")
++
++
++class ConfigParserGetListTest(unittest.TestCase):
++    """Feature D: getlist()."""
++
++    def setUp(self):
++        self.c = configparser.ConfigParser()
++        self.c.read_string(
++            "[a]\n"
++            "x = one, two ,, three ,\n"
++            "y = a;b; ;c\n"
++            "e =\n"
++            "ref = %(x)s, four\n"
++        )
++
++    def test_basic(self):
++        self.assertEqual(self.c.getlist("a", "x"), ["one", "two", "three"])
++
++    def test_sep(self):
++        self.assertEqual(self.c.getlist("a", "y", sep=";"), ["a", "b", "c"])
++
++    def test_empty_value(self):
++        self.assertEqual(self.c.getlist("a", "e"), [])
++
++    def test_raw(self):
++        self.assertEqual(self.c.getlist("a", "ref", raw=True),
++                         ["%(x)s", "four"])
++        self.assertEqual(self.c.getlist("a", "ref"),
++                         ["one", "two", "three", "four"])
++
++    def test_vars(self):
++        self.assertEqual(self.c.getlist("a", "x", vars={"x": "p, q"}),
++                         ["p", "q"])
++
++    def test_fallback(self):
++        self.assertEqual(self.c.getlist("a", "missing", fallback=["z"]), ["z"])
++        self.assertEqual(self.c.getlist("nosect", "x", fallback=None), None)
++        with self.assertRaises(configparser.NoOptionError):
++            self.c.getlist("a", "missing")
++        with self.assertRaises(configparser.NoSectionError):
++            self.c.getlist("nosect", "x")
++
++    def test_raw_config_parser(self):
++        c = configparser.RawConfigParser()
++        c.read_string("[a]\nx = 1,2\n")
++        self.assertEqual(c.getlist("a", "x"), ["1", "2"])
++
++    def test_registered_converter(self):
++        self.assertIn("list", self.c.converters)
++
++    def test_section_proxy(self):
++        s = self.c["a"]
++        self.assertEqual(s.getlist("x"), ["one", "two", "three"])
++        self.assertEqual(s.getlist("y", sep=";"), ["a", "b", "c"])
++        self.assertEqual(s.getlist("ref", raw=True), ["%(x)s", "four"])
++        self.assertEqual(s.getlist("x", vars={"x": "p,q"}), ["p", "q"])
++
++    def test_section_proxy_fallback(self):
++        s = self.c["a"]
++        self.assertIsNone(s.getlist("missing"))
++        self.assertEqual(s.getlist("missing", ["d"]), ["d"])
++        self.assertEqual(s.getlist("missing", fallback=["d"]), ["d"])
++
++    def test_section_proxy_after_read(self):
++        self.c.read_string("[b]\nk = u, v\n")
++        self.assertEqual(self.c["b"].getlist("k"), ["u", "v"])
++
++
++class ArgparseZeroOrMoreDefaultTest(unittest.TestCase):
++    """Bug B: positional nargs='*' should use its default when missing."""
++
++    def test_default_used_when_missing(self):
++        p = argparse.ArgumentParser()
++        p.add_argument("files", nargs="*", default=["a.txt"])
++        self.assertEqual(p.parse_args([]).files, ["a.txt"])
++
++    def test_scalar_default(self):
++        p = argparse.ArgumentParser()
++        p.add_argument("x", nargs="*", default="dflt")
++        self.assertEqual(p.parse_args([]).x, "dflt")
++
++    def test_values_given(self):
++        p = argparse.ArgumentParser()
++        p.add_argument("files", nargs="*", default=["a.txt"])
++        self.assertEqual(p.parse_args(["b", "c"]).files, ["b", "c"])
++
++    def test_no_default_gives_empty_list(self):
++        p = argparse.ArgumentParser()
++        p.add_argument("files", nargs="*")
++        self.assertEqual(p.parse_args([]).files, [])
++
++
++class TextwrapIndentTest(unittest.TestCase):
++    """Bug C: leading whitespace of the text must be preserved."""
++
++    def test_leading_indent_kept(self):
++        self.assertEqual(textwrap.wrap("  hello world", 8),
++                         ["  hello", "world"])
++
++    def test_fill_leading_indent(self):
++        self.assertEqual(textwrap.fill("    abc def", 20), "    abc def")
++
++    def test_subsequent_lines_still_stripped(self):
++        self.assertEqual(textwrap.wrap("aa   bb", 3), ["aa", "bb"])
++
++    def test_drop_whitespace_false(self):
++        self.assertEqual(textwrap.wrap("  a", 10, drop_whitespace=False),
++                         ["  a"])
++
++
++class TextwrapParagraphsTest(unittest.TestCase):
++    """Feature E: wrap_paragraphs()."""
++
++    def test_exported(self):
++        self.assertIn("wrap_paragraphs", textwrap.__all__)
++
++    def test_single_paragraph(self):
++        self.assertEqual(textwrap.wrap_paragraphs("aa bb cc", 5),
++                         "aa bb\ncc")
++
++    def test_multiple_paragraphs(self):
++        text = "aa bb cc\n\n\n\ndd\nee ff\n  \t \ngg"
++        self.assertEqual(textwrap.wrap_paragraphs(text, 5),
++                         "aa bb\ncc\n\ndd ee\nff\n\ngg")
++
++    def test_leading_and_trailing_blank_lines(self):
++        self.assertEqual(textwrap.wrap_paragraphs("\n\naa\n\nbb\n\n\n"),
++                         "aa\n\nbb")
++
++    def test_empty(self):
++        self.assertEqual(textwrap.wrap_paragraphs(""), "")
++        self.assertEqual(textwrap.wrap_paragraphs("\n \n"), "")
++
++    def test_default_width(self):
++        text = " ".join(["word"] * 30)
++        self.assertEqual(textwrap.wrap_paragraphs(text),
++                         textwrap.fill(text))
++
++    def test_kwargs(self):
++        self.assertEqual(
++            textwrap.wrap_paragraphs("aa bb\n\ncc dd", 20,
++                                     initial_indent="> "),
++            "> aa bb\n\n> cc dd")
++
++
++if __name__ == "__main__":
++    unittest.main()

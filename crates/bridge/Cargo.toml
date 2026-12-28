@@ -1,0 +1,21 @@
+[package]
+name = "robos-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+robos-protocol.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite = "0.28"
+tracing.workspace = true
+tracing-subscriber.workspace = true

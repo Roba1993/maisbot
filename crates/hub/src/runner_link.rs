@@ -1,0 +1,207 @@
+//! The hub's side of a connected runner.
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+
+use anyhow::{Context, Result, bail};
+use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FromRunner, ToRunner};
+use serde_bytes::ByteBuf;
+use tokio::sync::{mpsc, oneshot};
+
+/// Unread output of one command, in messages of up to 32 KiB.
+const OUTPUT_QUEUE: usize = 1024;
+
+pub struct Link {
+    pub device: String,
+    to: mpsc::Sender<ToRunner>,
+    next: AtomicU32,
+    waiting: Mutex<Waiting>,
+}
+
+#[derive(Default)]
+struct Waiting {
+    closed: bool,
+    vms: HashMap<u32, oneshot::Sender<Option<String>>>,
+    streams: HashMap<u32, mpsc::Sender<ExecOutput>>,
+}
+
+impl Link {
+    pub fn new(device: String, to: mpsc::Sender<ToRunner>) -> Arc<Self> {
+        Arc::new(Self { device, to, next: AtomicU32::new(1), waiting: Default::default() })
+    }
+
+    pub async fn ensure_vm(&self, session: &str) -> Result<()> {
+        let request = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut waiting = self.waiting.lock().unwrap();
+            if waiting.closed {
+                bail!("the runner is gone");
+            }
+            waiting.vms.insert(request, tx);
+        }
+        self.to.send(ToRunner::EnsureVm { request, session: session.into() }).await.context("the runner is gone")?;
+        match rx.await.context("the runner is gone")? {
+            Some(error) => bail!("VM could not start: {error}"),
+            None => Ok(()),
+        }
+    }
+
+    pub async fn open(self: &Arc<Self>, session: &str, spec: ExecSpec) -> Result<Exec> {
+        let stream = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, output) = mpsc::channel(OUTPUT_QUEUE);
+        {
+            let mut waiting = self.waiting.lock().unwrap();
+            if waiting.closed {
+                bail!("the runner is gone");
+            }
+            waiting.streams.insert(stream, tx);
+        }
+        let exec = Exec { link: self.clone(), stream, output };
+        self.to.send(ToRunner::Open { stream, session: session.into(), spec }).await.context("the runner is gone")?;
+        Ok(exec)
+    }
+
+    /// Handles one message of the runner. Never waits, so one command cannot block the others.
+    pub fn receive(&self, message: FromRunner) {
+        let mut waiting = self.waiting.lock().unwrap();
+        match message {
+            FromRunner::Hello { .. } => {}
+            FromRunner::VmReady { request, error } => {
+                if let Some(tx) = waiting.vms.remove(&request) {
+                    tx.send(error).ok();
+                }
+            }
+            FromRunner::Output { stream, output } => {
+                let last = matches!(output, ExecOutput::Exit(_) | ExecOutput::Failed(_));
+                let full = waiting.streams.get(&stream).is_some_and(|tx| tx.try_send(output).is_err());
+                // A reader that cannot keep up loses the command instead of filling the memory.
+                if last || full {
+                    waiting.streams.remove(&stream);
+                }
+            }
+        }
+    }
+
+    /// Ends everything that still waits for this runner.
+    pub fn close(&self) {
+        *self.waiting.lock().unwrap() = Waiting { closed: true, ..Default::default() };
+    }
+}
+
+/// A running command. Dropping it ends the command.
+pub struct Exec {
+    link: Arc<Link>,
+    stream: u32,
+    output: mpsc::Receiver<ExecOutput>,
+}
+
+impl Exec {
+    /// The next output; always ends with `Exit` or `Failed`.
+    pub async fn next(&mut self) -> ExecOutput {
+        self.output.recv().await.unwrap_or_else(|| ExecOutput::Failed("connection to the command was lost".into()))
+    }
+
+    pub fn input(&self) -> Input {
+        Input { to: self.link.to.clone(), stream: self.stream }
+    }
+
+    /// Feeds `stdin`, then collects at most `limit` bytes of output.
+    pub async fn collect(mut self, stdin: Vec<u8>, limit: usize) -> Result<ExecResult> {
+        let input = self.input();
+        let feed = async {
+            for chunk in stdin.chunks(CHUNK) {
+                input.send(ExecInput::Data(ByteBuf::from(chunk))).await?;
+            }
+            input.send(ExecInput::End).await?;
+            // Only the output side decides when the command is over.
+            std::future::pending::<Result<()>>().await
+        };
+        let read = async {
+            let mut result = ExecResult::default();
+            loop {
+                match self.next().await {
+                    ExecOutput::Stdout(data) => result.stdout.extend_from_slice(&data),
+                    ExecOutput::Stderr(data) => result.stderr.extend_from_slice(&data),
+                    ExecOutput::Exit(code) => {
+                        result.code = code;
+                        return Ok(result);
+                    }
+                    ExecOutput::Failed(error) => bail!(error),
+                }
+                if result.stdout.len() + result.stderr.len() > limit {
+                    bail!("the command printed more than {limit} bytes");
+                }
+            }
+        };
+        tokio::select! {
+            result = read => result,
+            result = feed => result.map(|()| ExecResult::default()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Input {
+    to: mpsc::Sender<ToRunner>,
+    stream: u32,
+}
+
+impl Input {
+    pub async fn send(&self, input: ExecInput) -> Result<()> {
+        self.to.send(ToRunner::Input { stream: self.stream, input }).await.context("the runner is gone")
+    }
+}
+
+impl Drop for Exec {
+    fn drop(&mut self) {
+        self.link.waiting.lock().unwrap().streams.remove(&self.stream);
+        let (to, stream) = (self.link.to.clone(), self.stream);
+        tokio::spawn(async move { to.send(ToRunner::Kill { stream }).await.ok() });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_lost_runner_fails_open_commands() {
+        let (to, _keep) = mpsc::channel(8);
+        let link = Link::new("test".into(), to);
+        let mut exec = link.open("a", ExecSpec::new(["true"])).await.unwrap();
+        link.close();
+        assert!(matches!(exec.next().await, ExecOutput::Failed(_)));
+        assert!(link.open("a", ExecSpec::new(["true"])).await.is_err());
+        assert!(link.ensure_vm("a").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_command_kills_it() {
+        let (to, mut sent) = mpsc::channel(8);
+        let link = Link::new("test".into(), to);
+        let exec = link.open("a", ExecSpec::new(["true"])).await.unwrap();
+        let stream = exec.stream;
+        drop(exec);
+        assert!(matches!(sent.recv().await, Some(ToRunner::Open { .. })));
+        assert!(matches!(sent.recv().await, Some(ToRunner::Kill { stream: s }) if s == stream));
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_output_ends_the_command() {
+        let (to, _keep) = mpsc::channel(8);
+        let link = Link::new("test".into(), to);
+        let mut exec = link.open("a", ExecSpec::new(["yes"])).await.unwrap();
+        for _ in 0..OUTPUT_QUEUE + 5 {
+            link.receive(FromRunner::Output { stream: exec.stream, output: ExecOutput::Stdout(ByteBuf::new()) });
+        }
+        for _ in 0..OUTPUT_QUEUE {
+            assert!(matches!(exec.next().await, ExecOutput::Stdout(_)));
+        }
+        assert!(matches!(exec.next().await, ExecOutput::Failed(_)));
+    }
+}

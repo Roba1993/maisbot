@@ -1,0 +1,23 @@
+[package]
+name = "robos-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+futures-util.workspace = true
+rand.workspace = true
+robos-protocol.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+subtle = "2"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,129 @@
+//! Runs a turn with Claude Code. Its own tools are off; it only gets the VM tools.
+use std::process::Stdio;
+
+use anyhow::{Context, Result, bail};
+use robos_protocol::{AgentEvent, REPO_DIR, Turn};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+use crate::{Events, Settings, short};
+
+/// Events that one line of Claude's output stands for.
+fn events(message: &Value) -> Vec<AgentEvent> {
+    match message["type"].as_str() {
+        Some("system") if message["subtype"] == "init" => {
+            message["session_id"].as_str().map(|id| AgentEvent::Thread { id: id.into() }).into_iter().collect()
+        }
+        // Messages of sub-agents carry a parent id and are not part of the answer.
+        Some("assistant") if message["parent_tool_use_id"].is_null() => {
+            let blocks = message["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+            blocks
+                .iter()
+                .filter_map(|block| match block["type"].as_str()? {
+                    "text" => Some(AgentEvent::Text { text: block["text"].as_str()?.into() }),
+                    "tool_use" => {
+                        let input = &block["input"];
+                        let detail = input["command"].as_str().or(input["file_path"].as_str()).unwrap_or_default();
+                        let name = block["name"].as_str()?.trim_start_matches("mcp__vm__");
+                        Some(AgentEvent::Tool { name: name.into(), detail: short(detail) })
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        Some("result") => {
+            let text = message["result"].as_str().unwrap_or_default();
+            vec![if message["is_error"] == true || message["subtype"] != "success" {
+                let kind = message["subtype"].as_str().unwrap_or("error");
+                AgentEvent::Failed { error: if text.is_empty() { kind.into() } else { text.into() } }
+            } else {
+                let usage = &message["usage"];
+                let count = |name: &str| usage[name].as_u64().unwrap_or(0);
+                let input = count("input_tokens") + count("cache_read_input_tokens") + count("cache_creation_input_tokens");
+                AgentEvent::Done { usage: format!("{input} tokens in, {} out", count("output_tokens")) }
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub async fn turn(settings: &Settings, turn: &Turn, send: &Events) -> Result<()> {
+    let mcp = json!({"mcpServers": {"vm": {
+        "command": std::env::current_exe()?, "args": ["tools"],
+        // Claude fills these in from its environment, so the token is not visible in the process list.
+        "env": {"ROBOS_SOCKET": "${ROBOS_SOCKET}", "ROBOS_EXEC_TOKEN": "${ROBOS_EXEC_TOKEN}"},
+    }}});
+    let hint = format!(
+        "The project is in {REPO_DIR} on a separate machine. You reach it only through the mcp__vm tools; \
+         their paths and commands refer to that machine."
+    );
+    let mut command = Command::new(&settings.claude);
+    command
+        .args(["-p", "--tools", "", "--allowedTools", "mcp__vm", "--setting-sources", "", "--strict-mcp-config"])
+        .args(["--mcp-config", &mcp.to_string(), "--append-system-prompt", &hint])
+        .args(["--output-format", "stream-json", "--verbose"])
+        .env("ROBOS_SOCKET", &settings.socket)
+        .env("ROBOS_EXEC_TOKEN", &turn.token)
+        .env("DISABLE_AUTOUPDATER", "1")
+        .current_dir(&settings.work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(model) = &turn.model {
+        command.args(["--model", model]);
+    }
+    if let Some(thread) = &turn.thread {
+        command.args(["--resume", thread]);
+    }
+    let mut child = command.spawn().context("Claude Code could not start")?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let prompt = turn.prompt.clone();
+    tokio::spawn(async move { stdin.write_all(prompt.as_bytes()).await });
+    let mut stderr = child.stderr.take().context("no stderr")?.take(16 * 1024);
+    let errors = tokio::spawn(async move {
+        let mut text = Vec::new();
+        stderr.read_to_end(&mut text).await.ok();
+        // Keep reading, so a full pipe cannot stop Claude.
+        tokio::io::copy(&mut stderr.into_inner(), &mut tokio::io::sink()).await.ok();
+        String::from_utf8_lossy(&text).trim().to_string()
+    });
+    let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).lines();
+    while let Some(line) = lines.next_line().await? {
+        let Ok(message) = serde_json::from_str(&line) else {
+            continue;
+        };
+        for event in events(&message) {
+            let last = matches!(event, AgentEvent::Done { .. } | AgentEvent::Failed { .. });
+            send.send(event);
+            if last {
+                // Give Claude a moment to store the chat before `child` is dropped.
+                tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await.ok();
+                return Ok(());
+            }
+        }
+    }
+    let status = child.wait().await?;
+    bail!("Claude Code ended early ({status}): {}", errors.await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_claude_messages() {
+        let tool = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+            {"type": "text", "text": "Hi"}, {"type": "tool_use", "name": "mcp__vm__Bash", "input": {"command": "ls"}}]}});
+        assert!(matches!(&events(&tool)[..], [AgentEvent::Text { text }, AgentEvent::Tool { name, detail }]
+            if text == "Hi" && name == "Bash" && detail == "ls"));
+        let failed = json!({"type": "result", "subtype": "success", "is_error": true, "result": "Not logged in"});
+        assert!(matches!(&events(&failed)[..], [AgentEvent::Failed { error }] if error == "Not logged in"));
+        let done =
+            json!({"type": "result", "subtype": "success", "is_error": false, "usage": {"input_tokens": 2, "output_tokens": 3}});
+        assert!(matches!(&events(&done)[..], [AgentEvent::Done { .. }]));
+    }
+}

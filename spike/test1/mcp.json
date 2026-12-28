@@ -1,0 +1,1 @@
+{"mcpServers": {"vm": {"command": "python3", "args": ["/Users/roba/Code/robos/spike/test1/vm_tools.py", "robos-t1-claude", "/Users/roba/Code/robos/spike/test1/results/claude-vm-tools.jsonl"]}}}
