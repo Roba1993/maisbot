@@ -28,7 +28,7 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::{Events, Settings, exec, short};
+use crate::{Events, Settings, TOOL_TIMEOUT, exec, short};
 
 type Shared<T> = Arc<Mutex<T>>;
 
@@ -44,8 +44,8 @@ struct Server {
     to: mpsc::UnboundedSender<Value>,
     next: AtomicU64,
     routes: Shared<Routes>,
-    /// Chats this process already knows.
-    loaded: Mutex<HashSet<String>>,
+    /// Chats this process already knows, with the version of the hub's tools they were loaded with.
+    loaded: Mutex<HashMap<String, Option<String>>>,
     _child: Child,
 }
 
@@ -203,6 +203,10 @@ fn event(message: &Value) -> Option<AgentEvent> {
             let paths: Vec<_> = item["changes"].as_array()?.iter().filter_map(|c| c["path"].as_str()).collect();
             AgentEvent::Tool { name: "Edit".into(), detail: short(&paths.join(", ")) }
         }
+        "mcpToolCall" => {
+            let detail = if item["arguments"].is_null() { String::new() } else { item["arguments"].to_string() };
+            AgentEvent::Tool { name: item["tool"].as_str()?.into(), detail: short(&detail) }
+        }
         _ => return None,
     })
 }
@@ -244,10 +248,19 @@ impl Codex {
         Ok(current.insert(Server::start(&self.settings).await?).clone())
     }
 
-    pub async fn turn(&self, turn: &Turn, send: &Events) -> Result<()> {
+    pub async fn turn(&self, turn: &Turn, offered: Option<(&str, &str)>, send: &Events) -> Result<()> {
         self.tokens.lock().unwrap().insert(turn.token.clone());
         let _grant = Grant(self.tokens.clone(), turn.token.clone());
-        let server = self.server().await?;
+        let mut server = self.server().await?;
+        let outdated = turn
+            .thread
+            .as_ref()
+            .is_some_and(|thread| server.loaded.lock().unwrap().get(thread).is_some_and(|tools| *tools != turn.tools));
+        if outdated {
+            // Codex fixes the tools of a chat when it loads it. Other turns keep the old process until they end.
+            *self.server.lock().await = None;
+            server = self.server().await?;
+        }
         // Without a login Codex would repeat its request for a long time.
         let state = server.request("account/read", json!({})).await?;
         if state["account"].is_null() && state["requiresOpenaiAuth"] == true {
@@ -269,12 +282,18 @@ impl Codex {
         hint.extend(turn.rules.as_deref());
         let mut start =
             json!({"approvalPolicy": "never", "sandbox": "danger-full-access", "developerInstructions": hint.join("\n\n")});
+        if let Some((address, key)) = offered {
+            // The hub asks the user itself.
+            let hub = json!({"url": address, "http_headers": {"Authorization": format!("Bearer {key}")},
+                "tool_timeout_sec": TOOL_TIMEOUT.as_secs(), "default_tools_approval_mode": "approve"});
+            start["config"] = json!({"mcp_servers": {"hub": hub}});
+        }
         if let Some(model) = &turn.model {
             start["model"] = json!(model);
         }
         let thread = match &turn.thread {
             Some(id) => {
-                if !server.loaded.lock().unwrap().contains(id) {
+                if !server.loaded.lock().unwrap().contains_key(id) {
                     start["threadId"] = json!(id);
                     start["excludeTurns"] = json!(true);
                     server.request("thread/resume", start).await?;
@@ -287,7 +306,7 @@ impl Codex {
                 answer["thread"]["id"].as_str().context("Codex gave no chat id")?.to_owned()
             }
         };
-        server.loaded.lock().unwrap().insert(thread.clone());
+        server.loaded.lock().unwrap().insert(thread.clone(), turn.tools.clone());
         send.send(AgentEvent::Thread { id: thread.clone() });
 
         let (tx, mut messages) = mpsc::unbounded_channel();

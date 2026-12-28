@@ -80,6 +80,16 @@ pub enum Entry {
     Note {
         text: String,
     },
+    /// A tool of a connector waits for the user's answer.
+    Ask {
+        id: String,
+        tool: String,
+        detail: String,
+    },
+    Answered {
+        id: String,
+        allowed: bool,
+    },
     Done {
         usage: Usage,
     },
@@ -136,6 +146,8 @@ pub struct SessionInfo {
     pub device: Option<String>,
     pub waiting: i64,
     pub working: bool,
+    /// Whether the agent waits for the user's permission.
+    pub asks: bool,
     pub turns: i64,
     /// Whether the last turn failed or was cut off.
     pub failed: bool,
@@ -267,6 +279,57 @@ pub const LOGIN_NEEDED: &str = "log in first";
 /// The answer to a call that needs a passkey right before it.
 pub const PROOF_NEEDED: &str = "confirm this with your passkey";
 
+/// Where the tools of a connector come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectorTarget {
+    /// Address of an MCP server that the hub talks to.
+    Http(String),
+    /// Command that starts an MCP server in the VM of the session.
+    Command(String),
+}
+
+/// When the user is asked before a tool of a connector runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AskWhen {
+    Always,
+    /// Unless the server says that the tool only reads.
+    Changes,
+    Never,
+}
+
+/// Tools for agents beyond the VM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Connector {
+    /// Empty for a new one.
+    pub id: String,
+    pub name: String,
+    /// Nothing means all projects of the user.
+    pub project: Option<String>,
+    pub target: ConnectorTarget,
+    pub ask: AskWhen,
+    pub enabled: bool,
+    /// Whether the hub has a secret for it. The secret itself never leaves the hub.
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolInfo {
+    pub name: String,
+    pub description: String,
+    /// Whether the user is asked before it runs.
+    pub asks: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Permission {
+    Once,
+    /// For this tool until the session ends or the hub restarts.
+    Session,
+    No,
+}
+
 /// Everything that the side bar shows.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overview {
@@ -282,7 +345,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -402,6 +465,25 @@ pub enum Call {
     File {
         session: String,
         path: String,
+    },
+    /// Answers an `Entry::Ask`.
+    Permit {
+        session: String,
+        id: String,
+        permission: Permission,
+    },
+    Connectors,
+    /// `secret` replaces the stored one; an empty text removes it.
+    SaveConnector {
+        connector: Connector,
+        secret: Option<String>,
+    },
+    DeleteConnector {
+        id: String,
+    },
+    /// Connects and lists the tools. Only for servers that the hub talks to itself.
+    TestConnector {
+        id: String,
     },
 }
 
@@ -533,6 +615,8 @@ pub enum Reply {
     Access(Access),
     Pair(PairInfo),
     Recovery(Vec<String>),
+    Connectors(Vec<Connector>),
+    Tools(Vec<ToolInfo>),
     /// Port of the hub and path that open the preview.
     Preview {
         port: u16,

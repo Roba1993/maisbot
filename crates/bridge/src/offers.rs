@@ -1,0 +1,121 @@
+//! MCP server (HTTP on this machine) that gives both agents the tools that the hub offers from connectors.
+//! Codex must not start programs outside the VM, so this cannot be a program of its own.
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use robos_protocol::{Local, LocalHello, ToolResult, ToolSpec, Turn};
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, UnixStream};
+
+use crate::Settings;
+
+const BODY: usize = 3 * 1024 * 1024;
+
+type Shared<T> = Arc<Mutex<T>>;
+
+#[derive(Clone)]
+pub struct Offers {
+    pub address: String,
+    socket: PathBuf,
+    /// The key of every chat, which Codex keeps for many turns.
+    keys: Shared<HashMap<String, String>>,
+    /// The token of the running turn by key.
+    turns: Shared<HashMap<String, String>>,
+}
+
+/// Lets a chat use the tools as long as its turn runs.
+pub struct Access {
+    turns: Shared<HashMap<String, String>>,
+    pub key: String,
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        self.turns.lock().unwrap().remove(&self.key);
+    }
+}
+
+impl Offers {
+    pub async fn new(settings: &Settings) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = format!("http://{}/mcp", listener.local_addr()?);
+        let offers = Self { address, socket: settings.socket.clone(), keys: Default::default(), turns: Default::default() };
+        // Without an answer to GET the agents know that there are no messages on our own.
+        let app = Router::new().route("/mcp", post(answer)).layer(DefaultBodyLimit::max(BODY)).with_state(offers.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Ok(offers)
+    }
+
+    /// Nothing if the hub offers no tools for this turn.
+    pub fn open(&self, turn: &Turn) -> Option<Access> {
+        turn.tools.as_ref()?;
+        let chat = format!("{} {:?}", turn.session, turn.agent);
+        let new = || rand::random::<[u8; 32]>().iter().map(|byte| format!("{byte:02x}")).collect();
+        let key = self.keys.lock().unwrap().entry(chat).or_insert_with(new).clone();
+        self.turns.lock().unwrap().insert(key.clone(), turn.token.clone());
+        Some(Access { turns: self.turns.clone(), key })
+    }
+}
+
+async fn request<T: serde::de::DeserializeOwned>(socket: &Path, hello: LocalHello) -> Result<T> {
+    let stream = UnixStream::connect(socket).await.context("the hub is not reachable")?;
+    let (mut tx, mut rx) = Local::new(stream).split();
+    tx.send(&hello).await?;
+    rx.next().await?.context("this turn is over")
+}
+
+async fn tools(socket: &Path, token: String) -> Result<Value> {
+    let tools: Vec<ToolSpec> = request(socket, LocalHello::Tools { token }).await?;
+    let tool = |tool: ToolSpec| {
+        let schema: Value = serde_json::from_str(&tool.schema).unwrap_or(json!({"type": "object"}));
+        json!({"name": tool.name, "description": tool.description, "inputSchema": schema})
+    };
+    Ok(json!({"tools": tools.into_iter().map(tool).collect::<Vec<_>>()}))
+}
+
+async fn call(socket: &Path, token: String, params: &Value) -> Result<Value> {
+    let name = params["name"].as_str().context("name is missing")?.to_owned();
+    let arguments = if params["arguments"].is_null() { "{}".into() } else { params["arguments"].to_string() };
+    let result: ToolResult = request(socket, LocalHello::CallTool { token, name, arguments }).await?;
+    Ok(json!({"content": serde_json::from_str::<Value>(&result.content)?, "isError": result.failed}))
+}
+
+async fn answer(State(offers): State<Offers>, headers: HeaderMap, Json(message): Json<Value>) -> Response {
+    let key = headers.get("authorization").and_then(|value| value.to_str().ok()).and_then(|value| value.strip_prefix("Bearer "));
+    let token = key.and_then(|key| offers.turns.lock().unwrap().get(key).cloned());
+    let Some(token) = token else { return StatusCode::UNAUTHORIZED.into_response() };
+    if message["id"].is_null() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let params = &message["params"];
+    let result = match message["method"].as_str().unwrap_or_default() {
+        "initialize" => Some(json!({"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
+            "serverInfo": {"name": "robos", "version": env!("CARGO_PKG_VERSION")}})),
+        "ping" => Some(json!({})),
+        "tools/list" => Some(tools(&offers.socket, token).await.unwrap_or(json!({"tools": []}))),
+        // Every failure goes back to the model, so it can react.
+        "tools/call" => Some(
+            call(&offers.socket, token, params)
+                .await
+                .unwrap_or_else(|error| json!({"content": [{"type": "text", "text": format!("{error:#}")}], "isError": true})),
+        ),
+        _ => None,
+    };
+    let mut answer = json!({"jsonrpc": "2.0", "id": message["id"]});
+    match result {
+        Some(result) => answer["result"] = result,
+        None => answer["error"] = json!({"code": -32601, "message": "unknown method"}),
+    }
+    Json(answer).into_response()
+}

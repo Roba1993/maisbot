@@ -9,12 +9,12 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
 pub const CHUNK: usize = 32 * 1024;
-const MAX_FRAME: usize = 1024 * 1024;
+const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 /// A command to run in a session's VM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +179,24 @@ pub struct Turn {
     pub prompt: String,
     /// What the project's own files tell every agent.
     pub rules: Option<String>,
+    /// Set if the hub offers further tools. Another value means that the list is another one.
+    pub tools: Option<String>,
+}
+
+/// A tool that the hub offers to agents, for example from an MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON schema of the arguments, as text.
+    pub schema: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResult {
+    /// JSON list of content blocks as MCP defines them.
+    pub content: String,
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +255,17 @@ pub enum LocalHello {
     Exec {
         token: String,
         spec: ExecSpec,
+    },
+    /// Answered by a list of `ToolSpec`.
+    Tools {
+        token: String,
+    },
+    /// Answered by a `ToolResult`, possibly only after the user has allowed it.
+    CallTool {
+        token: String,
+        name: String,
+        /// JSON object.
+        arguments: String,
     },
 }
 

@@ -104,6 +104,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::ScanFolder(_)
                                 | Call::Apply { .. }
                                 | Call::Undo { .. }
+                                | Call::TestConnector { .. }
                                 | Call::DeleteSession { .. }
                                 | Call::DeleteProject { .. }
                         ) =>
@@ -265,6 +266,18 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             Reply::Nothing
         }
         Call::NewRecovery => Reply::Recovery(hub.new_recovery(who)?),
+        Call::Permit { session, id, permission } => {
+            hub.may_session(who, &session, Role::Editor)?;
+            hub.permit(&session, &id, permission)?;
+            Reply::Nothing
+        }
+        Call::Connectors => Reply::Connectors(hub.db.connectors(&who.user)?),
+        Call::SaveConnector { connector, secret } => Reply::Created(hub.save_connector(who, connector, secret)?),
+        Call::DeleteConnector { id } => {
+            hub.db.delete_connector(&who.user, &id)?;
+            Reply::Nothing
+        }
+        Call::TestConnector { id } => Reply::Tools(hub.test_connector(who, &id).await?),
         _ => return Err(bad_request("this needs an open connection")),
     })
 }
@@ -291,9 +304,16 @@ fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
         DeviceInfo { online: max_vms.is_some(), max_vms, id, name }
     };
     let reports = hub.reports.borrow();
+    let mut sessions = hub.db.sessions(&who.user)?;
+    {
+        let state = hub.state.lock().unwrap();
+        for session in &mut sessions {
+            session.asks = state.permissions.open.values().any(|question| question.session == session.id);
+        }
+    }
     Ok(Overview {
         projects: hub.db.projects(&who.user)?,
-        sessions: hub.db.sessions(&who.user)?,
+        sessions,
         devices: hub.db.devices(&who.user)?.into_iter().map(device).collect(),
         agents: hub.bridge.borrow().is_some(),
         max_agents: hub.max_agents,

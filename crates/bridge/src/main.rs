@@ -2,6 +2,7 @@
 mod claude;
 mod codex;
 mod exec;
+mod offers;
 mod tools;
 
 use std::{collections::HashMap, env, path::PathBuf, sync::Arc, time::Duration};
@@ -10,8 +11,13 @@ use anyhow::{Context, Result};
 use robos_protocol::{Agent, AgentEvent, FromBridge, Local, LocalHello, ToBridge, Turn, VERSION};
 use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
 
+use offers::Offers;
+
 /// Names that Claude Code resolves to the newest model of each kind.
 const CLAUDE_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+
+/// The hub may first ask the user, and then the tool may take long.
+pub const TOOL_TIMEOUT: Duration = Duration::from_secs(75 * 60);
 
 #[derive(Clone)]
 pub struct Settings {
@@ -64,17 +70,19 @@ fn short(text: &str) -> String {
     line
 }
 
-async fn run(settings: Settings, codex: Arc<codex::Codex>, turn: Turn, events: Events) {
+async fn run(settings: Settings, codex: Arc<codex::Codex>, offers: Offers, turn: Turn, events: Events) {
+    let access = offers.open(&turn);
+    let offered = access.as_ref().map(|access| (offers.address.as_str(), access.key.as_str()));
     let result = match turn.agent {
-        Agent::Claude => claude::turn(&settings, &turn, &events).await,
-        Agent::Codex => codex.turn(&turn, &events).await,
+        Agent::Claude => claude::turn(&settings, &turn, offered, &events).await,
+        Agent::Codex => codex.turn(&turn, offered, &events).await,
     };
     if let Err(error) = result {
         events.fail(format!("{error:#}"));
     }
 }
 
-async fn serve(settings: &Settings, codex: &Arc<codex::Codex>) -> Result<()> {
+async fn serve(settings: &Settings, codex: &Arc<codex::Codex>, offers: &Offers) -> Result<()> {
     let stream = UnixStream::connect(&settings.socket).await.context("the hub is not reachable")?;
     let (mut tx, mut rx) = Local::new(stream).split();
     tx.send(&LocalHello::Bridge { version: VERSION }).await?;
@@ -103,7 +111,7 @@ async fn serve(settings: &Settings, codex: &Arc<codex::Codex>) -> Result<()> {
             message = rx.next::<ToBridge>() => match message?.context("the hub closed the connection")? {
                 ToBridge::Turn(turn) => {
                     let (id, events) = (turn.id, Events { turn: turn.id, to: to.clone() });
-                    running.insert(id, tasks.spawn(run(settings.clone(), codex.clone(), turn, events)));
+                    running.insert(id, tasks.spawn(run(settings.clone(), codex.clone(), offers.clone(), turn, events)));
                     running.retain(|_, task| !task.is_finished());
                 }
                 ToBridge::Cancel { turn } => {
@@ -141,8 +149,9 @@ async fn main() -> Result<()> {
     };
     std::fs::create_dir_all(&settings.work)?;
     let codex = Arc::new(codex::Codex::new(settings.clone()).await?);
+    let offers = Offers::new(&settings).await?;
     loop {
-        if let Err(error) = serve(&settings, &codex).await {
+        if let Err(error) = serve(&settings, &codex, &offers).await {
             tracing::warn!("{error:#}");
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

@@ -9,7 +9,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Agent, Entry, Record};
+use robos_api::{Agent, Entry, Permission, Record};
 
 use crate::{app::Robos, panels::short, text::Language};
 
@@ -25,12 +25,28 @@ enum Item {
         steps: Rc<Vec<SharedString>>,
         open: bool,
     },
+    /// A tool that waits for the user, or what the user answered.
+    Ask {
+        id: String,
+        tool: SharedString,
+        detail: SharedString,
+        answer: Answer,
+    },
     /// The key of a text and what follows it.
     Line {
         key: &'static str,
         detail: SharedString,
         bad: bool,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Open,
+    Allowed,
+    Refused,
+    /// The turn ended before.
+    Never,
 }
 
 pub struct Chat {
@@ -51,6 +67,9 @@ impl Chat {
             return;
         }
         self.last = record.seq;
+        if record.entry.is_end() {
+            self.answer(None, Answer::Never);
+        }
         let mut markdown = |text: &str| cx.new(|cx| TextViewState::markdown(text, cx));
         let line = |key, detail: String, bad| Item::Line { key, detail: detail.into(), bad };
         let item = match record.entry {
@@ -66,6 +85,10 @@ impl Chat {
                 }
                 Item::Tools { steps: Rc::new(vec![step]), open: false }
             }
+            Entry::Ask { id, tool, detail } => Item::Ask { id, tool: tool.into(), detail: detail.into(), answer: Answer::Open },
+            Entry::Answered { id, allowed } => {
+                return self.answer(Some(&id), if allowed { Answer::Allowed } else { Answer::Refused });
+            }
             Entry::Waiting { reason } => line("waiting", reason, false),
             Entry::Saved { number, files } => line("files_saved", format!("{files}|{number}"), false),
             Entry::Note { text } => line("", text, false),
@@ -79,6 +102,19 @@ impl Chat {
         self.list.splice(ix..ix, 1);
     }
 
+    /// Closes one question or all that are still open.
+    fn answer(&mut self, wanted: Option<&str>, new: Answer) {
+        for (ix, item) in self.items.iter_mut().enumerate() {
+            if let Item::Ask { id, answer, .. } = item
+                && *answer == Answer::Open
+                && wanted.is_none_or(|wanted| wanted == id)
+            {
+                *answer = new;
+                self.list.splice(ix..ix + 1, 1);
+            }
+        }
+    }
+
     pub fn scroll_to_end(&self) {
         self.list.scroll_to_end();
     }
@@ -90,7 +126,7 @@ impl Chat {
         }
     }
 
-    pub fn render(&self, language: Language, cx: &mut Context<Robos>) -> impl IntoElement + use<> {
+    pub fn render(&self, language: Language, may_answer: bool, cx: &mut Context<Robos>) -> impl IntoElement + use<> {
         let items = Rc::new(self.items.clone());
         let robos = cx.entity().downgrade();
         list(self.list.clone(), move |ix, _, cx| {
@@ -134,6 +170,51 @@ impl Chat {
                                 .map(|step| small().pl_4().font_family(cx.theme().mono_font_family.clone()).child(step.clone())),
                         )
                     })
+                    .into_any_element()
+                }
+                Item::Ask { id, tool, detail, answer } => {
+                    let button = |name: &'static str, permission: Permission| {
+                        let (robos, id) = (robos.clone(), id.clone());
+                        Button::new((name, ix)).small().label(language.get(name)).on_click(move |_, _, cx| {
+                            _ = robos.update(cx, |this, _| this.permit(id.clone(), permission));
+                        })
+                    };
+                    let state = match answer {
+                        Answer::Open => None,
+                        Answer::Allowed => Some("was_allowed"),
+                        Answer::Refused => Some("was_refused"),
+                        Answer::Never => Some("was_not_answered"),
+                    };
+                    row.child(
+                        v_flex()
+                            .w_full()
+                            .p_3()
+                            .gap_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if state.is_none() { theme.warning } else { theme.border })
+                            .child(format!("{} {tool}", language.get("may_use")))
+                            .child(
+                                div()
+                                    .id(("ask-detail", ix))
+                                    .max_h(px(240.))
+                                    .overflow_y_scroll()
+                                    .text_sm()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .child(detail.clone()),
+                            )
+                            .children(state.map(|state| small().child(language.get(state))))
+                            .when(state.is_none() && may_answer, |ask| {
+                                ask.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .child(button("allow_once", Permission::Once).primary())
+                                        .child(button("allow_session", Permission::Session))
+                                        .child(button("refuse", Permission::No)),
+                                )
+                            }),
+                    )
                     .into_any_element()
                 }
                 Item::Line { key, detail, bad } => {

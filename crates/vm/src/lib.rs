@@ -31,7 +31,7 @@ pub struct Microsandbox {
 
 const IMAGE: &str = "debian:13-slim";
 /// Change the number whenever base.sh or a file in guest/ changes.
-const BASE: &str = "robos-base-2";
+const BASE: &str = "robos-base-3";
 const PREFIX: &str = "robos-s-";
 
 /// The setup of the base VM with the programs that it installs.

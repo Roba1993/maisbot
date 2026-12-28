@@ -38,7 +38,9 @@ impl Hub {
             link.remove_vm(session).await.ok();
         }
         self.files.forget(&place).await?;
-        self.state.lock().unwrap().syncs.remove(session);
+        let mut state = self.state.lock().unwrap();
+        state.syncs.remove(session);
+        state.permissions.forget(session);
         Ok(())
     }
 

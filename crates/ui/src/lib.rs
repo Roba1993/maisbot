@@ -4,6 +4,7 @@ mod app;
 mod browser;
 mod changes;
 mod chat;
+mod connectors;
 mod console;
 mod files;
 mod folders;

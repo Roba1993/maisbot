@@ -1,0 +1,488 @@
+//! Tools beyond the VM. The hub talks to MCP servers itself, so agents never see addresses or secrets.
+use std::{
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use futures_util::future::join_all;
+use reqwest::header::{HeaderName, HeaderValue};
+use rmcp::{
+    RoleClient, ServiceExt,
+    model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, Tool},
+    service::RunningService,
+    transport::{StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig},
+};
+use robos_protocol::{
+    AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, Permission, ToolInfo, ToolResult, ToolSpec,
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncWriteExt, DuplexStream},
+    sync::{oneshot, watch},
+    time::timeout,
+};
+
+use crate::{ApiError, Hub, auth::Caller, bad_request, check_name, db::new_id, runner_link::Link};
+
+/// A server that starts in a VM may have to download itself first.
+const CONNECT: Duration = Duration::from_secs(60);
+const CALL: Duration = Duration::from_secs(600);
+/// How long a question to the user stays open. The agent holds its place meanwhile.
+const ANSWER: Duration = Duration::from_secs(3600);
+/// Agents put their own prefix in front, and 64 characters are the most that all models take.
+const NAME: usize = 48;
+const TOOLS: usize = 200;
+const DESCRIPTION: usize = 8_000;
+const SCHEMA: usize = 64 * 1024;
+const RESULT: usize = 100_000;
+const PICTURES: usize = 2 * 1024 * 1024;
+const DETAIL: usize = 10_000;
+
+/// A connector with its secret, which stays inside the hub.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub connector: Connector,
+    pub secret: Option<String>,
+}
+
+type Client = RunningService<RoleClient, ClientConfig>;
+
+struct Offer {
+    spec: ToolSpec,
+    /// What the server itself calls the tool.
+    name: String,
+    asks: bool,
+    client: Arc<Client>,
+}
+
+/// The tools of one turn. Dropping it ends all connections.
+#[derive(Default)]
+pub struct Toolbox {
+    offers: Vec<Offer>,
+}
+
+/// A question that waits for the user.
+pub struct Question {
+    pub session: String,
+    tool: String,
+    answer: oneshot::Sender<bool>,
+}
+
+/// What users have allowed for whole sessions, and what they are asked right now.
+#[derive(Default)]
+pub struct Permissions {
+    pub open: HashMap<String, Question>,
+    allowed: HashSet<(String, String)>,
+}
+
+impl Permissions {
+    pub fn forget(&mut self, session: &str) {
+        self.allowed.retain(|(known, _)| known != session);
+    }
+}
+
+/// `Name: value`, or only the value of `Authorization: Bearer`.
+fn header(secret: &str) -> Result<(HeaderName, HeaderValue)> {
+    let (name, value) = match secret.split_once(": ") {
+        Some((name, value)) if !name.contains(' ') => (name, value.trim().to_owned()),
+        _ => ("authorization", format!("Bearer {}", secret.trim())),
+    };
+    let mut value = HeaderValue::from_str(&value).ok().context("the key contains characters that are not allowed")?;
+    value.set_sensitive(true);
+    Ok((name.parse().ok().context("the name of the header is not valid")?, value))
+}
+
+/// `NAME=value` for the environment of a command.
+fn variable(secret: &str) -> Result<(&str, &str)> {
+    let (name, value) = secret.split_once('=').context("write the key as NAME=value")?;
+    let fine = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !fine || name.starts_with(|c: char| c.is_ascii_digit()) {
+        bail!("write the key as NAME=value");
+    }
+    Ok((name, value))
+}
+
+fn check(connector: &Connector, secret: Option<&str>) -> Result<(), ApiError> {
+    check_name(&connector.name)?;
+    let result = match &connector.target {
+        ConnectorTarget::Http(address) => match address.parse::<reqwest::Url>() {
+            Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => secret.map(|s| header(s).map(drop)),
+            _ => return Err(bad_request("the address must start with https:// or http://")),
+        },
+        ConnectorTarget::Command(line) if line.trim().is_empty() => return Err(bad_request("the command is empty")),
+        ConnectorTarget::Command(_) => secret.map(|s| variable(s).map(drop)),
+    };
+    result.unwrap_or(Ok(())).map_err(|error| bad_request(&format!("{error:#}")))
+}
+
+fn cut(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let mut short: String = chars.by_ref().take(limit).collect();
+    let rest = chars.count();
+    if rest > 0 {
+        short.push_str(&format!("\n[... {rest} more characters]"));
+    }
+    short
+}
+
+/// A name that every model accepts and that no other tool has.
+fn tool_name(connector: &str, tool: &str, used: &HashSet<String>) -> String {
+    let clean = |text: &str| -> String {
+        text.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' }).collect()
+    };
+    let full = format!("{}__{}", clean(connector).chars().take(20).collect::<String>().to_lowercase(), clean(tool));
+    let name = full[..full.len().min(NAME)].to_owned();
+    let mut tries = (2..).map(|n| {
+        let end = format!("_{n}");
+        format!("{}{end}", &full[..full.len().min(NAME - end.len())])
+    });
+    if used.contains(&name) { tries.find(|name| !used.contains(name)).expect("endless") } else { name }
+}
+
+fn asks(when: AskWhen, tool: &Tool) -> bool {
+    let reads = tool.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true);
+    match when {
+        AskWhen::Always => true,
+        AskWhen::Changes => !reads,
+        AskWhen::Never => false,
+    }
+}
+
+/// Keeps results at a size that a model can still work with.
+fn bounded(content: &[Value], structured: Option<&Value>) -> Vec<Value> {
+    let (mut text, mut pictures) = (RESULT, PICTURES);
+    let mut kept: Vec<Value> = Vec::new();
+    for block in content {
+        if block["type"] == "text" {
+            let part = block["text"].as_str().unwrap_or_default();
+            kept.push(json!({"type": "text", "text": cut(part, text)}));
+            text = text.saturating_sub(part.chars().count());
+        } else {
+            let size = block.to_string().len();
+            if size <= pictures {
+                pictures -= size;
+                kept.push(block.clone());
+            } else {
+                kept.push(json!({"type": "text", "text": "[left out because it is too large]"}));
+            }
+        }
+    }
+    if kept.is_empty() {
+        let text = structured.map_or("(no output)".into(), |value| cut(&value.to_string(), RESULT));
+        kept.push(json!({"type": "text", "text": text}));
+    }
+    kept
+}
+
+pub fn failure(text: &str) -> ToolResult {
+    ToolResult { content: json!([{"type": "text", "text": text}]).to_string(), failed: true }
+}
+
+/// The library describes its insides first; people only need the reason.
+fn reason(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    if text.contains("error sending request") {
+        "the server is not reachable".into()
+    } else if ["401", "403", "Unauthorized", "Auth required", "Forbidden"].iter().any(|sign| text.contains(sign)) {
+        "the server refuses the key".into()
+    } else {
+        cut(text.rsplit("Client error: ").next().unwrap_or(&text), 300)
+    }
+}
+
+async fn connect_http(address: &str, secret: Option<&str>) -> Result<Client> {
+    // A redirect could carry the key to somebody else.
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build()?;
+    let mut config = StreamableHttpClientTransportConfig::with_uri(address).reinit_on_expired_session(true);
+    if let Some(secret) = secret {
+        config = config.custom_headers([header(secret)?].into());
+    }
+    Ok(client().serve(StreamableHttpClientTransport::with_client(http, config)).await?)
+}
+
+fn client() -> ClientConfig {
+    ClientConfig::new(ClientCapabilities::default(), Implementation::new("robos", env!("CARGO_PKG_VERSION")))
+}
+
+/// Starts the server in the VM. The command ends with the connection.
+async fn connect_command(link: &Arc<Link>, session: &str, line: &str, secret: Option<&str>) -> Result<Client> {
+    let (name, value) = secret.map(variable).transpose()?.unwrap_or(("ROBOS", "1"));
+    let script = r#"export "$2=$3"; exec bash -c "$1""#;
+    let mut exec = link.open(session, ExecSpec::sh(script, [line, name, value])).await?;
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (reader, mut writer): (_, tokio::io::WriteHalf<DuplexStream>) = tokio::io::split(theirs);
+    let input = exec.input();
+    let last_words = Arc::new(std::sync::Mutex::new(String::new()));
+    tokio::spawn({
+        let words = last_words.clone();
+        async move {
+            let feed = async {
+                let mut reader = reader;
+                let mut buffer = vec![0; robos_protocol::CHUNK];
+                while let Ok(count @ 1..) = tokio::io::AsyncReadExt::read(&mut reader, &mut buffer).await {
+                    if input.send(ExecInput::Data(serde_bytes::ByteBuf::from(&buffer[..count]))).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let read = async {
+                loop {
+                    match exec.next().await {
+                        ExecOutput::Stdout(data) => {
+                            if writer.write_all(&data).await.is_err() {
+                                break;
+                            }
+                        }
+                        ExecOutput::Stderr(data) => {
+                            let mut words = words.lock().unwrap();
+                            *words = String::from_utf8_lossy(&data).trim().chars().take(300).collect();
+                        }
+                        ExecOutput::Exit(_) => break,
+                        ExecOutput::Failed(error) => {
+                            *words.lock().unwrap() = error;
+                            break;
+                        }
+                    }
+                }
+                writer.shutdown().await.ok();
+            };
+            tokio::select! { () = feed => {}, () = read => {} }
+        }
+    });
+    client().serve(ours).await.map_err(|error| {
+        let words = last_words.lock().unwrap();
+        if words.is_empty() { error.into() } else { anyhow::anyhow!("{words}") }
+    })
+}
+
+async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>) -> Result<(Arc<Client>, Vec<Tool>)> {
+    let secret = stored.secret.as_deref();
+    let open = async {
+        let client = match (&stored.connector.target, vm) {
+            (ConnectorTarget::Http(address), _) => connect_http(address, secret).await?,
+            (ConnectorTarget::Command(line), Some((link, session))) => connect_command(link, session, line, secret).await?,
+            (ConnectorTarget::Command(_), None) => bail!("this server starts in the VM of a session; send a message there"),
+        };
+        let tools = client.list_all_tools().await?;
+        Ok((Arc::new(client), tools))
+    };
+    timeout(CONNECT, open).await.context("no answer in time")?
+}
+
+impl Toolbox {
+    /// Connects to all servers of the session. One that fails is only missing; the text says why.
+    pub async fn open(connectors: Vec<Stored>, link: &Arc<Link>, session: &str) -> (Self, Vec<String>) {
+        let results = join_all(connectors.iter().map(|stored| connect(stored, Some((link, session))))).await;
+        let (mut toolbox, mut problems, mut used) = (Self::default(), Vec::new(), HashSet::new());
+        for (stored, result) in connectors.iter().zip(results) {
+            let connector = &stored.connector;
+            let (client, tools) = match result {
+                Ok(found) => found,
+                Err(error) => {
+                    problems.push(format!("the tools of {} are missing: {}", connector.name, reason(&error)));
+                    continue;
+                }
+            };
+            for tool in tools {
+                let schema = Value::Object((*tool.input_schema).clone()).to_string();
+                if toolbox.offers.len() == TOOLS || schema.len() > SCHEMA {
+                    problems.push(format!("some tools of {} were left out because there are too many", connector.name));
+                    break;
+                }
+                let name = tool_name(&connector.name, &tool.name, &used);
+                used.insert(name.clone());
+                let description = cut(tool.description.as_deref().unwrap_or_default(), DESCRIPTION);
+                toolbox.offers.push(Offer {
+                    asks: asks(connector.ask, &tool),
+                    spec: ToolSpec { name, description, schema },
+                    name: tool.name.into_owned(),
+                    client: client.clone(),
+                });
+            }
+        }
+        (toolbox, problems)
+    }
+
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.offers.iter().map(|offer| offer.spec.clone()).collect()
+    }
+
+    /// Changes with the list; nothing if there are no tools.
+    pub fn version(&self) -> Option<String> {
+        let mut hasher = DefaultHasher::new();
+        for ToolSpec { name, description, schema } in self.offers.iter().map(|offer| &offer.spec) {
+            (name, description, schema).hash(&mut hasher);
+        }
+        (!self.offers.is_empty()).then(|| format!("{:016x}", hasher.finish()))
+    }
+}
+
+/// Removes the question however the wait ends.
+struct Asked<'a>(&'a Hub, String);
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().permissions.open.remove(&self.1);
+        self.0.db.changed.send_modify(|count| *count += 1);
+    }
+}
+
+impl Hub {
+    /// Runs a tool for an agent, after the user has allowed it where that is needed.
+    pub async fn call_tool(
+        &self,
+        toolbox: &Toolbox,
+        (session, turn): (&str, i64),
+        name: &str,
+        arguments: &str,
+        mut over: watch::Receiver<()>,
+    ) -> ToolResult {
+        let Some(offer) = toolbox.offers.iter().find(|offer| offer.spec.name == name) else {
+            return failure("there is no such tool");
+        };
+        let Ok(Value::Object(arguments)) = serde_json::from_str(arguments) else {
+            return failure("the arguments must be an object");
+        };
+        let work = async {
+            if offer.asks {
+                match self.ask(session, turn, name, &arguments).await {
+                    Ok(true) => {}
+                    Ok(false) => return failure("the user did not allow this call"),
+                    Err(error) => return failure(&format!("{error:#}")),
+                }
+            }
+            let params = CallToolRequestParams::new(offer.name.clone()).with_arguments(arguments);
+            match timeout(CALL, offer.client.call_tool(params)).await {
+                Ok(Ok(result)) => {
+                    let blocks = serde_json::to_value(&result.content).ok();
+                    let blocks = blocks.as_ref().and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                    let content = bounded(blocks, result.structured_content.as_ref());
+                    ToolResult { content: Value::from(content).to_string(), failed: result.is_error == Some(true) }
+                }
+                Ok(Err(error)) => failure(&format!("{error}")),
+                Err(_) => failure("the tool did not answer in time"),
+            }
+        };
+        tokio::select! { result = work => result, _ = over.changed() => failure("this turn is over") }
+    }
+
+    async fn ask(&self, session: &str, turn: i64, tool: &str, arguments: &serde_json::Map<String, Value>) -> Result<bool> {
+        let id = new_id();
+        let (answer, answered) = oneshot::channel();
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.permissions.allowed.contains(&(session.into(), tool.into())) {
+                return Ok(true);
+            }
+            let question = Question { session: session.into(), tool: tool.into(), answer };
+            state.permissions.open.insert(id.clone(), question);
+        }
+        let asked = Asked(self, id.clone());
+        let detail = cut(&serde_json::to_string_pretty(arguments)?, DETAIL);
+        self.db.append(session, Some(turn), &Entry::Ask { id: id.clone(), tool: tool.into(), detail })?;
+        let allowed = matches!(timeout(ANSWER, answered).await, Ok(Ok(true)));
+        drop(asked);
+        self.db.append(session, Some(turn), &Entry::Answered { id, allowed })?;
+        Ok(allowed)
+    }
+
+    pub fn permit(&self, session: &str, id: &str, permission: Permission) -> Result<(), ApiError> {
+        let mut state = self.state.lock().unwrap();
+        let known = state.permissions.open.get(id).is_some_and(|question| question.session == session);
+        let Some(question) = state.permissions.open.remove(id).filter(|_| known) else {
+            return Err(bad_request("this question is no longer open"));
+        };
+        if permission == Permission::Session {
+            state.permissions.allowed.insert((session.into(), question.tool));
+        }
+        question.answer.send(permission != Permission::No).ok();
+        Ok(())
+    }
+
+    /// Stores a connector. The secret only stays if the target is the same as before.
+    pub fn save_connector(&self, who: &Caller, mut new: Connector, secret: Option<String>) -> Result<String, ApiError> {
+        if let Some(project) = &new.project {
+            self.may_project(who, project, robos_protocol::Role::Owner)?;
+        }
+        let old = match new.id.as_str() {
+            "" => None,
+            id => Some(self.db.connector(&who.user, id)?.ok_or_else(|| bad_request("this connection no longer exists"))?),
+        };
+        let secret = match secret {
+            Some(text) => Some(text.trim().to_owned()).filter(|text| !text.is_empty()),
+            None => match old {
+                // Otherwise somebody could have the key sent to another place.
+                Some(old) if old.secret.is_some() && old.connector.target != new.target => {
+                    return Err(bad_request("enter the key again, because the address has changed"));
+                }
+                old => old.and_then(|old| old.secret),
+            },
+        };
+        check(&new, secret.as_deref())?;
+        new.name = new.name.trim().into();
+        if new.id.is_empty() {
+            new.id = new_id();
+        }
+        let id = new.id.clone();
+        self.db.set_connector(&who.user, &Stored { connector: new, secret })?;
+        Ok(id)
+    }
+
+    pub async fn test_connector(&self, who: &Caller, id: &str) -> Result<Vec<ToolInfo>, ApiError> {
+        let stored = self.db.connector(&who.user, id)?.ok_or_else(|| bad_request("this connection no longer exists"))?;
+        let (_client, tools) = connect(&stored, None).await.map_err(|error| bad_request(&reason(&error)))?;
+        let info = |tool: Tool| ToolInfo {
+            asks: asks(stored.connector.ask, &tool),
+            description: tool.description.map(|text| cut(&text, 200)).unwrap_or_default(),
+            name: tool.name.into_owned(),
+        };
+        Ok(tools.into_iter().map(info).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_names_are_short_and_unique() {
+        let mut used = HashSet::new();
+        for (tool, name) in [("create issue", "my_git__create_issue"), ("create.issue", "my_git__create_issue_2")] {
+            assert_eq!(tool_name("My Git", tool, &used), name);
+            used.insert(name.to_owned());
+        }
+        let long = "ä".repeat(90);
+        let name = tool_name(&long, &long, &used);
+        assert_eq!(name.len(), NAME);
+        used.insert(name);
+        assert_eq!(tool_name(&long, &long, &used).len(), NAME);
+    }
+
+    #[test]
+    fn secrets_become_headers_or_variables() {
+        let (name, value) = header("abc").unwrap();
+        assert_eq!((name.as_str(), value.to_str().unwrap()), ("authorization", "Bearer abc"));
+        let (name, value) = header("X-Api-Key: a: b").unwrap();
+        assert_eq!((name.as_str(), value.to_str().unwrap()), ("x-api-key", "a: b"));
+        assert!(header("a\nb").is_err());
+        assert_eq!(variable("TOKEN=a=b").unwrap(), ("TOKEN", "a=b"));
+        assert!(variable("a b=c").is_err() && variable("abc").is_err() && variable("1A=c").is_err());
+    }
+
+    #[test]
+    fn results_stay_small() {
+        let text = |size| json!({"type": "text", "text": "x".repeat(size)});
+        let picture = json!({"type": "image", "data": "x".repeat(PICTURES), "mimeType": "image/png"});
+        let kept = bounded(&[text(RESULT + 5), text(3), picture], None);
+        assert!(kept[0]["text"].as_str().unwrap().ends_with("[... 5 more characters]"));
+        assert_eq!(kept[1]["text"], "\n[... 3 more characters]");
+        assert_eq!(kept[2]["type"], "text");
+        assert_eq!(bounded(&[], Some(&json!({"a": 1})))[0]["text"], "{\"a\":1}");
+    }
+}

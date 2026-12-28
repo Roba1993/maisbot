@@ -7,13 +7,16 @@ use std::{
 
 use anyhow::{Result, bail};
 use robos_protocol::{
-    Access, AccessKind, Agent, Entry, FolderPlace, KeyInfo, LoginEvent, PasskeyInfo, ProjectInfo, Record, Role, SessionInfo,
-    Usage, UsageRow,
+    Access, AccessKind, Agent, Connector, Entry, FolderPlace, KeyInfo, LoginEvent, PasskeyInfo, ProjectInfo, Record, Role,
+    SessionInfo, Usage, UsageRow,
 };
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use tokio::sync::watch;
 
-use crate::auth::{BROWSER_LIFE, Caller};
+use crate::{
+    auth::{BROWSER_LIFE, Caller},
+    connectors::Stored,
+};
 
 const SCHEMA: &str = "
 CREATE TABLE hub (
@@ -155,6 +158,17 @@ CREATE TABLE live (
 ) STRICT;
 ";
 
+const CONNECTORS: &str = "
+-- Tools beyond the VM. Without a project they belong to all projects that the user owns.
+CREATE TABLE connectors (
+    id TEXT PRIMARY KEY,
+    user TEXT NOT NULL REFERENCES users,
+    project TEXT REFERENCES projects,
+    info TEXT NOT NULL,
+    secret TEXT
+) STRICT;
+";
+
 pub struct Db {
     connection: Mutex<Connection>,
     /// Number of the newest event, for clients that follow a session.
@@ -272,8 +286,9 @@ impl Db {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
         let tx = connection.transaction()?;
         match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 7;"))?,
-            7 => {}
+            0 => tx.execute_batch(&format!("{SCHEMA} {CONNECTORS} PRAGMA user_version = 8;"))?,
+            7 => tx.execute_batch(&format!("{CONNECTORS} PRAGMA user_version = 8;"))?,
+            8 => {}
             1..=6 => bail!("the database comes from an early test version; start with an empty data folder"),
             newer => bail!("the database has version {newer}; it needs a newer robos"),
         }
@@ -760,12 +775,60 @@ impl Db {
     /// Forgets a project without sessions.
     pub fn delete_project(&self, project: &str) -> Result<()> {
         self.write(|tx| {
-            for table in ["folders", "members"] {
+            for table in ["folders", "members", "connectors"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE project = ?1"), [project])?;
             }
             tx.execute("DELETE FROM projects WHERE id = ?1", [project])?;
             Ok(())
         })
+    }
+
+    fn read_connectors(&self, filter: &str, values: &[&dyn ToSql]) -> Result<Vec<Stored>> {
+        self.read(|connection| {
+            let sql = format!("SELECT id, project, info, secret FROM connectors {filter} ORDER BY info ->> 'name', id");
+            let mut statement = connection.prepare(&sql)?;
+            let mut rows = statement.query(values)?;
+            let mut found = Vec::new();
+            while let Some(row) = rows.next()? {
+                let secret: Option<String> = row.get(3)?;
+                let info: Connector = serde_json::from_str(&row.get::<_, String>(2)?)?;
+                let connector = Connector { id: row.get(0)?, project: row.get(1)?, secret: secret.is_some(), ..info };
+                found.push(Stored { connector, secret });
+            }
+            Ok(found)
+        })
+    }
+
+    pub fn connectors(&self, user: &str) -> Result<Vec<Connector>> {
+        Ok(self.read_connectors("WHERE user = ?1", &[&user])?.into_iter().map(|stored| stored.connector).collect())
+    }
+
+    pub fn connector(&self, user: &str, id: &str) -> Result<Option<Stored>> {
+        Ok(self.read_connectors("WHERE user = ?1 AND id = ?2", &[&user, &id])?.pop())
+    }
+
+    /// What the agents of a session may use.
+    pub fn connectors_for(&self, session: &str) -> Result<Vec<Stored>> {
+        let filter = "WHERE info ->> 'enabled' AND EXISTS (
+            SELECT 1 FROM sessions s JOIN members m ON m.project = s.project
+            WHERE s.id = ?1 AND m.user = connectors.user AND m.role = 'owner'
+                AND coalesce(connectors.project, s.project) = s.project)";
+        self.read_connectors(filter, &[&session])
+    }
+
+    pub fn set_connector(&self, user: &str, new: &Stored) -> Result<()> {
+        let info = serde_json::to_string(&new.connector)?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO connectors VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![new.connector.id, user, new.connector.project, info, new.secret],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_connector(&self, user: &str, id: &str) -> Result<bool> {
+        self.write(|tx| Ok(tx.execute("DELETE FROM connectors WHERE id = ?1 AND user = ?2", [id, user])? == 1))
     }
 
     pub fn removals(&self, device: &str) -> Result<Vec<String>> {
@@ -847,6 +910,7 @@ impl Db {
                     saved: row.get(7)?,
                     applied: row.get(8)?,
                     failed: row.get(9)?,
+                    asks: false,
                 })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)

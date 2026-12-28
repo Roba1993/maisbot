@@ -2,6 +2,7 @@
 mod auth;
 mod backup;
 mod client;
+mod connectors;
 mod db;
 mod delete;
 mod files;
@@ -54,6 +55,7 @@ use tower::ServiceBuilder;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
 use auth::{Auth, Caller};
+use connectors::{Permissions, Toolbox};
 use db::Db;
 use files::{Files, Place, Saved};
 use runner_link::Link;
@@ -97,10 +99,19 @@ struct HubState {
     working: HashMap<String, oneshot::Sender<()>>,
     /// Where the events of the agents go, by turn.
     turns: HashMap<i64, mpsc::UnboundedSender<AgentEvent>>,
-    /// Tokens of turns in progress. Removing one ends all commands opened with it.
-    tokens: HashMap<String, (String, watch::Sender<()>)>,
+    /// Turns in progress by their token. Removing one ends everything opened with it.
+    tokens: HashMap<String, Grant>,
+    permissions: Permissions,
     previews: preview::Targets,
     syncs: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// What a turn may use while it runs.
+struct Grant {
+    session: String,
+    turn: i64,
+    toolbox: Arc<Toolbox>,
+    alive: watch::Sender<()>,
 }
 
 struct ApiError(StatusCode, String);
@@ -231,6 +242,10 @@ impl Hub {
     }
 
     /// One synchronization at a time per session.
+    fn granted<T>(&self, token: &str, read: impl FnOnce(&Grant) -> T) -> Option<T> {
+        self.state.lock().unwrap().tokens.get(token).map(read)
+    }
+
     fn sync_lock(&self, session: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.state.lock().unwrap().syncs.entry(session.into()).or_default().clone()
     }
@@ -496,8 +511,7 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
             result
         }
         LocalHello::Exec { token, spec } => {
-            let grant = hub.state.lock().unwrap().tokens.get(&token).map(|(session, alive)| (session.clone(), alive.subscribe()));
-            let Some((session, mut alive)) = grant else {
+            let Some((session, mut alive)) = hub.granted(&token, |grant| (grant.session.clone(), grant.alive.subscribe())) else {
                 return tx.send(&ExecOutput::Failed("this turn is over".into())).await;
             };
             let open = async {
@@ -530,6 +544,20 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
             };
             // Whoever ends first ends the command: its exit, a closed client or the end of the turn.
             tokio::select! { r = read => r, r = feed => r, _ = alive.changed() => Ok(()) }
+        }
+        LocalHello::Tools { token } => {
+            let toolbox = hub.granted(&token, |grant| grant.toolbox.clone());
+            tx.send(&toolbox.map(|toolbox| toolbox.specs()).unwrap_or_default()).await
+        }
+        LocalHello::CallTool { token, name, arguments } => {
+            let grant = |grant: &Grant| (grant.session.clone(), grant.turn, grant.toolbox.clone(), grant.alive.subscribe());
+            let Some((session, turn, toolbox, over)) = hub.granted(&token, grant) else {
+                return tx.send(&connectors::failure("this turn is over")).await;
+            };
+            let call = hub.call_tool(&toolbox, (&session, turn), &name, &arguments, over);
+            // Nobody asks the user for an agent that no longer waits.
+            let result = tokio::select! { result = call => result, _ = rx.next::<()>() => return Ok(()) };
+            tx.send(&result).await
         }
     }
 }

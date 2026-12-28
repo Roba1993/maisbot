@@ -141,6 +141,8 @@ fn print(record: &Record) {
         Entry::Tool { name, detail } => println!("  > {name} {detail}"),
         Entry::Waiting { reason } => println!("[waiting] {reason}"),
         Entry::Saved { number, files } => println!("[saved] state {number}, {files} files changed"),
+        Entry::Ask { tool, detail, .. } => println!("[question] may the agent use {tool}? Answer in the interface.\n{detail}"),
+        Entry::Answered { allowed, .. } => println!("[{}]", if *allowed { "allowed" } else { "not allowed" }),
         Entry::Note { text } => println!("[note] {text}"),
         Entry::Done { usage } => println!("[done] {} tokens in, {} out", usage.input, usage.output),
         Entry::Failed { error } => println!("[failed] {error}"),

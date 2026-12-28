@@ -9,7 +9,7 @@ use tokio::{
     process::Command,
 };
 
-use crate::{Events, Settings, short};
+use crate::{Events, Settings, TOOL_TIMEOUT, short};
 
 /// Claude's own message names a command of its terminal, which nobody sees here.
 fn is_no_login(text: &str) -> bool {
@@ -33,8 +33,10 @@ fn events(message: &Value) -> Vec<AgentEvent> {
                     "text" => Some(AgentEvent::Text { text: block["text"].as_str()?.into() }),
                     "tool_use" => {
                         let input = &block["input"];
-                        let detail = input["command"].as_str().or(input["file_path"].as_str()).unwrap_or_default();
-                        let name = block["name"].as_str()?.trim_start_matches("mcp__vm__");
+                        let detail = input["command"].as_str().or(input["file_path"].as_str());
+                        let all = if input.is_object() { input.to_string() } else { String::new() };
+                        let detail = detail.unwrap_or(&all);
+                        let name = block["name"].as_str()?.trim_start_matches("mcp__vm__").trim_start_matches("mcp__hub__");
                         Some(AgentEvent::Tool { name: name.into(), detail: short(detail) })
                     }
                     _ => None,
@@ -70,12 +72,16 @@ fn events(message: &Value) -> Vec<AgentEvent> {
     }
 }
 
-pub async fn turn(settings: &Settings, turn: &Turn, send: &Events) -> Result<()> {
-    let mcp = json!({"mcpServers": {"vm": {
+pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)>, send: &Events) -> Result<()> {
+    let mut mcp = json!({"mcpServers": {"vm": {
         "command": std::env::current_exe()?, "args": ["tools"],
         // Claude fills these in from its environment, so the token is not visible in the process list.
         "env": {"ROBOS_SOCKET": "${ROBOS_SOCKET}", "ROBOS_EXEC_TOKEN": "${ROBOS_EXEC_TOKEN}"},
     }}});
+    if let Some((address, _)) = offered {
+        mcp["mcpServers"]["hub"] =
+            json!({"type": "http", "url": address, "headers": {"Authorization": "Bearer ${ROBOS_OFFERS_KEY}"}});
+    }
     let mut hint = vec![format!(
         "The project is in {REPO_DIR} on a separate machine. You reach it only through the mcp__vm tools; \
          their paths and commands refer to that machine. Its command `browser` controls a browser there (run `browser help`); the user watches the same browser live. \
@@ -85,12 +91,16 @@ pub async fn turn(settings: &Settings, turn: &Turn, send: &Events) -> Result<()>
     hint.extend(turn.rules.clone());
     let mut command = Command::new(&settings.claude);
     command
-        .args(["-p", "--tools", "", "--allowedTools", "mcp__vm", "--setting-sources", "", "--strict-mcp-config"])
+        .args(["-p", "--tools", "", "--allowedTools", "mcp__vm,mcp__hub", "--setting-sources", "", "--strict-mcp-config"])
         .args(["--mcp-config", &mcp.to_string(), "--append-system-prompt", &hint.join("\n\n")])
         .args(["--output-format", "stream-json", "--verbose"])
         .env("ROBOS_SOCKET", &settings.socket)
         .env("ROBOS_EXEC_TOKEN", &turn.token)
+        .env("ROBOS_OFFERS_KEY", offered.map_or("", |(_, key)| key))
         .env("DISABLE_AUTOUPDATER", "1")
+        // A tool of the hub may wait for the user's permission.
+        .env("MCP_TOOL_TIMEOUT", TOOL_TIMEOUT.as_millis().to_string())
+        .env("ENABLE_TOOL_SEARCH", "false")
         // The project is in the VM; whatever is around this folder has nothing to do with it.
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1")
         .env("GIT_CEILING_DIRECTORIES", settings.work.parent().unwrap_or(&settings.work))

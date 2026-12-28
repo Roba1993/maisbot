@@ -15,7 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use robos_api::{
     API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, FolderPlace, LOGIN_NEEDED, Login,
-    NewProject, NewSession, Overview, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
+    NewProject, NewSession, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
 };
 
 use crate::{
@@ -23,6 +23,7 @@ use crate::{
     browser::{Browser, key_input},
     changes::{Changes, Range},
     chat::Chat,
+    connectors::{ConnectorsView, Wanted},
     console::Console,
     files::Files,
     folders::{Picker, Plan, last_name},
@@ -74,6 +75,7 @@ pub enum Pending {
     Access,
     AccessChanged,
     Pair { code: String },
+    Connectors(Wanted),
     Nothing,
 }
 
@@ -95,6 +97,7 @@ pub struct Robos {
     pub language: Language,
     pub state: State,
     pub access: AccessView,
+    pub connectors: ConnectorsView,
     send: Option<UnboundedSender<String>>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -164,6 +167,7 @@ impl Robos {
         let mut this = Self {
             state: State::LoggedOut(None),
             access,
+            connectors: ConnectorsView::default(),
             changes: Changes::new(cx),
             files: Files::default(),
             browser: Browser::new(window, cx),
@@ -385,6 +389,7 @@ impl Robos {
                     self.call(Call::Access, Pending::Access);
                 }
                 (Some(Pending::Pair { code }), Ok(Reply::Pair(info))) => self.access.found = Some((code, info)),
+                (Some(Pending::Connectors(wanted)), result) => self.connectors_answer(wanted, result, window, cx),
                 (Some(Pending::Panel), Ok(_)) => self.panel = None,
                 (Some(Pending::FolderProject), Ok(Reply::Created(id))) => {
                     self.picker = None;
@@ -535,6 +540,17 @@ impl Robos {
         cx.notify();
     }
 
+    pub fn projects(&self) -> &[ProjectInfo] {
+        &self.overview.projects
+    }
+
+    pub fn permit(&mut self, id: String, permission: Permission) {
+        if let Some(chat) = &self.chat {
+            let session = chat.session.clone();
+            self.call(Call::Permit { session, id, permission }, Pending::Nothing);
+        }
+    }
+
     fn current(&self) -> Option<&SessionInfo> {
         let session = &self.chat.as_ref()?.session;
         self.overview.sessions.iter().find(|info| info.id == *session)
@@ -633,7 +649,9 @@ impl Robos {
             }
             for (ix, info) in self.overview.sessions.iter().enumerate().filter(|(_, info)| info.project == project.id) {
                 let id = info.id.clone();
-                let sign = if info.working {
+                let sign = if info.asks {
+                    "? "
+                } else if info.working {
                     "● "
                 } else if info.waiting > 0 {
                     "… "
@@ -708,6 +726,7 @@ impl Robos {
             button.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
         };
         let (settings, access) = (panel("settings", Kind::Settings, cx), panel("access", Kind::Access, cx));
+        let connectors = panel("connectors", Kind::Connectors, cx);
         let look = Button::new("look").xsmall().ghost().icon(if dark { IconName::Sun } else { IconName::Moon });
         let look = look.tooltip(text("look_switch")).on_click(cx.listener(move |this, _, window, cx| {
             this.set_look(if dark { "light" } else { "dark" }, window, cx);
@@ -723,7 +742,7 @@ impl Robos {
             .border_t_1()
             .border_color(theme.border)
             .child(div().flex_1().min_w_0().truncate().px_1().text_xs().text_color(theme.muted_foreground).child(state))
-            .children([access, settings, look])
+            .children([connectors, access, settings, look])
     }
 
     pub fn browse_folders(&mut self, device: String, path: Option<String>, cx: &mut Context<Self>) {
@@ -761,7 +780,7 @@ impl Robos {
 
     fn open_panel(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         let (name, internet) = match &kind {
-            Kind::Settings | Kind::Access => (String::new(), true),
+            Kind::Settings | Kind::Access | Kind::Connectors => (String::new(), true),
             Kind::Project(id) => {
                 let project = self.overview.projects.iter().find(|project| project.id == *id);
                 project.map(|project| (project.name.clone(), project.internet)).unwrap_or_default()
@@ -780,6 +799,9 @@ impl Robos {
             (self.access.found, self.access.codes) = (None, None);
             self.call(Call::Access, Pending::Access);
         }
+        if kind == Kind::Connectors {
+            self.open_connectors();
+        }
         self.panel = Some(Panel::new(kind, &name, internet, window, cx));
         (self.menu, self.form, self.picker, self.error) = (false, None, None, None);
         cx.notify();
@@ -789,7 +811,7 @@ impl Robos {
         let Some(panel) = &mut self.panel else { return };
         let name = panel.name.read(cx).value().trim().to_owned();
         let call = match panel.kind.clone() {
-            Kind::Settings | Kind::Access => return,
+            Kind::Settings | Kind::Access | Kind::Connectors => return,
             Kind::Project(project) => Call::ChangeProject { project, name, internet: panel.internet },
             Kind::Session(session) => Call::RenameSession { session, title: name },
         };
@@ -805,7 +827,7 @@ impl Robos {
             return;
         }
         let call = match panel.kind.clone() {
-            Kind::Settings | Kind::Access => return,
+            Kind::Settings | Kind::Access | Kind::Connectors => return,
             Kind::Project(project) => Call::DeleteProject { project },
             Kind::Session(session) => Call::DeleteSession { session },
         };
@@ -1017,6 +1039,7 @@ impl Robos {
             _ if self.panel.is_some() => {
                 let render = |panel: &Panel| match panel.kind {
                     Kind::Access => self.render_access(panel.page(self.language, cx), cx).into_any_element(),
+                    Kind::Connectors => self.render_connectors(panel.page(self.language, cx), cx).into_any_element(),
                     _ => panel.render(&self.overview, self.language, self.error.is_some(), &self.settings.look, cx),
                 };
                 div().size_full().children(self.panel.as_ref().map(render)).into_any_element()
@@ -1069,7 +1092,7 @@ impl Robos {
                 cx.notify();
             }))
         };
-        v_flex().size_full().min_w_0().child(chat.render(self.language, cx)).when(self.may_edit(), |view| {
+        v_flex().size_full().min_w_0().child(chat.render(self.language, self.may_edit(), cx)).when(self.may_edit(), |view| {
             view.child(
                 v_flex()
                     .p_2()

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use robos_protocol::{Agent, AgentEvent, Entry, ToBridge, Turn};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{Hub, db::TurnRow, random_code, runner_link::Link};
+use crate::{Grant, Hub, connectors::Toolbox, db::TurnRow, random_code, runner_link::Link};
 
 /// A cancelled command gets 2 s to end; only then the files are final.
 const COMMANDS_END: Duration = Duration::from_secs(3);
@@ -126,12 +126,18 @@ async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
     }
     let bridge = hub.bridge.subscribe().wait_for(Option::is_some).await?.clone().context("no agents")?;
 
+    let (toolbox, problems) = Toolbox::open(hub.db.connectors_for(&turn.session)?, &link, &turn.session).await;
+    for text in problems {
+        record(Entry::Note { text })?;
+    }
+    let (tools, toolbox) = (toolbox.version(), Arc::new(toolbox));
     let token = random_code();
     let (tx, mut events) = mpsc::unbounded_channel();
     {
         let mut state = hub.state.lock().unwrap();
         state.turns.insert(turn.id, tx);
-        state.tokens.insert(token.clone(), (turn.session.clone(), watch::Sender::new(())));
+        let (session, turn) = (turn.session.clone(), turn.id);
+        state.tokens.insert(token.clone(), Grant { session, turn, toolbox, alive: watch::Sender::new(()) });
     }
     let _access = Access { hub, turn: turn.id, token: token.clone(), bridge: bridge.clone() };
     let message = Turn {
@@ -143,6 +149,7 @@ async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
         thread: hub.db.thread(&turn.session, turn.agent)?,
         prompt: turn.prompt.clone(),
         rules: rules(hub, turn).await?,
+        tools,
     };
     if bridge.send(ToBridge::Turn(message)).is_err() {
         return Ok(Entry::Interrupted);
