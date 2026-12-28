@@ -2,7 +2,7 @@
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{AgentEvent, REPO_DIR, Turn};
+use robos_protocol::{Agent, AgentEvent, Limit, REPO_DIR, Turn, Usage};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -43,8 +43,21 @@ fn events(message: &Value) -> Vec<AgentEvent> {
                 let usage = &message["usage"];
                 let count = |name: &str| usage[name].as_u64().unwrap_or(0);
                 let input = count("input_tokens") + count("cache_read_input_tokens") + count("cache_creation_input_tokens");
-                AgentEvent::Done { usage: format!("{input} tokens in, {} out", count("output_tokens")) }
+                AgentEvent::Done { usage: Usage { input, output: count("output_tokens") } }
             }]
+        }
+        Some("rate_limit_event") => {
+            let limit = |name: &str, minutes| {
+                let window = &message["rate_limit_info"]["unifiedWindows"][name];
+                Some(Limit {
+                    agent: Agent::Claude,
+                    minutes,
+                    percent: (window["utilization"].as_f64()? * 100.).round() as u8,
+                    resets: window["resetsAt"].as_i64()? * 1000,
+                })
+            };
+            let limits: Vec<_> = [limit("five_hour", 300), limit("seven_day", 10_080)].into_iter().flatten().collect();
+            if limits.is_empty() { Vec::new() } else { vec![AgentEvent::Limits { limits }] }
         }
         _ => Vec::new(),
     }
@@ -56,15 +69,17 @@ pub async fn turn(settings: &Settings, turn: &Turn, send: &Events) -> Result<()>
         // Claude fills these in from its environment, so the token is not visible in the process list.
         "env": {"ROBOS_SOCKET": "${ROBOS_SOCKET}", "ROBOS_EXEC_TOKEN": "${ROBOS_EXEC_TOKEN}"},
     }}});
-    let hint = format!(
+    let mut hint = vec![format!(
         "The project is in {REPO_DIR} on a separate machine. You reach it only through the mcp__vm tools; \
          their paths and commands refer to that machine. Its command `browser` controls a browser there (run `browser help`); the user watches the same browser live. \
-         Use it to check web pages that you build."
-    );
+         Use it to check web pages that you build. Folders of the project may hold their own CLAUDE.md or AGENTS.md with rules \
+         for the files in them; read these before you change files there."
+    )];
+    hint.extend(turn.rules.clone());
     let mut command = Command::new(&settings.claude);
     command
         .args(["-p", "--tools", "", "--allowedTools", "mcp__vm", "--setting-sources", "", "--strict-mcp-config"])
-        .args(["--mcp-config", &mcp.to_string(), "--append-system-prompt", &hint])
+        .args(["--mcp-config", &mcp.to_string(), "--append-system-prompt", &hint.join("\n\n")])
         .args(["--output-format", "stream-json", "--verbose"])
         .env("ROBOS_SOCKET", &settings.socket)
         .env("ROBOS_EXEC_TOKEN", &turn.token)
@@ -131,6 +146,11 @@ mod tests {
         assert!(matches!(&events(&failed)[..], [AgentEvent::Failed { error }] if error == "Not logged in"));
         let done =
             json!({"type": "result", "subtype": "success", "is_error": false, "usage": {"input_tokens": 2, "output_tokens": 3}});
-        assert!(matches!(&events(&done)[..], [AgentEvent::Done { .. }]));
+        assert!(matches!(&events(&done)[..], [AgentEvent::Done { usage: Usage { input: 2, output: 3 } }]));
+        let windows =
+            json!({"five_hour": {"utilization": 0.04, "resetsAt": 7}, "seven_day": {"utilization": 0.5, "resetsAt": 8}});
+        let limits = json!({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": windows}});
+        assert!(matches!(&events(&limits)[..], [AgentEvent::Limits { limits }]
+            if limits.iter().map(|l| (l.minutes, l.percent, l.resets)).eq([(300, 4, 7000), (10_080, 50, 8000)])));
     }
 }

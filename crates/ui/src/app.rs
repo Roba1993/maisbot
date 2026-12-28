@@ -8,6 +8,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
@@ -23,6 +24,7 @@ use crate::{
     console::Console,
     files::Files,
     folders::{Picker, Plan, last_name},
+    panels::{Kind, Panel, SPANS, since},
     platform::{self, Connection, Event, Settings},
     text::Language,
 };
@@ -56,6 +58,8 @@ enum Pending {
     Folder { path: String },
     FolderProject,
     Apply { session: String },
+    Usage { span: usize },
+    Panel,
     Nothing,
 }
 
@@ -88,12 +92,16 @@ pub struct Robos {
     pub console: Console,
     /// Open while the folder for a new project is chosen.
     pub picker: Option<Picker>,
+    /// Settings, shown instead of the session.
+    pub panel: Option<Panel>,
     /// Shown instead of the changes while they are written to the folder.
     pub plan: Option<Plan>,
     writing: bool,
     /// A diff is on its way, and whether the files changed again since.
     loading: Option<bool>,
     agent: Agent,
+    /// The chosen model of each agent; without one the agent decides.
+    models: HashMap<Agent, String>,
     /// The open view of each session.
     tabs: HashMap<String, Tab>,
     /// Whether a narrow window shows the side bar.
@@ -144,6 +152,7 @@ impl Robos {
             browser: Browser::new(window, cx),
             console: Console::new(cx),
             picker: None,
+            panel: None,
             plan: None,
             writing: false,
             settings,
@@ -156,6 +165,7 @@ impl Robos {
             chat: None,
             loading: None,
             agent: Agent::Claude,
+            models: HashMap::new(),
             tabs: HashMap::new(),
             menu: true,
             form: None,
@@ -268,7 +278,13 @@ impl Robos {
                     self.follow();
                     self.show_view(window, cx);
                 }
-                if self.project.is_none() {
+                let known = |id: &str| self.overview.sessions.iter().any(|info| info.id == id);
+                if self.chat.as_ref().is_some_and(|chat| !known(&chat.session)) {
+                    // Deleted, perhaps in another window.
+                    self.close_views(window);
+                    self.chat = None;
+                }
+                if !self.overview.projects.iter().any(|project| Some(&project.id) == self.project.as_ref()) {
                     self.project = self.overview.projects.first().map(|project| project.id.clone());
                 }
             }
@@ -341,6 +357,12 @@ impl Robos {
                         (picker.busy, picker.chosen) = (false, Some((path, info)));
                     }
                 }
+                (Some(Pending::Usage { span }), Ok(Reply::Usage(rows))) => {
+                    if let Some(panel) = &mut self.panel {
+                        panel.usage[span] = Some(rows);
+                    }
+                }
+                (Some(Pending::Panel), Ok(_)) => self.panel = None,
                 (Some(Pending::FolderProject), Ok(Reply::Created(id))) => {
                     self.picker = None;
                     self.menu = true;
@@ -364,6 +386,9 @@ impl Robos {
                 (_, Err(error)) => {
                     if let Some(picker) = &mut self.picker {
                         picker.busy = false;
+                    }
+                    if let Some(panel) = &mut self.panel {
+                        (panel.busy, panel.confirm) = (false, false);
                     }
                     self.error = Some(error.into());
                 }
@@ -432,7 +457,7 @@ impl Robos {
         }
         self.error = None;
         self.menu = false;
-        self.picker = None;
+        (self.picker, self.panel) = (None, None);
         self.show_view(window, cx);
         cx.notify();
     }
@@ -475,7 +500,12 @@ impl Robos {
     pub fn ask(&mut self, prompt: String, cx: &mut Context<Self>) {
         let Some(chat) = &self.chat else { return };
         chat.scroll_to_end();
-        let request = TurnRequest { session: chat.session.clone(), agent: self.agent, model: None, prompt };
+        let request = TurnRequest {
+            session: chat.session.clone(),
+            agent: self.agent,
+            model: self.models.get(&self.agent).cloned(),
+            prompt,
+        };
         self.error = None;
         self.show_tab(Tab::Chat);
         self.call(Call::Send(request), Pending::Nothing);
@@ -537,6 +567,11 @@ impl Robos {
         }))
     }
 
+    fn more_button(&self, id: impl Into<ElementId>, kind: Kind, cx: &mut Context<Self>) -> Button {
+        let button = Button::new(id).small().ghost().icon(IconName::Ellipsis).tooltip(self.language.get("settings"));
+        button.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let text = |key| self.language.get(key);
         let form = |form: Form| {
@@ -561,28 +596,44 @@ impl Robos {
             v_flex()
                 .gap_1()
                 .items_start()
-                .child(Button::new(("project", ix)).ghost().selected(open).label(project.name.clone()).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.project = Some(id.clone());
-                        cx.notify();
-                    },
-                )))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(Button::new(("project", ix)).ghost().selected(open).label(project.name.clone()).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.project = Some(id.clone());
+                                cx.notify();
+                            }),
+                        ))
+                        .when(open, |row| {
+                            row.child(self.more_button(("project-more", ix), Kind::Project(project.id.clone()), cx))
+                        }),
+                )
                 .children(sessions.map(|(ix, info)| {
                     let id = info.id.clone();
                     let sign = if info.working {
                         "● "
                     } else if info.waiting > 0 {
                         "… "
+                    } else if info.failed {
+                        "! "
                     } else {
                         ""
                     };
                     let shown = self.chat.as_ref().is_some_and(|chat| chat.session == info.id);
                     let button = Button::new(("session", ix)).small().ghost().selected(shown);
-                    div().pl_4().child(
-                        button
-                            .label(format!("{sign}{}", info.title))
-                            .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx))),
-                    )
+                    let more = self.more_button(("session-more", ix), Kind::Session(info.id.clone()), cx);
+                    h_flex()
+                        .w_full()
+                        .pl_4()
+                        .gap_1()
+                        .child(
+                            button
+                                .label(format!("{sign}{}", info.title))
+                                .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx))),
+                        )
+                        .when(shown, |row| row.child(more))
                 }))
                 .when(open && project.role >= Role::Editor, |list| {
                     let button = Button::new("new-session").small().ghost().label(format!("+ {}", text("new_session")));
@@ -627,6 +678,15 @@ impl Robos {
             )
             .child(self.hint(if online.is_empty() { text("no_device") } else { format!("● {online}").into() }, cx))
             .when(!self.overview.agents, |bar| bar.child(self.hint(text("agents_starting"), cx)))
+            .child(
+                h_flex().child(
+                    Button::new("settings")
+                        .ghost()
+                        .small()
+                        .label(text("settings"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Settings, window, cx))),
+                ),
+            )
             .child(h_flex().gap_2().child(self.language_button(cx)).child(
                 Button::new("logout").ghost().small().label(text("logout")).on_click(cx.listener(|this, _, window, cx| {
                     this.code.update(cx, |state, cx| state.set_value("", window, cx));
@@ -668,9 +728,87 @@ impl Robos {
         cx.notify();
     }
 
+    fn open_panel(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, internet) = match &kind {
+            Kind::Settings => (String::new(), true),
+            Kind::Project(id) => {
+                let project = self.overview.projects.iter().find(|project| project.id == *id);
+                project.map(|project| (project.name.clone(), project.internet)).unwrap_or_default()
+            }
+            Kind::Session(id) => {
+                let session = self.overview.sessions.iter().find(|session| session.id == *id);
+                (session.map(|session| session.title.clone()).unwrap_or_default(), true)
+            }
+        };
+        if kind == Kind::Settings {
+            for (span, days) in SPANS.into_iter().enumerate() {
+                self.call(Call::Usage { since: since(days) }, Pending::Usage { span });
+            }
+        }
+        self.panel = Some(Panel::new(kind, &name, internet, window, cx));
+        (self.menu, self.form, self.picker, self.error) = (false, None, None, None);
+        cx.notify();
+    }
+
+    pub fn save_panel(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.panel else { return };
+        let name = panel.name.read(cx).value().trim().to_owned();
+        let call = match panel.kind.clone() {
+            Kind::Settings => return,
+            Kind::Project(project) => Call::ChangeProject { project, name, internet: panel.internet },
+            Kind::Session(session) => Call::RenameSession { session, title: name },
+        };
+        self.error = None;
+        self.call(call, Pending::Panel);
+        cx.notify();
+    }
+
+    pub fn delete_panel(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.panel else { return };
+        cx.notify();
+        if !std::mem::replace(&mut panel.confirm, true) {
+            return;
+        }
+        let call = match panel.kind.clone() {
+            Kind::Settings => return,
+            Kind::Project(project) => Call::DeleteProject { project },
+            Kind::Session(session) => Call::DeleteSession { session },
+        };
+        (panel.busy, self.error) = (true, None);
+        self.call(call, Pending::Panel);
+    }
+
+    /// Lets the user choose a model of the current agent.
+    fn model_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let agent = self.agent;
+        let (_, models) = self.overview.models.iter().find(|(known, _)| *known == agent)?;
+        let models = models.clone();
+        let chosen = self.models.get(&agent).cloned();
+        let standard = self.language.get("standard_model");
+        let label = chosen.clone().map_or(standard.clone(), SharedString::from);
+        let robos = cx.entity().downgrade();
+        let button = Button::new("model").small().ghost().label(label).dropdown_caret(true);
+        Some(button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+            let all = std::iter::once(None).chain(models.iter().cloned().map(Some));
+            all.fold(menu, |menu, model| {
+                let robos = robos.clone();
+                let label = model.clone().map_or(standard.clone(), SharedString::from);
+                menu.item(PopupMenuItem::new(label).checked(model == chosen).on_click(move |_, _, cx| {
+                    _ = robos.update(cx, |this, cx| {
+                        match &model {
+                            Some(model) => this.models.insert(agent, model.clone()),
+                            None => this.models.remove(&agent),
+                        };
+                        cx.notify();
+                    });
+                }))
+            })
+        }))
+    }
+
     fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = Some(Picker::new(window, cx));
-        (self.menu, self.form, self.error) = (false, None, None);
+        (self.menu, self.form, self.panel, self.error) = (false, None, None, None);
         let online: Vec<_> = self.overview.devices.iter().filter(|device| device.online).map(|d| d.id.clone()).collect();
         if let [device] = &online[..] {
             self.browse_folders(device.clone(), None, cx);
@@ -844,9 +982,13 @@ impl Robos {
                     }),
                 ))
             })
-            .when(self.chat.is_some() && self.picker.is_none(), |bar| bar.children(tabs))
+            .when(self.chat.is_some() && self.picker.is_none() && self.panel.is_none(), |bar| bar.children(tabs))
             .children(title.map(|title| self.hint(title, cx).truncate()));
         let view = match open {
+            _ if self.panel.is_some() => {
+                let render = |panel: &Panel| panel.render(&self.overview, self.language, self.error.is_some(), cx);
+                div().size_full().children(self.panel.as_ref().map(render)).into_any_element()
+            }
             _ if self.picker.is_some() => {
                 let picker = self.picker.as_ref().map(|picker| picker.render(&self.overview.devices, self.language, cx));
                 div().size_full().children(picker).into_any_element()
@@ -908,6 +1050,7 @@ impl Robos {
                             .gap_2()
                             .child(agent("agent-claude", Agent::Claude, cx))
                             .child(agent("agent-codex", Agent::Codex, cx))
+                            .children(self.model_button(cx))
                             .child(div().flex_1())
                             .when(busy, |row| {
                                 let session = chat.session.clone();

@@ -10,7 +10,9 @@ pub trait VmRuntime: Send + Sync {
     /// Prepares what all VMs share. Slow the first time only.
     async fn prepare(&self) -> Result<()>;
     /// Creates the VM or starts it again with its files intact. Returns whether it is new.
-    async fn ensure(&self, name: &str) -> Result<bool>;
+    async fn ensure(&self, name: &str, internet: bool) -> Result<bool>;
+    /// Deletes the VM with its files. Fine if there is none.
+    async fn remove(&self, name: &str) -> Result<()>;
     async fn stop(&self, name: &str) -> Result<()>;
     /// Names of the running VMs that belong to robos.
     async fn running(&self) -> Result<Vec<String>>;
@@ -84,7 +86,16 @@ impl VmRuntime for Microsandbox {
         Ok(())
     }
 
-    async fn ensure(&self, name: &str) -> Result<bool> {
+    async fn remove(&self, name: &str) -> Result<()> {
+        let vm = valid(name)?;
+        let Some((_, running)) = parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) else { return Ok(()) };
+        if running {
+            msb(&["stop", &vm]).await?;
+        }
+        msb(&["rm", &vm]).await.map(drop)
+    }
+
+    async fn ensure(&self, name: &str, internet: bool) -> Result<bool> {
         let vm = valid(name)?;
         match parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) {
             Some((_, true)) => {}
@@ -101,7 +112,7 @@ impl VmRuntime for Microsandbox {
                     "--memory",
                     &self.limits.memory,
                     "--net",
-                    "public",
+                    if internet { "public" } else { "none" },
                     "--from-snapshot",
                     BASE,
                 ])

@@ -33,6 +33,19 @@ docker compose exec robos robos-login codex
 
 The volume `data` holds the history and the logins of the agents. Treat copies of it as secret.
 
+| Variable of the container | Meaning | Default |
+|---|---|---|
+| `ROBOS_MAX_AGENTS` | Agents that may work at the same time; more tasks wait | 8 |
+| `ROBOS_PREVIEW_PORT` | Port under which browsers reach 8471, for previews of web pages in the VMs | 8471 |
+
+A backup contains history and files, but not the logins of the agents. It can run at any time:
+
+```bash
+docker compose exec -T robos robos-backup > robos.tar
+```
+
+To restore it, unpack it into the empty folder `/data/hub` of the volume before the first start.
+
 ## Device
 
 Needs [microsandbox](https://github.com/superradcompany/microsandbox) and Rust. So far tested on macOS
@@ -45,7 +58,7 @@ ROBOS_HUB_URL=ws://SERVER:8470/runner ROBOS_TOKEN=DEVICE_CODE cargo run --releas
 | Variable | Meaning | Default |
 |---|---|---|
 | `ROBOS_DEVICE` | Name of the device | host name |
-| `ROBOS_MAX_VMS` | VMs that may run at the same time | 4 |
+| `ROBOS_MAX_VMS` | VMs that may run at the same time; unused ones stop to make room | 4 |
 | `ROBOS_VM_CPUS`, `ROBOS_VM_MEMORY` | Size of each VM | 2, 2G |
 
 To make projects from folders of the device, allow each folder once on the device itself. The hub reaches
@@ -63,6 +76,9 @@ nothing is written. The last write can be taken back.
 A new session goes to the connected device with the fewest sessions and stays there. Its files are in its
 VM; the server copies changes shortly after they happen, also in the middle of a task. If a VM is lost, the
 next message restores the files in a new one. Files that `.gitignore` excludes are not copied.
+
+Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Hooks, skills and MCP servers from a project never
+run on the server.
 
 ## Command line
 

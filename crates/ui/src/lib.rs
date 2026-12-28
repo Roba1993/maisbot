@@ -6,6 +6,7 @@ mod chat;
 mod console;
 mod files;
 mod folders;
+mod panels;
 mod platform;
 mod text;
 mod typing;
@@ -21,6 +22,8 @@ pub fn launch(cx: &mut App) {
     cx.text_system()
         .add_fonts(vec![
             Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-Regular.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-Bold.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-Italic.ttf").as_slice()),
             Cow::Borrowed(include_bytes!("../fonts/JetBrainsMono-Regular.ttf").as_slice()),
         ])
         .expect("fonts load");

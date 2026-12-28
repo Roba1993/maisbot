@@ -7,8 +7,8 @@ use std::{
     },
 };
 
-use anyhow::{Context, Result, anyhow, bail};
-use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FolderCall, FromRunner, ToRunner};
+use anyhow::{Context, Result, bail};
+use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FolderCall, FromRunner, ToRunner, VmError};
 use serde_bytes::ByteBuf;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -21,6 +21,7 @@ const OUTPUT_QUEUE: usize = 1024;
 pub struct Link {
     pub id: String,
     pub name: String,
+    pub max_vms: u32,
     to: mpsc::Sender<ToRunner>,
     next: AtomicU32,
     waiting: Mutex<Waiting>,
@@ -31,13 +32,13 @@ pub struct Link {
 #[derive(Default)]
 struct Waiting {
     closed: bool,
-    vms: HashMap<u32, oneshot::Sender<Result<bool, String>>>,
+    vms: HashMap<u32, oneshot::Sender<Result<bool, VmError>>>,
     streams: HashMap<u32, mpsc::Sender<ExecOutput>>,
 }
 
 impl Link {
-    pub fn new(id: String, name: String, to: mpsc::Sender<ToRunner>) -> Arc<Self> {
-        Arc::new(Self { id, name, to, next: AtomicU32::new(1), waiting: Default::default(), ready: Default::default() })
+    pub fn new(id: String, name: String, max_vms: u32, to: mpsc::Sender<ToRunner>) -> Arc<Self> {
+        Arc::new(Self { id, name, max_vms, to, next: AtomicU32::new(1), waiting: Default::default(), ready: Default::default() })
     }
 
     pub fn ready(&self, session: &str) -> Arc<tokio::sync::Mutex<bool>> {
@@ -48,8 +49,12 @@ impl Link {
         self.waiting.lock().unwrap().closed
     }
 
-    /// Returns whether the VM is new.
-    pub async fn ensure_vm(&self, session: &str) -> Result<bool> {
+    pub async fn remove_vm(&self, session: &str) -> Result<()> {
+        self.to.send(ToRunner::RemoveVm { session: session.into() }).await.context("the runner is gone")
+    }
+
+    /// Returns whether the VM is new, or nothing if the device has no place for it right now.
+    pub async fn ensure_vm(&self, session: &str, internet: bool) -> Result<Option<bool>> {
         let request = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -59,8 +64,12 @@ impl Link {
             }
             waiting.vms.insert(request, tx);
         }
-        self.to.send(ToRunner::EnsureVm { request, session: session.into() }).await.context("the runner is gone")?;
-        rx.await.context("the runner is gone")?.map_err(|error| anyhow!("VM could not start: {error}"))
+        self.to.send(ToRunner::EnsureVm { request, session: session.into(), internet }).await.context("the runner is gone")?;
+        match rx.await.context("the runner is gone")? {
+            Ok(new) => Ok(Some(new)),
+            Err(VmError::Full) => Ok(None),
+            Err(VmError::Other(error)) => bail!("VM could not start: {error}"),
+        }
     }
 
     pub async fn open(self: &Arc<Self>, session: &str, spec: ExecSpec) -> Result<Exec> {
@@ -92,7 +101,7 @@ impl Link {
     pub fn receive(&self, message: FromRunner) {
         let mut waiting = self.waiting.lock().unwrap();
         match message {
-            FromRunner::Hello { .. } => {}
+            FromRunner::Hello { .. } | FromRunner::VmRemoved { .. } => {}
             FromRunner::VmReady { request, result } => {
                 if let Some(tx) = waiting.vms.remove(&request) {
                     tx.send(result).ok();
@@ -206,18 +215,18 @@ mod tests {
     #[tokio::test]
     async fn a_lost_runner_fails_open_commands() {
         let (to, _keep) = mpsc::channel(8);
-        let link = Link::new("id".into(), "test".into(), to);
+        let link = Link::new("id".into(), "test".into(), 4, to);
         let mut exec = link.open("a", ExecSpec::new(["true"])).await.unwrap();
         link.close();
         assert!(matches!(exec.next().await, ExecOutput::Failed(_)));
         assert!(link.open("a", ExecSpec::new(["true"])).await.is_err());
-        assert!(link.ensure_vm("a").await.is_err());
+        assert!(link.ensure_vm("a", true).await.is_err());
     }
 
     #[tokio::test]
     async fn dropping_a_command_kills_it() {
         let (to, mut sent) = mpsc::channel(8);
-        let link = Link::new("id".into(), "test".into(), to);
+        let link = Link::new("id".into(), "test".into(), 4, to);
         let exec = link.open("a", ExecSpec::new(["true"])).await.unwrap();
         let stream = exec.stream;
         drop(exec);
@@ -228,7 +237,7 @@ mod tests {
     #[tokio::test]
     async fn a_flood_of_output_ends_the_command() {
         let (to, _keep) = mpsc::channel(8);
-        let link = Link::new("id".into(), "test".into(), to);
+        let link = Link::new("id".into(), "test".into(), 4, to);
         let mut exec = link.open("a", ExecSpec::new(["yes"])).await.unwrap();
         for _ in 0..OUTPUT_QUEUE + 5 {
             link.receive(FromRunner::Output { stream: exec.stream, output: ExecOutput::Stdout(ByteBuf::new()) });

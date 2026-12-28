@@ -14,7 +14,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{ApiError, Hub, PING, bad_request, check_model, live, preview, turns};
+use crate::{ApiError, Hub, PING, bad_request, check_model, check_name, live, preview, turns};
 
 /// Changes that come close together are sent as one.
 const GATHER: Duration = Duration::from_millis(100);
@@ -90,6 +90,8 @@ pub async fn serve(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
                                 | Call::ScanFolder(_)
                                 | Call::Apply { .. }
                                 | Call::Undo { .. }
+                                | Call::DeleteSession { .. }
+                                | Call::DeleteProject { .. }
                         ) =>
                         {
                             let (hub, to) = (hub.clone(), to.clone());
@@ -198,6 +200,27 @@ pub async fn answer(hub: &Arc<Hub>, call: Call) -> Result<Reply, ApiError> {
                 None => None,
             })
         }
+        Call::ChangeProject { project, name, internet } => {
+            hub.may_project(&project, Role::Owner)?;
+            check_name(&name)?;
+            hub.db.change_project(&project, name.trim(), internet)?;
+            Reply::Nothing
+        }
+        Call::RenameSession { session, title } => {
+            hub.may_session(&session, Role::Editor)?;
+            check_name(&title)?;
+            hub.db.rename_session(&session, title.trim())?;
+            Reply::Nothing
+        }
+        Call::DeleteSession { session } => {
+            hub.delete_session(&session).await?;
+            Reply::Nothing
+        }
+        Call::DeleteProject { project } => {
+            hub.delete_project(&project).await?;
+            Reply::Nothing
+        }
+        Call::Usage { since } => Reply::Usage(hub.db.usage(&hub.user, since)?),
         Call::Folders { device, path } => Reply::Folders(hub.list_folders(&device, path).await?),
         Call::ScanFolder(place) => Reply::Folder(hub.scan_folder(place).await?),
         Call::Apply { session, commit } => {
@@ -215,22 +238,31 @@ pub async fn answer(hub: &Arc<Hub>, call: Call) -> Result<Reply, ApiError> {
 
 fn overview(hub: &Hub) -> Result<Overview> {
     let online = hub.runners.borrow();
-    let device = |(id, name): (String, String)| DeviceInfo { online: online.contains_key(&id), id, name };
+    let device = |(id, name): (String, String)| {
+        let max_vms = online.get(&id).map(|link| link.max_vms);
+        DeviceInfo { online: max_vms.is_some(), max_vms, id, name }
+    };
+    let reports = hub.reports.borrow();
     Ok(Overview {
         projects: hub.db.projects(&hub.user)?,
         sessions: hub.db.sessions(&hub.user)?,
         devices: hub.db.devices(&hub.user)?.into_iter().map(device).collect(),
         agents: hub.bridge.borrow().is_some(),
+        max_agents: hub.max_agents,
+        models: reports.models.clone(),
+        limits: reports.limits.clone(),
     })
 }
 
 async fn send_overview(hub: Arc<Hub>, to: mpsc::Sender<Message>) {
     let (mut data, mut runners, mut bridge) = (hub.db.changed.subscribe(), hub.runners.subscribe(), hub.bridge.subscribe());
+    let mut reports = hub.reports.subscribe();
     let mut sent = None;
     loop {
         data.borrow_and_update();
         runners.borrow_and_update();
         bridge.borrow_and_update();
+        reports.borrow_and_update();
         match overview(&hub) {
             Ok(now) if sent.as_ref() != Some(&now) => {
                 if to.send(text(&ServerMessage::Overview(now.clone()))).await.is_err() {
@@ -242,7 +274,7 @@ async fn send_overview(hub: Arc<Hub>, to: mpsc::Sender<Message>) {
             Err(error) => tracing::error!("overview: {error:#}"),
         }
         sleep(GATHER).await;
-        tokio::select! { _ = data.changed() => {}, _ = runners.changed() => {}, _ = bridge.changed() => {} }
+        tokio::select! { _ = data.changed() => {}, _ = runners.changed() => {}, _ = bridge.changed() => {}, _ = reports.changed() => {} }
     }
 }
 

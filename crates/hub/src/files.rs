@@ -243,6 +243,25 @@ impl Files {
         Ok(files)
     }
 
+    /// Drops everything that only the session needs.
+    pub async fn forget(&self, place: &Place) -> Result<()> {
+        if !self.folder.join(format!("{}.git", place.project)).exists() {
+            return Ok(());
+        }
+        let folder = format!("refs/robos/{}/", place.session);
+        let refs = finish(self.git(place, &["for-each-ref", "--format=delete %(refname)", &folder]), b"").await?;
+        finish(self.git(place, &["update-ref", "--stdin"]), &refs).await?;
+        finish(self.git(place, &["gc", "-q"]), b"").await?;
+        Ok(())
+    }
+
+    pub async fn forget_project(&self, project: &str) -> Result<()> {
+        match tokio::fs::remove_dir_all(self.folder.join(format!("{project}.git"))).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// The references of a state with the names that they have in the VM.
     async fn refs(&self, place: &Place, name: &str) -> Result<Vec<(String, String)>> {
         let folder = format!("refs/robos/{}/{name}/", place.session);

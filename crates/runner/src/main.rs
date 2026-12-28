@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use folder::Folders;
 use futures_util::{SinkExt, StreamExt};
-use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, ToRunner, VERSION, decode, encode};
+use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, ToRunner, VERSION, VmError, decode, encode};
 use robos_vm::{Limits, Microsandbox, VmRuntime};
 use serde_bytes::ByteBuf;
 use tokio::{
@@ -60,15 +60,31 @@ impl Drop for InUse {
 
 impl Runner {
     /// Returns whether the VM is new.
-    async fn ensure(&self, session: &str) -> Result<bool> {
+    async fn ensure(&self, session: &str, internet: bool) -> Result<bool, VmError> {
+        let other = |error: anyhow::Error| VmError::Other(format!("{error:#}"));
         let _guard = self.changes.lock().await;
-        let running = self.vms.running().await?;
-        if !running.iter().any(|s| s == session) && running.len() >= self.max_vms {
-            bail!("all {} VMs of this device are in use", self.max_vms);
+        let mut running = self.vms.running().await.map_err(other)?;
+        // The VMs that nobody has used for the longest time make room; their files stay.
+        while !running.iter().any(|s| s == session) && running.len() >= self.max_vms {
+            let idle = {
+                let usage = self.usage.lock().unwrap();
+                let unused = running.iter().enumerate().filter(|(_, vm)| usage.get(*vm).is_none_or(|(_, open)| *open == 0));
+                unused.min_by_key(|(_, vm)| usage.get(*vm).map(|(last, _)| *last)).map(|(ix, _)| ix)
+            };
+            let idle = running.swap_remove(idle.ok_or(VmError::Full)?);
+            tracing::info!(session = idle, "stopping an unused VM to make room");
+            self.vms.stop(&idle).await.map_err(other)?;
         }
-        let new = self.vms.ensure(session).await?;
+        let new = self.vms.ensure(session, internet).await.map_err(other)?;
         self.usage.lock().unwrap().entry(session.into()).or_insert((Instant::now(), 0)).0 = Instant::now();
         Ok(new)
+    }
+
+    async fn remove(&self, session: &str) -> Result<()> {
+        let _guard = self.changes.lock().await;
+        self.vms.remove(session).await?;
+        self.usage.lock().unwrap().remove(session);
+        Ok(())
     }
 
     /// Stops running VMs that have been unused for `idle`.
@@ -195,7 +211,13 @@ async fn serve(runner: &Arc<Runner>, url: &str, token: &str, device: &Device, lo
     let (socket, _) = timeout(Duration::from_secs(20), connect_async(request)).await??;
     let (mut sink, mut source) = socket.split();
     sink.send(Message::Binary(
-        encode(&FromRunner::Hello { version: VERSION, id: device.id.clone(), name: device.name.clone() }).into(),
+        encode(&FromRunner::Hello {
+            version: VERSION,
+            id: device.id.clone(),
+            name: device.name.clone(),
+            max_vms: runner.max_vms as u32,
+        })
+        .into(),
     ))
     .await?;
 
@@ -227,10 +249,20 @@ async fn serve(runner: &Arc<Runner>, url: &str, token: &str, device: &Device, lo
                         tracing::info!("connected to the hub as {}", device.name);
                     }
                     ToRunner::Refused(reason) => bail!("hub refused this device: {reason}"),
-                    ToRunner::EnsureVm { request, session } => {
+                    ToRunner::RemoveVm { session } => {
                         let (runner, to) = (runner.clone(), to.clone());
                         tokio::spawn(async move {
-                            let result = runner.ensure(&session).await.map_err(|e| format!("{e:#}"));
+                            match runner.remove(&session).await {
+                                Ok(()) => drop(to.send(FromRunner::VmRemoved { session }).await),
+                                // The hub asks again with the next connection.
+                                Err(error) => tracing::warn!(session, "could not delete VM: {error:#}"),
+                            }
+                        });
+                    }
+                    ToRunner::EnsureVm { request, session, internet } => {
+                        let (runner, to) = (runner.clone(), to.clone());
+                        tokio::spawn(async move {
+                            let result = runner.ensure(&session, internet).await;
                             to.send(FromRunner::VmReady { request, result }).await.ok();
                         });
                     }

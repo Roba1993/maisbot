@@ -41,9 +41,11 @@ fn hub() -> Command {
         ("ROBOS_PREVIEW_LISTEN", "0.0.0.0:8471"),
         ("ROBOS_WEB", "/usr/local/share/robos/web"),
     ]);
-    // The owner of the container may publish the previews under another port.
-    if let Some(port) = std::env::var_os("ROBOS_PREVIEW_PORT") {
-        command.env("ROBOS_PREVIEW_PORT", port);
+    // What the owner of the container may change.
+    for name in ["ROBOS_PREVIEW_PORT", "ROBOS_MAX_AGENTS"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
     }
     command
 }

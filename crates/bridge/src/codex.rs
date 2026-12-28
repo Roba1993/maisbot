@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
-use robos_protocol::{AgentEvent, ExecInput, ExecOutput, ExecSpec, REPO_DIR, Turn};
+use robos_protocol::{Agent, AgentEvent, ExecInput, ExecOutput, ExecSpec, Limit, REPO_DIR, Turn, Usage};
 use serde_bytes::ByteBuf;
 use serde_json::{Value, json};
 use tokio::{
@@ -207,7 +207,27 @@ fn event(message: &Value) -> Option<AgentEvent> {
     })
 }
 
+fn limits(answer: &Value) -> Vec<Limit> {
+    let limit = |name: &str| {
+        let window = &answer["rateLimits"][name];
+        Some(Limit {
+            agent: Agent::Codex,
+            minutes: window["windowDurationMins"].as_u64()?,
+            percent: window["usedPercent"].as_f64()?.round() as u8,
+            resets: window["resetsAt"].as_i64()? * 1000,
+        })
+    };
+    [limit("primary"), limit("secondary")].into_iter().flatten().collect()
+}
+
 impl Codex {
+    /// Models that the user's account offers.
+    pub async fn models(&self) -> Result<Vec<String>> {
+        let answer = self.server().await?.request("model/list", json!({})).await?;
+        let models = answer["data"].as_array().context("no models")?;
+        Ok(models.iter().filter_map(|model| Some(model["model"].as_str()?.to_owned())).collect())
+    }
+
     pub async fn new(settings: Settings) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("ws://{}", listener.local_addr()?);
@@ -235,9 +255,13 @@ impl Codex {
 
         let places = json!([{"environmentId": environment, "cwd": REPO_DIR}]);
         // The VM is the sandbox, so Codex needs none of its own.
-        let hint = "The project machine has a command `browser` that controls a browser there (run `browser help`); the user \
-                    watches the same browser live. Use it to check web pages that you build.";
-        let mut start = json!({"approvalPolicy": "never", "sandbox": "danger-full-access", "developerInstructions": hint});
+        let mut hint = vec![
+            "The project machine has a command `browser` that controls a browser there (run `browser help`); the user \
+                    watches the same browser live. Use it to check web pages that you build.",
+        ];
+        hint.extend(turn.rules.as_deref());
+        let mut start =
+            json!({"approvalPolicy": "never", "sandbox": "danger-full-access", "developerInstructions": hint.join("\n\n")});
         if let Some(model) = &turn.model {
             start["model"] = json!(model);
         }
@@ -269,7 +293,7 @@ impl Codex {
         let answer = server.request("turn/start", input).await?;
         running.turn = answer["turn"]["id"].as_str().map(Into::into);
 
-        let mut usage = String::new();
+        let mut usage = Usage::default();
         while let Some(message) = messages.recv().await {
             if let Some(event) = event(&message) {
                 send.send(event);
@@ -277,8 +301,10 @@ impl Codex {
             let params = &message["params"];
             match message["method"].as_str().unwrap_or_default() {
                 "thread/tokenUsage/updated" => {
-                    let last = &params["tokenUsage"]["total"];
-                    usage = format!("{} tokens in, {} out (whole chat)", last["inputTokens"], last["outputTokens"]);
+                    // One request to the model; a turn has several.
+                    let last = &params["tokenUsage"]["last"];
+                    usage.input += last["inputTokens"].as_u64().unwrap_or(0);
+                    usage.output += last["outputTokens"].as_u64().unwrap_or(0);
                 }
                 "turn/completed" if params["turn"]["id"].as_str() == running.turn.as_deref() => {
                     running.turn = None;
@@ -286,6 +312,9 @@ impl Codex {
                     if turn["status"] != "completed" {
                         let status = turn["status"].as_str().unwrap_or("failed");
                         bail!("{}", turn["error"]["message"].as_str().unwrap_or(status));
+                    }
+                    if let Ok(answer) = server.request("account/rateLimits/read", Value::Null).await {
+                        send.send(AgentEvent::Limits { limits: limits(&answer) });
                     }
                     send.send(AgentEvent::Done { usage });
                     return Ok(());

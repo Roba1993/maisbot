@@ -10,6 +10,9 @@ services:
       - "8470:8470"
       # Previews of web pages from the VMs, apart from the interface because their content is untrusted.
       - "8471:8471"
+    environment:
+      ROBOS_MAX_AGENTS: ${ROBOS_MAX_AGENTS:-8}
+      ROBOS_PREVIEW_PORT: ${ROBOS_PREVIEW_PORT:-8471}
     volumes:
       - data:/data
     # Only what the start program needs to create the folders and to switch users.

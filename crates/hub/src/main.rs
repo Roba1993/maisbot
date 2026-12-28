@@ -1,6 +1,8 @@
 //! The central server: connects clients, the agent bridge and runners.
+mod backup;
 mod client;
 mod db;
+mod delete;
 mod files;
 mod folder;
 mod live;
@@ -37,15 +39,15 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt, stream};
 use robos_protocol::{
-    AgentEvent, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner, Local, LocalHello,
-    NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode,
-    encode,
+    Agent, AgentEvent, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner, Limit, Local,
+    LocalHello, NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted,
+    VERSION, decode, encode,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, UnixListener, UnixStream},
-    sync::{mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
     time::{interval, timeout},
 };
 use tower::ServiceBuilder;
@@ -59,6 +61,8 @@ const OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
 const BODY_LIMIT: usize = 256 * 1024 * 1024;
 /// Shortest time between two synchronizations of the files during a turn.
 const SYNC_PAUSE: Duration = Duration::from_secs(2);
+/// Pause before asking a device again that had no place for a VM.
+const VM_FULL: Duration = Duration::from_secs(3);
 const PING: Duration = Duration::from_secs(20);
 /// How long a command of a running turn waits for a device that just went away.
 const RUNNER_BACK: Duration = Duration::from_secs(60);
@@ -71,10 +75,21 @@ struct Hub {
     files: Files,
     /// Where previews are reachable from outside.
     preview_port: u16,
+    max_agents: usize,
+    /// Places for working agents.
+    places: Arc<Semaphore>,
+    /// What the agents reported about models and subscriptions.
+    reports: watch::Sender<Reports>,
     /// Connected devices by id.
     runners: watch::Sender<HashMap<String, Arc<Link>>>,
     bridge: watch::Sender<Option<mpsc::UnboundedSender<ToBridge>>>,
     state: Mutex<HubState>,
+}
+
+#[derive(Default)]
+struct Reports {
+    models: Vec<(Agent, Vec<String>)>,
+    limits: Vec<Limit>,
 }
 
 #[derive(Default)]
@@ -141,10 +156,22 @@ fn device_code(data: &Path) -> Result<String> {
 }
 
 impl Hub {
-    fn new(code: String, db: Db, files: Files, preview_port: u16) -> Result<Arc<Self>> {
+    fn new(code: String, db: Db, files: Files, preview_port: u16, max_agents: usize) -> Result<Arc<Self>> {
         let user = db.first_user()?;
         let (runners, bridge) = (Default::default(), watch::Sender::new(None));
-        Ok(Arc::new(Self { code, user, db, files, preview_port, runners, bridge, state: Default::default() }))
+        Ok(Arc::new(Self {
+            code,
+            user,
+            db,
+            files,
+            preview_port,
+            max_agents,
+            places: Arc::new(Semaphore::new(max_agents)),
+            reports: Default::default(),
+            runners,
+            bridge,
+            state: Default::default(),
+        }))
     }
 
     /// Why the session cannot work right now, if its device is missing.
@@ -174,6 +201,7 @@ impl Hub {
 
     /// The device with the session's VM running. Waits until it is connected.
     async fn machine(&self, session: &str, wake: bool) -> Result<Arc<Link>> {
+        let mut told = false;
         loop {
             let link = self.device(session).await?;
             let ready = link.ready(session);
@@ -181,8 +209,16 @@ impl Hub {
             if *ready && !wake {
                 return Ok(link.clone());
             }
-            match link.ensure_vm(session).await {
-                Ok(_) => {
+            match link.ensure_vm(session, self.db.internet(session)?).await {
+                Ok(None) => {
+                    drop(ready);
+                    if !std::mem::replace(&mut told, true) {
+                        let reason = format!("all {} VMs of the device {} are working", link.max_vms, link.name);
+                        self.db.append(session, None, &Entry::Waiting { reason })?;
+                    }
+                    tokio::time::sleep(VM_FULL).await;
+                }
+                Ok(Some(_)) => {
                     if let Some(live) = self.db.live(session)?
                         && self.files.restore(&link, &self.place(session)?, &live).await?
                         // A session that never ran just gets its first files.
@@ -324,7 +360,7 @@ async fn runner_socket(State(hub): State<Arc<Hub>>, upgrade: WebSocketUpgrade) -
 async fn serve_runner(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
     let (mut sink, mut source) = socket.split();
     let hello = timeout(Duration::from_secs(10), source.next()).await?.context("closed before hello")??;
-    let FromRunner::Hello { version, id, name } = decode(&hello.into_data())? else { bail!("no hello") };
+    let FromRunner::Hello { version, id, name, max_vms } = decode(&hello.into_data())? else { bail!("no hello") };
     if version != VERSION {
         let reason = format!("hub speaks protocol {VERSION}, runner {version}; update both to the same version");
         sink.send(Message::Binary(encode(&ToRunner::Refused(reason.clone())).into())).await?;
@@ -337,12 +373,22 @@ async fn serve_runner(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
     hub.db.see_device(&id, &hub.user, &name)?;
     sink.send(Message::Binary(encode(&ToRunner::Welcome).into())).await?;
     let (to, mut outgoing) = mpsc::channel(64);
-    let link = Link::new(id, name, to);
+    let link = Link::new(id, name, max_vms, to);
     tracing::info!(device = link.name, "runner connected");
     // A device that connects again replaces its old, dead connection.
     hub.runners.send_modify(|all| {
         if let Some(old) = all.insert(link.id.clone(), link.clone()) {
             old.close();
+        }
+    });
+
+    let removals = hub.db.removals(&link.id)?;
+    tokio::spawn({
+        let link = link.clone();
+        async move {
+            for session in removals {
+                link.remove_vm(&session).await.ok();
+            }
         }
     });
 
@@ -361,7 +407,10 @@ async fn serve_runner(hub: Arc<Hub>, socket: WebSocket) -> Result<()> {
             // The runner answers pings, so silence means that it is gone.
             let message = timeout(PING * 3, source.next()).await.context("runner does not answer")?;
             match message.context("connection closed")?? {
-                Message::Binary(data) => link.receive(decode(&data)?),
+                Message::Binary(data) => match decode(&data)? {
+                    FromRunner::VmRemoved { session } => hub.db.removed(&link.id, &session)?,
+                    message => link.receive(message),
+                },
                 Message::Close(_) => bail!("connection closed"),
                 _ => {}
             }
@@ -412,6 +461,20 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                 tokio::select! {
                     Some(message) = outgoing.recv() => if let Err(error) = tx.send(&message).await { break Err(error) },
                     message = rx.next::<FromBridge>() => match message {
+                        Ok(Some(FromBridge { event: AgentEvent::Models { agent, models }, .. })) => {
+                            hub.reports.send_modify(|reports| {
+                                reports.models.retain(|(known, _)| *known != agent);
+                                reports.models.push((agent, models));
+                                reports.models.sort_by_key(|(agent, _)| *agent as u8);
+                            });
+                        }
+                        Ok(Some(FromBridge { event: AgentEvent::Limits { limits }, .. })) => {
+                            hub.reports.send_modify(|reports| {
+                                reports.limits.retain(|old| !limits.iter().any(|new| (new.agent, new.minutes) == (old.agent, old.minutes)));
+                                reports.limits.extend(limits);
+                                reports.limits.sort_by_key(|limit| (limit.agent as u8, limit.minutes));
+                            });
+                        }
                         Ok(Some(FromBridge { turn, event })) => {
                             if let Some(turn) = hub.state.lock().unwrap().turns.get(&turn) {
                                 turn.send(event).ok();
@@ -655,6 +718,9 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let data = PathBuf::from(env::var("ROBOS_DATA").context("set ROBOS_DATA to the hub's data folder")?);
+    if env::args().nth(1).as_deref() == Some("backup") {
+        return backup::write(&data);
+    }
     let socket = PathBuf::from(env::var("ROBOS_SOCKET").context("set ROBOS_SOCKET to the path of the local socket")?);
     let listen = env::var("ROBOS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8470".into());
     let preview_listen = env::var("ROBOS_PREVIEW_LISTEN").unwrap_or_else(|_| "127.0.0.1:8471".into());
@@ -662,7 +728,15 @@ async fn main() -> Result<()> {
         Ok(port) => port.parse().context("ROBOS_PREVIEW_PORT")?,
         Err(_) => preview_listen.rsplit(':').next().and_then(|port| port.parse().ok()).context("ROBOS_PREVIEW_LISTEN")?,
     };
-    let hub = Hub::new(device_code(&data)?, Db::open(&data.join("robos.db"))?, Files::new(&data.join("files"))?, preview_port)?;
+    let max_agents = env::var("ROBOS_MAX_AGENTS").map_or(Ok(8), |count| count.parse()).context("ROBOS_MAX_AGENTS")?;
+    anyhow::ensure!(max_agents > 0, "ROBOS_MAX_AGENTS must be at least 1");
+    let hub = Hub::new(
+        device_code(&data)?,
+        Db::open(&data.join("robos.db"))?,
+        Files::new(&data.join("files"))?,
+        preview_port,
+        max_agents,
+    )?;
     let waiting = hub.db.recover()?;
 
     // A socket left over from the last run would block the new one.
@@ -698,7 +772,7 @@ mod tests {
 
     async fn start() -> (String, Arc<Hub>) {
         let folder = env::temp_dir().join(format!("robos-hub-{}", std::process::id()));
-        let hub = Hub::new("c".repeat(64), Db::memory(), Files::new(&folder).unwrap(), 0).unwrap();
+        let hub = Hub::new("c".repeat(64), Db::memory(), Files::new(&folder).unwrap(), 0, 8).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         tokio::spawn(axum::serve(listener, app(hub.clone())).into_future());

@@ -24,6 +24,34 @@ pub struct TurnStarted {
     pub seq: i64,
 }
 
+/// Tokens of one turn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Including what came from the provider's cache.
+    pub input: u64,
+    pub output: u64,
+}
+
+/// How much of a subscription is used up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    pub agent: Agent,
+    /// Length of the window in minutes.
+    pub minutes: u64,
+    pub percent: u8,
+    /// Milliseconds since 1970.
+    pub resets: i64,
+}
+
+/// Tokens of one agent in one project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRow {
+    pub project: String,
+    pub agent: Agent,
+    pub turns: u64,
+    pub usage: Usage,
+}
+
 /// One line of a session's history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -53,7 +81,7 @@ pub enum Entry {
         text: String,
     },
     Done {
-        usage: String,
+        usage: Usage,
     },
     Failed {
         error: String,
@@ -95,6 +123,8 @@ pub struct ProjectInfo {
     pub name: String,
     pub role: Role,
     pub folder: Option<FolderPlace>,
+    /// Whether new VMs of the project reach the internet.
+    pub internet: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +137,8 @@ pub struct SessionInfo {
     pub waiting: i64,
     pub working: bool,
     pub turns: i64,
+    /// Whether the last turn failed or was cut off.
+    pub failed: bool,
     /// Number of the newest stored state of the files.
     pub saved: Option<i64>,
     /// Whether changes were written to the folder and can be taken back.
@@ -147,6 +179,8 @@ pub struct DeviceInfo {
     pub id: String,
     pub name: String,
     pub online: bool,
+    /// How many VMs may run there at the same time, as long as it is connected.
+    pub max_vms: Option<u32>,
 }
 
 /// Everything that the side bar shows.
@@ -157,6 +191,10 @@ pub struct Overview {
     pub devices: Vec<DeviceInfo>,
     /// Whether the agents are ready on the hub.
     pub agents: bool,
+    /// How many agents may work at the same time.
+    pub max_agents: usize,
+    pub models: Vec<(Agent, Vec<String>)>,
+    pub limits: Vec<Limit>,
 }
 
 /// Raise it with every change that an older interface would not understand.
@@ -216,6 +254,26 @@ pub enum Call {
     },
     Console(ConsoleInput),
     CloseConsole,
+    ChangeProject {
+        project: String,
+        name: String,
+        internet: bool,
+    },
+    RenameSession {
+        session: String,
+        title: String,
+    },
+    /// Deletes history, files and VM for good. The folder of the project stays as it is.
+    DeleteSession {
+        session: String,
+    },
+    DeleteProject {
+        project: String,
+    },
+    /// Tokens since a time in milliseconds since 1970.
+    Usage {
+        since: i64,
+    },
     /// Folders that the user can make a project of.
     Folders {
         device: String,
@@ -367,6 +425,7 @@ pub enum Reply {
         commit: String,
     },
     Undone(FolderPlan),
+    Usage(Vec<UsageRow>),
     /// Port of the hub and path that open the preview.
     Preview {
         port: u16,

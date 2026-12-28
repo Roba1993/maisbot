@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use robos_protocol::{Agent, Entry, FolderPlace, ProjectInfo, Record, Role, SessionInfo};
+use robos_protocol::{Agent, Entry, FolderPlace, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use tokio::sync::watch;
 
@@ -30,7 +30,8 @@ CREATE TABLE projects (
     id TEXT PRIMARY KEY,
     origin TEXT NOT NULL,
     name TEXT NOT NULL,
-    created INTEGER NOT NULL
+    created INTEGER NOT NULL,
+    internet INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE members (
     project TEXT NOT NULL REFERENCES projects,
@@ -101,6 +102,11 @@ CREATE TABLE states (
     branch TEXT NOT NULL,
     PRIMARY KEY (session, number)
 ) STRICT;
+-- VMs of deleted sessions whose device has not deleted them yet.
+CREATE TABLE removals (
+    session TEXT PRIMARY KEY,
+    device TEXT NOT NULL REFERENCES devices
+) STRICT;
 -- The files as last synchronized, also in the middle of a turn.
 CREATE TABLE live (
     session TEXT PRIMARY KEY REFERENCES sessions,
@@ -163,7 +169,7 @@ fn set_live(tx: &Transaction, session: &str, new: &Snapshot) -> Result<()> {
 }
 
 fn add_project(tx: &Transaction, user: &str, id: &str, name: &str) -> Result<()> {
-    tx.execute("INSERT INTO projects SELECT ?1, id, ?2, ?3 FROM hub", params![id, name, now()])?;
+    tx.execute("INSERT INTO projects SELECT ?1, id, ?2, ?3, 1 FROM hub", params![id, name, now()])?;
     tx.execute("INSERT INTO members VALUES (?1, ?2, 'owner')", [id, user])?;
     Ok(())
 }
@@ -202,9 +208,9 @@ impl Db {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
         let tx = connection.transaction()?;
         match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 5;"))?,
-            5 => {}
-            1..=4 => bail!("the database comes from an early test version; start with an empty data folder"),
+            0 => tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 6;"))?,
+            6 => {}
+            1..=5 => bail!("the database comes from an early test version; start with an empty data folder"),
             newer => bail!("the database has version {newer}; it needs a newer robos"),
         }
         let latest = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |row| row.get(0))?;
@@ -359,7 +365,7 @@ impl Db {
     pub fn projects(&self, user: &str) -> Result<Vec<ProjectInfo>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT p.id, p.name, m.role, f.device, f.path
+                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet
                  FROM projects p JOIN members m ON m.project = p.id LEFT JOIN folders f ON f.project = p.id
                  WHERE m.user = ?1 ORDER BY p.created, p.id",
             )?;
@@ -368,7 +374,8 @@ impl Db {
             while let Some(row) = rows.next()? {
                 let place = (row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?);
                 let folder = if let (Some(device), Some(path)) = place { Some(FolderPlace { device, path }) } else { None };
-                all.push(ProjectInfo { id: row.get(0)?, name: row.get(1)?, role: role(&row.get::<_, String>(2)?)?, folder });
+                let role = role(&row.get::<_, String>(2)?)?;
+                all.push(ProjectInfo { id: row.get(0)?, name: row.get(1)?, role, folder, internet: row.get(5)? });
             }
             Ok(all)
         })
@@ -467,6 +474,97 @@ impl Db {
         })
     }
 
+    pub fn change_project(&self, project: &str, name: &str, internet: bool) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE projects SET name = ?2, internet = ?3 WHERE id = ?1", params![project, name, internet])?;
+            Ok(())
+        })
+    }
+
+    pub fn rename_session(&self, session: &str, title: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE sessions SET title = ?2 WHERE id = ?1", [session, title])?;
+            Ok(())
+        })
+    }
+
+    pub fn sessions_of(&self, project: &str) -> Result<Vec<String>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare("SELECT id FROM sessions WHERE project = ?1")?;
+            Ok(statement.query_map([project], |row| row.get(0))?.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// Forgets the session and remembers that its VM has to go.
+    pub fn delete_session(&self, session: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO removals SELECT id, device FROM sessions WHERE id = ?1 AND device IS NOT NULL",
+                [session],
+            )?;
+            for table in ["applies", "live", "states", "events", "turns", "threads"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE session = ?1"), [session])?;
+            }
+            tx.execute("DELETE FROM sessions WHERE id = ?1", [session])?;
+            Ok(())
+        })
+    }
+
+    /// Forgets a project without sessions.
+    pub fn delete_project(&self, project: &str) -> Result<()> {
+        self.write(|tx| {
+            for table in ["folders", "members"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE project = ?1"), [project])?;
+            }
+            tx.execute("DELETE FROM projects WHERE id = ?1", [project])?;
+            Ok(())
+        })
+    }
+
+    pub fn removals(&self, device: &str) -> Result<Vec<String>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare("SELECT session FROM removals WHERE device = ?1")?;
+            Ok(statement.query_map([device], |row| row.get(0))?.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub fn removed(&self, device: &str, session: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM removals WHERE device = ?1 AND session = ?2", [device, session])?;
+            Ok(())
+        })
+    }
+
+    /// Tokens in the user's projects since a time.
+    pub fn usage(&self, user: &str, since: i64) -> Result<Vec<UsageRow>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT s.project, t.agent, count(*), sum(e.entry ->> '$.usage.input'), sum(e.entry ->> '$.usage.output')
+                 FROM events e JOIN turns t ON t.id = e.turn JOIN sessions s ON s.id = e.session
+                 JOIN members m ON m.project = s.project
+                 WHERE m.user = ?1 AND e.at >= ?2 AND e.entry ->> 'type' = 'done'
+                 GROUP BY s.project, t.agent ORDER BY 4 DESC",
+            )?;
+            let mut rows = statement.query(params![user, since])?;
+            let mut all = Vec::new();
+            while let Some(row) = rows.next()? {
+                let count = |ix| row.get::<_, i64>(ix).map(i64::unsigned_abs);
+                let usage = Usage { input: count(3)?, output: count(4)? };
+                let agent = agent(&row.get::<_, String>(1)?)?;
+                all.push(UsageRow { project: row.get(0)?, agent, turns: count(2)?, usage });
+            }
+            Ok(all)
+        })
+    }
+
+    /// Whether VMs of the session reach the internet.
+    pub fn internet(&self, session: &str) -> Result<bool> {
+        self.read(|connection| {
+            let sql = "SELECT p.internet FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
+            Ok(connection.query_row(sql, [session], |row| row.get(0))?)
+        })
+    }
+
     pub fn project_of(&self, session: &str) -> Result<String> {
         self.read(|connection| {
             Ok(connection.query_row("SELECT project FROM sessions WHERE id = ?1", [session], |row| row.get(0))?)
@@ -483,7 +581,10 @@ impl Db {
                     EXISTS (SELECT 1 FROM turns WHERE session = s.id AND state = 'running'),
                     (SELECT count(*) FROM turns WHERE session = s.id),
                     (SELECT max(number) FROM states WHERE session = s.id),
-                    EXISTS (SELECT 1 FROM applies WHERE session = s.id AND NOT undone)
+                    EXISTS (SELECT 1 FROM applies WHERE session = s.id AND NOT undone),
+                    coalesce((SELECT entry ->> 'type' FROM events WHERE session = s.id
+                        AND entry ->> 'type' IN ('done', 'failed', 'stopped', 'interrupted') ORDER BY seq DESC LIMIT 1)
+                        IN ('failed', 'interrupted'), 0)
                  FROM sessions s JOIN members m ON m.project = s.project
                  WHERE m.user = ?1 ORDER BY s.created, s.id",
             )?;
@@ -498,6 +599,7 @@ impl Db {
                     turns: row.get(6)?,
                     saved: row.get(7)?,
                     applied: row.get(8)?,
+                    failed: row.get(9)?,
                 })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -660,7 +762,7 @@ mod tests {
         let (second, _) = db.queue_turn("a", Agent::Codex, Some("m"), "two").unwrap();
         assert_eq!(db.start_next("a").unwrap().unwrap().id, first);
         assert!(db.start_next("a").unwrap().is_none());
-        db.end_turn("a", first, &Entry::Done { usage: String::new() }).unwrap();
+        db.end_turn("a", first, &Entry::Done { usage: Usage::default() }).unwrap();
         let next = db.start_next("a").unwrap().unwrap();
         assert_eq!((next.id, next.agent, next.model.as_deref()), (second, Agent::Codex, Some("m")));
     }
@@ -731,5 +833,26 @@ mod tests {
         assert!(db.see_device("d", &user, "x").is_err());
         // The clock may have been wrong; the first one stays the first.
         assert_eq!(db.first_user().unwrap(), user);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_session_leaves_only_its_vm_to_remove() {
+        let db = Db::memory();
+        let user = db.first_user().unwrap();
+        db.see_device("d", &user, "alpha").unwrap();
+        let project = db.create_project(&user, "p").unwrap();
+        let session = db.create_session(&project, "s", Some("d"), None).unwrap();
+        let (turn, _) = db.queue_turn(&session, Agent::Codex, None, "hi").unwrap();
+        db.start_next(&session).unwrap();
+        db.add_snapshot(&session, Some(turn), &Snapshot::default(), 1).unwrap();
+        db.end_turn(&session, turn, &Entry::Done { usage: Usage { input: 5, output: 2 } }).unwrap();
+        assert_eq!(db.usage(&user, 0).unwrap()[0].usage, Usage { input: 5, output: 2 });
+        assert!(db.usage(&user, i64::MAX).unwrap().is_empty() && db.usage("other", 0).unwrap().is_empty());
+        db.delete_session(&session).unwrap();
+        db.delete_project(&project).unwrap();
+        assert!(db.sessions(&user).unwrap().is_empty() && db.projects(&user).unwrap().is_empty());
+        assert_eq!(db.removals("d").unwrap(), std::slice::from_ref(&session));
+        db.removed("d", &session).unwrap();
+        assert!(db.removals("d").unwrap().is_empty());
     }
 }

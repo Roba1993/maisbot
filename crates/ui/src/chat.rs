@@ -11,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use robos_api::{Agent, Entry, Record};
 
-use crate::{app::Robos, text::Language};
+use crate::{app::Robos, panels::short, text::Language};
 
 #[derive(Clone)]
 enum Item {
@@ -69,7 +69,7 @@ impl Chat {
             Entry::Waiting { reason } => line("waiting", reason, false),
             Entry::Saved { number, files } => line("files_saved", format!("{files}|{number}"), false),
             Entry::Note { text } => line("", text, false),
-            Entry::Done { usage } => line("done", usage, false),
+            Entry::Done { usage } => line("done", format!("{} → {} Tokens", short(usage.input), short(usage.output)), false),
             Entry::Failed { error } => line("failed", error, true),
             Entry::Stopped => line("stopped", String::new(), false),
             Entry::Interrupted => line("interrupted", String::new(), true),

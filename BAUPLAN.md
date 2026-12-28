@@ -230,6 +230,12 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Mit einem echten Ablauf geprüft, mit und ohne Git: eigene Änderung an anderer Stelle wird zusammengeführt, an derselben Stelle als Konflikt gezeigt, Rückgängig stellt den Ordner wieder her.
 - Neue Sessions lesen den Ordner frisch ein.
 
+**Stand Meilenstein 6 (2026-12-28):** Grenzen, Warteschlange, Verbrauch, Projektregeln, Einstellungen, Löschen und Sicherung sind da. Es fehlt der Praxistest über eine Woche.
+
+- Höchstens 8 KIs gleichzeitig (`ROBOS_MAX_AGENTS`), weitere Aufgaben warten sichtbar. Sind alle VM-Plätze belegt, macht die am längsten ungenutzte VM Platz.
+- Beide KIs befolgen `CLAUDE.md` oder `AGENTS.md`. robos liest die Datei zu Beginn jeder Aufgabe aus der Kopie im Hub.
+- Je Projekt lässt sich das Internet sperren. Geprüft: Die KI arbeitet weiter, die VM erreicht nichts mehr. Eine Liste erlaubter Adressen gibt es noch nicht.
+
 ## 11. Größte Risiken
 
 | Risiko | Wann geklärt | Ausweg |

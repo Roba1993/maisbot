@@ -2,13 +2,16 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use robos_protocol::{AgentEvent, Entry, ToBridge, Turn};
+use robos_protocol::{Agent, AgentEvent, Entry, ToBridge, Turn};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{Hub, db::TurnRow, random_code, runner_link::Link};
 
 /// A cancelled command gets 2 s to end; only then the files are final.
 const COMMANDS_END: Duration = Duration::from_secs(3);
+
+/// Larger rules are left out; an agent can still read the file itself.
+const RULES_LIMIT: usize = 64 * 1024;
 
 /// Starts the next waiting turn of the session unless one is running.
 pub fn start(hub: &Arc<Hub>, session: &str) -> Result<()> {
@@ -83,11 +86,38 @@ impl Drop for Access<'_> {
     }
 }
 
+/// The project's own rules, from the file for this agent or else from the one for the other.
+async fn rules(hub: &Hub, turn: &TurnRow) -> Result<Option<String>> {
+    let Some(live) = hub.db.live(&turn.session)? else { return Ok(None) };
+    let place = hub.place(&turn.session)?;
+    let names = match turn.agent {
+        Agent::Claude => ["CLAUDE.md", "AGENTS.md"],
+        Agent::Codex => ["AGENTS.md", "CLAUDE.md"],
+    };
+    for name in names {
+        if let Some(text) = hub.files.read(&place, &live.commit, name, RULES_LIMIT).await?
+            && !text.trim().is_empty()
+        {
+            return Ok(Some(format!("Rules of this project from its file {name}:\n\n{text}")));
+        }
+    }
+    Ok(None)
+}
+
 async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
     let record = |entry: Entry| hub.db.append(&turn.session, Some(turn.id), &entry);
     if let Some(reason) = hub.missing_device(&turn.session)? {
         record(Entry::Waiting { reason })?;
     }
+    // First the device, so a missing one does not take a place from others.
+    hub.device(&turn.session).await?;
+    let _place = match hub.places.clone().try_acquire_owned() {
+        Ok(place) => place,
+        Err(_) => {
+            record(Entry::Waiting { reason: format!("{} agents are already working", hub.max_agents) })?;
+            hub.places.clone().acquire_owned().await?
+        }
+    };
     let link = hub.machine(&turn.session, true).await?;
     // Changes without a state yet, for example of a turn that was cut off, get their own state.
     save(hub, &link, &turn.session, None).await;
@@ -112,6 +142,7 @@ async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
         model: turn.model.clone(),
         thread: hub.db.thread(&turn.session, turn.agent)?,
         prompt: turn.prompt.clone(),
+        rules: rules(hub, turn).await?,
     };
     if bridge.send(ToBridge::Turn(message)).is_err() {
         return Ok(Entry::Interrupted);
@@ -129,6 +160,7 @@ async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
             AgentEvent::ThreadLost => hub.db.set_thread(&turn.session, turn.agent, None)?,
             AgentEvent::Text { text } => drop(record(Entry::Text { text })?),
             AgentEvent::Tool { name, detail } => drop(record(Entry::Tool { name, detail })?),
+            AgentEvent::Limits { .. } | AgentEvent::Models { .. } => {}
             AgentEvent::Done { usage } => return Ok(Entry::Done { usage }),
             AgentEvent::Failed { error } => return Ok(Entry::Failed { error }),
         }

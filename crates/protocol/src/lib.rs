@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -111,6 +111,11 @@ pub enum ToRunner {
     EnsureVm {
         request: u32,
         session: String,
+        internet: bool,
+    },
+    /// Deletes the VM of a deleted session. Answered by `VmRemoved`.
+    RemoveVm {
+        session: String,
     },
     Open {
         stream: u32,
@@ -138,16 +143,27 @@ pub enum FromRunner {
         version: u32,
         id: String,
         name: String,
+        max_vms: u32,
     },
     /// Whether the VM is new, or why it could not start.
     VmReady {
         request: u32,
-        result: Result<bool, String>,
+        result: Result<bool, VmError>,
+    },
+    VmRemoved {
+        session: String,
     },
     Output {
         stream: u32,
         output: ExecOutput,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum VmError {
+    /// All VMs of the device are working.
+    Full,
+    Other(String),
 }
 
 /// One message for an agent. `token` opens commands in this session's VM only, until the turn ends.
@@ -161,6 +177,8 @@ pub struct Turn {
     /// The agent's own chat id from an earlier turn.
     pub thread: Option<String>,
     pub prompt: String,
+    /// What the project's own files tell every agent.
+    pub rules: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,7 +197,15 @@ pub enum AgentEvent {
         detail: String,
     },
     Done {
-        usage: String,
+        usage: Usage,
+    },
+    Limits {
+        limits: Vec<Limit>,
+    },
+    /// What the user can choose from. Belongs to no turn.
+    Models {
+        agent: Agent,
+        models: Vec<String>,
     },
     Failed {
         error: String,

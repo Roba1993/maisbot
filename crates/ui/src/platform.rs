@@ -195,6 +195,14 @@ mod web {
     }
 }
 
+/// Milliseconds since 1970.
+pub fn now() -> i64 {
+    #[cfg(target_family = "wasm")]
+    return js_sys::Date::now() as i64;
+    #[cfg(not(target_family = "wasm"))]
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64)
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub use native::{connect, load, save};
 #[cfg(target_family = "wasm")]

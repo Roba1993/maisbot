@@ -10,6 +10,9 @@ use anyhow::{Context, Result};
 use robos_protocol::{Agent, AgentEvent, FromBridge, Local, LocalHello, ToBridge, Turn, VERSION};
 use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
 
+/// Names that Claude Code resolves to the newest model of each kind.
+const CLAUDE_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+
 #[derive(Clone)]
 pub struct Settings {
     socket: PathBuf,
@@ -72,9 +75,22 @@ async fn serve(settings: &Settings, codex: &Arc<codex::Codex>) -> Result<()> {
     tx.send(&LocalHello::Bridge { version: VERSION }).await?;
     tracing::info!("connected to the hub");
     let (to, mut outgoing) = mpsc::unbounded_channel();
+    let claude = CLAUDE_MODELS.map(Into::into).to_vec();
+    to.send(FromBridge { turn: 0, event: AgentEvent::Models { agent: Agent::Claude, models: claude } }).ok();
     let mut running = HashMap::new();
     // Dropping the set at the end stops all turns.
     let mut tasks = JoinSet::new();
+    tasks.spawn({
+        let (codex, to) = (codex.clone(), to.clone());
+        async move {
+            match codex.models().await {
+                Ok(models) => {
+                    to.send(FromBridge { turn: 0, event: AgentEvent::Models { agent: Agent::Codex, models } }).ok();
+                }
+                Err(error) => tracing::warn!("models of Codex: {error:#}"),
+            }
+        }
+    });
     loop {
         tokio::select! {
             Some(message) = outgoing.recv() => tx.send(&message).await?,

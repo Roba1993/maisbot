@@ -26,6 +26,7 @@ robos log <session> [--follow]                        show the stored history
 robos stop <session>                                  stop the current and all waiting tasks
 robos diff <session>                                  show all changes since the start
 robos apply <session> [--write]                       show what would change in the project's folder, or change it
+robos delete <session>                                delete its history, files and VM for good
 robos undo <session>                                  take back the last change of the folder
 robos preview <session> <port>                        open a port of the VM through the hub
 robos exec <session> <command> [arguments]            run a command in the VM
@@ -138,7 +139,7 @@ fn print(record: &Record) {
         Entry::Waiting { reason } => println!("[waiting] {reason}"),
         Entry::Saved { number, files } => println!("[saved] state {number}, {files} files changed"),
         Entry::Note { text } => println!("[note] {text}"),
-        Entry::Done { usage } => println!("[done] {usage}"),
+        Entry::Done { usage } => println!("[done] {} tokens in, {} out", usage.input, usage.output),
         Entry::Failed { error } => println!("[failed] {error}"),
         Entry::Stopped => println!("[stopped]"),
         Entry::Interrupted => println!("[interrupted] the hub or the agents were restarted; send a message to go on"),
@@ -307,6 +308,7 @@ fn main() -> Result<()> {
             show_plan(&plan);
             Ok(())
         }
+        ["delete", session] => hub.call(&Call::DeleteSession { session: hub.session(session)? }).map(drop),
         ["undo", session] => {
             let Reply::Undone(plan) = hub.call(&Call::Undo { session: hub.session(session)? })? else {
                 bail!("unexpected answer")
