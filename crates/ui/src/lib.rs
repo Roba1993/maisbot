@@ -13,6 +13,7 @@ mod load;
 mod logo;
 mod look;
 mod network;
+mod newyear;
 mod panels;
 mod platform;
 mod speech;
@@ -38,6 +39,7 @@ pub fn launch(cx: &mut App) {
             Cow::Borrowed(include_bytes!("../fonts/JetBrainsMono-Regular.ttf").as_slice()),
         ])
         .expect("fonts load");
+    cx.set_reduce_motion(platform::less_motion());
     look::init(cx);
     typing::init(cx);
     gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| app::Maisbot::new(window, cx)))

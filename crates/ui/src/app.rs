@@ -70,7 +70,7 @@ const TABS: [(View, &str); 6] = [
     (View::Files, "files"),
     (View::Browser, "browser"),
     (View::Console, "console"),
-    (View::Machine, "machine"),
+    (View::Machine, "performance"),
 ];
 
 /// How often the browser page looks for servers in the VM.

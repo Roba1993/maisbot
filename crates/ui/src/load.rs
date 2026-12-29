@@ -143,7 +143,10 @@ impl Maisbot {
         let Some(info) = self.current() else { return page };
         let vm = self.load.iter().flat_map(|device| &device.vms).find(|(id, _)| *id == info.id).map(|(_, load)| load);
         let state = match vm {
-            Some(load) => format!("VM {} {}", text("running_for"), length(load.now.uptime as i64 / 60)).into(),
+            Some(load) => {
+                let uptime = length(load.now.uptime as i64 / 60);
+                format!("{}, {} {uptime}", text("only_this_vm"), text("running_for")).into()
+            }
             None => text("machine_off"),
         };
         let head = h_flex().gap_2().flex_wrap().children(info.device.clone()).child(self.hint(state, cx));

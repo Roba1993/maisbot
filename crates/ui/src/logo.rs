@@ -23,3 +23,9 @@ pub fn small(cx: &App) -> Img {
     static KEPT: OnceLock<Arc<RenderImage>> = OnceLock::new();
     draw(&KEPT, include_str!("../../../assets/logo/maisbot-small.svg"), 20., cx)
 }
+
+/// For the days around the turn of the year.
+pub fn hat(cx: &App) -> Img {
+    static KEPT: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    draw(&KEPT, include_str!("../../../assets/logo/party-hat.svg"), 50., cx)
+}

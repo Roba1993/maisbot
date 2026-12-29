@@ -260,6 +260,37 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64)
 }
 
+/// Whether the user has asked the system for less motion.
+pub fn less_motion() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        let query = web_sys::window().and_then(|window| window.match_media("(prefers-reduced-motion: reduce)").ok().flatten());
+        query.is_some_and(|query| query.matches())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ask =
+            std::process::Command::new("/usr/bin/defaults").args(["read", "com.apple.universalaccess", "reduceMotion"]).output();
+        ask.is_ok_and(|answer| answer.stdout.trim_ascii() == b"1")
+    }
+    #[cfg(not(any(target_family = "wasm", target_os = "macos")))]
+    false
+}
+
+/// Month and day where the user is.
+pub fn today() -> (u8, u8) {
+    #[cfg(target_family = "wasm")]
+    {
+        let now = js_sys::Date::new_0();
+        (now.get_month() as u8 + 1, now.get_date() as u8)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let now = jiff::ZonedDateTime::now();
+        (now.month() as u8, now.day() as u8)
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub use native::{connect, linked_code, load, page, pair, save};
 #[cfg(target_family = "wasm")]

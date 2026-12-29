@@ -158,7 +158,7 @@ A web server in a VM opens in your own browser with *Open outside* in the browse
 the button is filled while a server runs. If there are several, you choose one.
 
 Under Load the interface shows what each device and each running VM uses: processor, memory, disk and network, with
-the last 10 minutes. The VM tab of a session shows the same for its own VM, and what the VM may reach.
+the last 10 minutes. The Performance tab of a session shows the same for its own VM, and what the VM may reach.
 
 You can change the AI or the model in the middle of a session. With your next message the other AI gets what it missed:
 messages, answers and which tools were used, at most about 10,000 tokens of the newest. This also goes to its provider.

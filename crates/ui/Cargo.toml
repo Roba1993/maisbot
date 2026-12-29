@@ -26,6 +26,7 @@ image = { version = "0.25", default-features = false }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 gethostname = "1.1.0"
+jiff = "1.1"
 maisbot-pair.workspace = true
 maisbot-voice = { workspace = true, features = ["client", "compute"] }
 tokio.workspace = true
@@ -37,4 +38,4 @@ js-sys = "0.3"
 maisbot-voice = { workspace = true, features = ["client"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["BinaryType", "CloseEvent", "Location", "MessageEvent", "Navigator", "Storage", "WebSocket", "Window"] }
+web-sys = { version = "0.3", features = ["BinaryType", "CloseEvent", "Location", "MediaQueryList", "MessageEvent", "Navigator", "Storage", "WebSocket", "Window"] }

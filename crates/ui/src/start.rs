@@ -131,7 +131,7 @@ impl Maisbot {
                 .w_full()
                 .max_w(scaled(680.))
                 .gap_3()
-                .child(h_flex().justify_center().child(crate::logo::large(cx)))
+                .child(h_flex().justify_center().child(crate::newyear::mascot(cx)))
                 .child(div().text_xl().text_center().child(text("chat_title")))
                 .child(field.child(self.render_composer(None, true, cx)))
                 .child(self.hint(text("chat_hint"), cx).text_center());
