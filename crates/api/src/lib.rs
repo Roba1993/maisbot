@@ -404,6 +404,44 @@ pub struct Task {
     pub session: Option<String>,
 }
 
+/// What an automation waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Trigger {
+    /// `at` counts minutes since midnight in the time zone of the user, `days` from 1 for Monday to 7.
+    Time {
+        at: u16,
+        days: Vec<u8>,
+        zone: String,
+    },
+    Every {
+        hours: u32,
+    },
+    /// A task of the project is done.
+    TaskDone,
+    /// A service in one of the project's sessions has crashed. The AI then works there.
+    ServiceFailed,
+}
+
+/// Work that an AI begins by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Automation {
+    /// 0 for a new one.
+    pub id: i64,
+    pub project: String,
+    pub name: String,
+    pub text: String,
+    pub trigger: Trigger,
+    pub ai: String,
+    pub model: Option<String>,
+    pub enabled: bool,
+    /// Milliseconds since 1970, as is `last`.
+    pub next: Option<i64>,
+    pub last: Option<i64>,
+    /// Where it worked last.
+    pub session: Option<String>,
+}
+
 /// Answer to a request that created something.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Created {
@@ -763,10 +801,12 @@ pub struct Overview {
     pub tools: Vec<Tool>,
     #[serde(default)]
     pub tasks: Vec<Task>,
+    #[serde(default)]
+    pub automations: Vec<Automation>,
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 18;
+pub const API_VERSION: u32 = 19;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -930,6 +970,15 @@ pub enum Call {
     /// Stops all tasks that run or wait.
     StopTasks {
         project: String,
+    },
+    SaveAutomation(Automation),
+    DeleteAutomation {
+        project: String,
+        id: i64,
+    },
+    RunAutomation {
+        project: String,
+        id: i64,
     },
     /// Programs that go on running in the VM. Does not start the VM.
     Services {

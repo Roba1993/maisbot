@@ -40,7 +40,7 @@ impl TasksView {
 
 impl Maisbot {
     /// The project whose page is open.
-    fn planned_project(&self) -> Option<String> {
+    pub fn planned_project(&self) -> Option<String> {
         self.current().filter(|info| info.planner).map(|info| info.project.clone())
     }
 

@@ -215,6 +215,7 @@ pub async fn call(
             all.projects.retain(|project| inside(Some(&project.id)).is_ok());
             all.sessions.retain(|session| inside(Some(&session.project)).is_ok());
             all.tasks.clear();
+            all.automations.clear();
             return Ok(serde_json::to_string(&all)?);
         }
         "create_project" if limit.is_some() => return inside(None).map(|()| String::new()),

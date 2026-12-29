@@ -313,6 +313,12 @@ still missing. For something small, start a session directly with the plus next 
 A chat that belongs to no project is for all other questions. It can also look into all your projects, start sessions and
 add tasks; Maisbot asks you before every change.
 
+### Automation
+
+Under Automation on the page of a project, an AI begins by itself: at a time on chosen days, every few hours, after each
+finished task, or when a service has crashed. Every run is a session that you can open. After three crashes within an hour
+the automation switches itself off, so it cannot use up your AI.
+
 ## App
 
 The same interface as in the browser, as a native window. It connects with a code like a device:

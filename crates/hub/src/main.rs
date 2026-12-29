@@ -1,6 +1,7 @@
 //! The central server: connects clients, the agent bridge and runners.
 mod ais;
 mod auth;
+mod automations;
 mod backup;
 mod client;
 mod command;
@@ -907,6 +908,7 @@ async fn main() -> Result<()> {
         turns::start(&hub, &session)?;
     }
     tokio::spawn(plugins::clock(hub.clone(), Duration::from_secs(15)));
+    tokio::spawn(automations::clock(hub.clone(), Duration::from_secs(20)));
     let web = env::var_os("MAISBOT_WEB").map(PathBuf::from);
     let previews = preview::app(hub.clone());
     let app = interface(app(hub), web.as_deref());

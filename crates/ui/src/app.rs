@@ -25,6 +25,7 @@ use maisbot_api::{
 use crate::{
     access::AccessView,
     ais::{self, AisView},
+    automations::AutomationsView,
     browser::{Browser, key_input},
     changes::{Changes, Range},
     chat::Chat,
@@ -63,6 +64,7 @@ enum View {
     Chat,
     /// Tasks and sessions of the project, beside its planner.
     Tasks,
+    Automations,
     Sessions,
     Changes,
     Files,
@@ -83,7 +85,8 @@ const TABS: [(View, &str); 7] = [
 ];
 
 /// The page of a project: its planner with what belongs to it.
-const PROJECT_TABS: [(View, &str); 3] = [(View::Chat, "planner"), (View::Tasks, "task_list"), (View::Sessions, "sessions")];
+const PROJECT_TABS: [(View, &str); 4] =
+    [(View::Chat, "planner"), (View::Tasks, "task_list"), (View::Automations, "automations"), (View::Sessions, "sessions")];
 
 /// How often the browser page looks for servers in the VM.
 const PORTS_PAUSE: Duration = Duration::from_secs(3);
@@ -137,6 +140,7 @@ pub enum Pending {
     Services(services::Wanted),
     /// A task was saved; the fields for it are empty again.
     Task,
+    Automation,
     /// With the call, to send it again after the passkey was used.
     Ais(ais::Wanted, Box<Call>),
     Load,
@@ -170,6 +174,7 @@ pub struct Maisbot {
     pub console: Console,
     pub services: ServicesView,
     pub tasks: TasksView,
+    pub automations: AutomationsView,
     /// A new project that opens as soon as it is known.
     wanted: Option<String>,
     /// Open while a new project is described.
@@ -262,6 +267,7 @@ impl Maisbot {
             console: Console::new(cx),
             services: ServicesView::new(window, cx),
             tasks: TasksView::new(window, cx),
+            automations: AutomationsView::new(window, cx),
             wanted: None,
             picker: None,
             panel: None,
@@ -547,6 +553,7 @@ impl Maisbot {
                 (Some(Pending::Pair { code }), Ok(Reply::Pair(info))) => self.access.found = Some((code, info)),
                 (Some(Pending::Connectors(wanted)), result) => self.connectors_answer(wanted, result, window, cx),
                 (Some(Pending::Task), Ok(_)) => self.tasks.close(),
+                (Some(Pending::Automation), Ok(_)) => self.automations.close(),
                 (Some(Pending::Services(wanted)), result) => self.services_answer(wanted, result, window, cx),
                 (Some(Pending::Ais(wanted, call)), result) => self.ais_answer(wanted, *call, result, window, cx),
                 (Some(Pending::Panel), Ok(_)) => self.panel = None,
@@ -645,6 +652,7 @@ impl Maisbot {
             self.chat = Some(Chat::new(session));
             self.pictures.forget();
             self.tasks.close();
+            self.automations.close();
             self.changes.clear(cx);
             self.files = Files::default();
             (self.plan, self.writing) = (None, false);
@@ -928,6 +936,14 @@ impl Maisbot {
         self.call(call, Pending::Panel);
     }
 
+    pub fn choose_ai(&mut self, ai: String, model: Option<String>) {
+        match model {
+            Some(model) => self.models.insert(ai.clone(), model),
+            None => self.models.remove(&ai),
+        };
+        self.ai = Some(ai);
+    }
+
     /// Lets the user choose the AI and its model in one menu.
     pub fn model_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let current = self.chosen_ai()?;
@@ -965,11 +981,7 @@ impl Maisbot {
                     let (maisbot, ai, model) = (maisbot.clone(), ai.clone(), model.clone());
                     menu.item(PopupMenuItem::new(label.clone()).checked(*checked).on_click(move |_, _, cx| {
                         _ = maisbot.update(cx, |this, cx| {
-                            this.ai = Some(ai.clone());
-                            match &model {
-                                Some(model) => this.models.insert(ai.clone(), model.clone()),
-                                None => this.models.remove(&ai),
-                            };
+                            this.choose_ai(ai.clone(), model.clone());
                             cx.notify();
                         });
                     }))
@@ -1280,6 +1292,7 @@ impl Maisbot {
             }
             View::Chat => self.render_chat(cx).into_any_element(),
             View::Tasks => self.render_tasks(cx).into_any_element(),
+            View::Automations => self.render_automations(cx).into_any_element(),
             View::Sessions => self.render_sessions(cx).into_any_element(),
             View::Changes => {
                 let view = match &self.plan {

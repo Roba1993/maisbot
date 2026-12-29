@@ -26,8 +26,8 @@ enum Item {
         text: Entity<TextViewState>,
         /// Their ids.
         pictures: Vec<String>,
-        /// Nobody typed it.
-        planned: bool,
+        /// What stands above it if nobody typed it.
+        by: Option<&'static str>,
     },
     Text {
         /// Number of the entry.
@@ -299,7 +299,11 @@ impl Chat {
                 if by.as_deref() == Some("check") {
                     line("tasks_checked", String::new(), false)
                 } else {
-                    Item::User { text: markdown(&text.replace('\n', "  \n")), pictures, planned: by.is_some() }
+                    Item::User {
+                        text: markdown(&text.replace('\n', "  \n")),
+                        pictures,
+                        by: by.map(|by| if by == "automation" { "automatic" } else { "from_plan" }),
+                    }
                 }
             }
             Entry::Text { text } => {
@@ -401,12 +405,10 @@ impl Chat {
             let small = || div().text_sm().text_color(theme.muted_foreground);
             match &items[ix] {
                 Item::Name(name) => row.pt_3().child(small().child(name.clone())).into_any_element(),
-                Item::User { text, pictures: ids, planned } => row
+                Item::User { text, pictures: ids, by } => row
                     .py_3()
                     .items_end()
-                    .when(*planned, |row| {
-                        row.child(div().px_4().text_xs().text_color(theme.muted_foreground).child(language.get("from_plan")))
-                    })
+                    .children(by.map(|by| div().px_4().text_xs().text_color(theme.muted_foreground).child(language.get(by))))
                     .child(
                         v_flex()
                             .max_w(relative(0.85))

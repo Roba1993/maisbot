@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::{
     ApiError, Hub,
     auth::Caller,
+    automations,
     connectors::cut,
     db::{Db, Snapshot},
     files::Place,
@@ -334,27 +335,33 @@ async fn advance(hub: &Arc<Hub>, project: &str) -> Result<()> {
 
 async fn begin(hub: &Arc<Hub>, task: &Task, all: &[Task]) -> Result<()> {
     let ai = task.ai.clone().context("no AI was chosen")?;
-    let who = owner(hub, &task.project)?;
     let (session, prompt) = match &task.session {
         Some(session) => (session.clone(), "This task did not finish. Look at what is there and go on with it.".to_owned()),
         None => {
             let before = task.after.and_then(|id| all.iter().find(|task| task.id == id)?.session.clone());
-            let session = match before.map_or_else(|| hub.origin(&task.project), |before| Ok(Some(before)))? {
-                Some(before) => hub.follow_session(&who, &task.project, &task.title, &before).await,
-                None => {
-                    let project = Some(task.project.clone());
-                    let new = NewSession { project, title: task.title.clone(), device: None, tools: Default::default() };
-                    hub.create_session(&who, &new).await
-                }
-            };
+            let session = fresh_session(hub, &task.project, &task.title, before.as_deref()).await?;
             let text = if task.text.is_empty() { task.title.clone() } else { format!("**{}**\n\n{}", task.title, task.text) };
-            (session.map_err(plain)?, text)
+            (session, text)
         }
     };
     hub.db.set_task_session(task.id, &session)?;
     let request = TurnRequest { session: session.clone(), ai, model: task.model.clone(), prompt, pictures: Vec::new() };
     hub.queue(&request, Some(PLAN)).map_err(plain)?;
     turns::start(hub, &session)
+}
+
+/// A session that goes on with the files of `before`, or else with the newest of the project.
+pub async fn fresh_session(hub: &Arc<Hub>, project: &str, title: &str, before: Option<&str>) -> Result<String> {
+    let who = owner(hub, project)?;
+    let before = before.map_or_else(|| hub.origin(project), |before| Ok(Some(before.into())))?;
+    let session = match before {
+        Some(before) => hub.follow_session(&who, project, title, &before).await,
+        None => {
+            let new = NewSession { project: Some(project.into()), title: title.into(), device: None, tools: Default::default() };
+            hub.create_session(&who, &new).await
+        }
+    };
+    session.map_err(plain)
 }
 
 /// Goes on with the plan after a turn of a session.
@@ -371,6 +378,9 @@ pub fn turn_ended(hub: &Arc<Hub>, session: &str, end: &Entry) {
             // The user may also have helped a failed one to its end.
             if !hub.db.set_task(task.id, &[TaskState::Running, TaskState::Failed], to)? {
                 return Ok(());
+            }
+            if done {
+                automations::task_done(&hub, &task).await?;
             }
             go_on(&hub, &task.project, !matches!(end, Entry::Stopped)).await
         };
@@ -463,9 +473,9 @@ pub fn planner_rules(hub: &Hub, session: &str) -> Result<String> {
 
 /// What the AI of a task must know.
 pub fn task_rules(hub: &Hub, session: &str) -> Result<Option<String>> {
-    let task = hub.db.task_of(session)?;
-    Ok(task.map(|_| {
-        "This session is one task of a plan. Nobody watches, so decide small things yourself instead of asking, finish the task \
+    let alone = hub.db.task_of(session)?.is_some() || hub.db.is_automation(session)?;
+    Ok(alone.then(|| {
+        "This session began by itself with one task. Nobody watches, so decide small things yourself instead of asking, finish the task \
          and check that it works. End with a short summary: what you did, how you checked it, and what is still open."
             .into()
     }))

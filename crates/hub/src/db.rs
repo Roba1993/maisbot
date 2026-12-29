@@ -306,8 +306,34 @@ CREATE TRIGGER tasks_session AFTER DELETE ON sessions BEGIN
 END;
 CREATE TRIGGER tasks_project AFTER DELETE ON projects BEGIN DELETE FROM tasks WHERE project = old.id; END;";
 
+/// Work that begins by itself.
+const AUTOMATIONS: &str = "
+CREATE TABLE automations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    name TEXT NOT NULL,
+    text TEXT NOT NULL,
+    on_what TEXT NOT NULL,
+    ai TEXT NOT NULL,
+    model TEXT,
+    enabled INTEGER NOT NULL,
+    next INTEGER,
+    last INTEGER,
+    session TEXT,
+    -- How often it ran in the hour with this number.
+    runs INTEGER NOT NULL DEFAULT 0,
+    hour INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX automations_project ON automations (project);
+CREATE TRIGGER automations_session AFTER DELETE ON sessions BEGIN
+    UPDATE automations SET session = NULL WHERE session = old.id;
+END;
+CREATE TRIGGER automations_project AFTER DELETE ON projects BEGIN DELETE FROM automations WHERE project = old.id; END;
+-- When the crash was that everybody knows about.
+ALTER TABLE services ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 16] = [
+const UPDATES: [&str; 17] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -324,6 +350,7 @@ const UPDATES: [&str; 16] = [
     PICTURES,
     SERVICES,
     TASKS,
+    AUTOMATIONS,
 ];
 
 pub struct Db {
@@ -1469,7 +1496,10 @@ impl Db {
     pub fn set_service(&self, session: &str, new: &Known) -> Result<()> {
         self.write(|tx| {
             let values = params![session, new.name, new.folder, new.command, new.wanted];
-            tx.execute("INSERT OR REPLACE INTO services VALUES (?1, ?2, ?3, ?4, ?5)", values)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO services (session, name, folder, command, wanted) VALUES (?1, ?2, ?3, ?4, ?5)",
+                values,
+            )?;
             Ok(())
         })
     }

@@ -21,6 +21,8 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 rand.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
+# The image of the hub has no time zones of its own.
+jiff = { version = "1.1", features = ["tzdb-bundle-always"] }
 maisbot-protocol.workspace = true
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde.workspace = true

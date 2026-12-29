@@ -16,7 +16,8 @@ use tokio::{
 };
 
 use crate::{
-    ApiError, Hub, PING, auth::Caller, bad_request, check_name, check_network, live, plugins, preview, services, tasks, turns,
+    ApiError, Hub, PING, auth::Caller, automations, bad_request, check_name, check_network, live, plugins, preview, services,
+    tasks, turns,
 };
 
 /// Changes that come close together are sent as one.
@@ -114,6 +115,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::MoveSession { .. }
                                 | Call::Ports { .. }
                                 | Call::StartTasks { .. }
+                                | Call::RunAutomation { .. }
                                 | Call::Services { .. }
                                 | Call::StartService { .. }
                                 | Call::StopService { .. }
@@ -297,6 +299,21 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             tasks::stop(hub, &project)?;
             Reply::Nothing
         }
+        Call::SaveAutomation(new) => {
+            hub.may_project(who, &new.project, Role::Editor)?;
+            hub.db.save_automation(&new)?;
+            Reply::Nothing
+        }
+        Call::DeleteAutomation { project, id } => {
+            hub.may_project(who, &project, Role::Editor)?;
+            hub.db.delete_automation(&project, id)?;
+            Reply::Nothing
+        }
+        Call::RunAutomation { project, id } => {
+            hub.may_project(who, &project, Role::Editor)?;
+            automations::run_now(hub, &project, id).await?;
+            Reply::Nothing
+        }
         Call::Services { session } => {
             hub.may_session(who, &session, Role::Viewer)?;
             Reply::Services(services::list(hub, &session).await?)
@@ -468,6 +485,7 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
         manages_ais,
         limits: hub.reports.borrow().limits.clone(),
         tasks: hub.db.all_tasks(&who.user)?,
+        automations: hub.db.all_automations(&who.user)?,
     })
 }
 

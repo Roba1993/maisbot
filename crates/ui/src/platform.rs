@@ -294,6 +294,18 @@ pub fn less_motion() -> bool {
     false
 }
 
+/// Name of the time zone where the user is.
+pub fn zone() -> String {
+    #[cfg(target_family = "wasm")]
+    let name = {
+        let format = js_sys::Intl::DateTimeFormat::new(&js_sys::Array::new(), &js_sys::Object::new());
+        js_sys::Reflect::get(&format.resolved_options(), &"timeZone".into()).ok().and_then(|name| name.as_string())
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let name = jiff::tz::TimeZone::system().iana_name().map(Into::into);
+    name.unwrap_or_else(|| "UTC".into())
+}
+
 /// Month and day where the user is.
 pub fn today() -> (u8, u8) {
     #[cfg(target_family = "wasm")]

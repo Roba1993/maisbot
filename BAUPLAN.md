@@ -371,3 +371,16 @@ ihre Session sehen darf.
   Nachricht und sieht nach, was entstanden ist. Hat der Nutzer angehalten oder nie mit ihm gesprochen, entfällt das.
 - **Standard-Chats** gehören zu keinem Projekt. Sie finden über `find_tools` die Werkzeuge von Maisbot und können so in allen
   Projekten des Nutzers nachsehen, Sessions starten und Aufgaben anlegen. Vor jeder Änderung fragt Maisbot.
+
+## 21. Automatik
+
+**Stand 2026-12-29:** umgesetzt, alle Auslöser in echten VMs geprüft.
+
+- Eine Automatik besteht aus Auslöser, Auftrag und KI und gehört zu einem Projekt. Auslöser: Uhrzeit an gewählten Tagen
+  (in der Zeitzone des Nutzers), alle paar Stunden, eine Aufgabe ist fertig, ein Dienst ist abgestürzt. Auslöser von außen
+  (Webhooks, fremde GitHub-Issues) gibt es bewusst nicht.
+- Jeder Lauf ist eine neue Session mit den neuesten Dateien. Nach einem Absturz arbeitet die KI in der Session des Dienstes
+  und bekommt das Ende seiner Ausgabe. Ist der letzte Lauf noch beschäftigt, fällt einer aus.
+- War der Hub zur Uhrzeit aus, holt er den Lauf einmal nach.
+- Der Hub sieht alle 20 Sekunden nach Diensten in laufenden VMs. Als Absturz zählt nur, was mindestens drei Sekunden lief
+  und mit einem Fehler endete. Nach drei Abstürzen in einer Stunde schaltet sich die Automatik aus.

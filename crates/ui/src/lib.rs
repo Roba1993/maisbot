@@ -2,6 +2,7 @@
 mod access;
 mod ais;
 mod app;
+mod automations;
 mod browser;
 mod changes;
 mod chat;
