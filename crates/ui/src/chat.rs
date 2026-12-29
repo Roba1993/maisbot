@@ -289,7 +289,8 @@ impl Chat {
                     _ => ai.into(),
                 };
                 self.ai = ai;
-                Item::User { text: markdown(&text), pictures }
+                // Two spaces keep the line breaks, which Markdown would otherwise join.
+                Item::User { text: markdown(&text.replace('\n', "  \n")), pictures }
             }
             Entry::Text { text } => {
                 if let Some((_, ix)) = self.draft.take()

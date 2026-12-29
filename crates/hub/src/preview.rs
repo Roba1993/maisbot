@@ -159,12 +159,7 @@ pub async fn ports(hub: &Hub, session: &str) -> Result<Vec<u16>> {
 
 /// The ports that `connect` reaches; nothing if the VM does not run.
 async fn reachable(hub: &Hub, session: &str) -> Result<Option<(Arc<Link>, BTreeSet<u16>)>> {
-    let Some((device, _)) = hub.db.device_of(session)? else { return Ok(None) };
-    let Some(link) = hub.runners.borrow().get(&device).cloned() else { return Ok(None) };
-    // Locked while the VM starts.
-    if !link.ready(session).try_lock().is_ok_and(|ready| *ready) {
-        return Ok(None);
-    }
+    let Some(link) = hub.running_machine(session)? else { return Ok(None) };
     let spec = ExecSpec::new(["cat", "/proc/net/tcp", "/proc/net/tcp6"]);
     let result = link.open(session, spec).await?.collect(&[][..], 1024 * 1024).await?;
     let ports = listening(&String::from_utf8_lossy(&result.stdout));

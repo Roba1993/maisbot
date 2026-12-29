@@ -654,6 +654,31 @@ pub struct Load {
     pub uptime: u64,
 }
 
+/// A program that goes on running in a VM.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Service {
+    /// `#` and the number of the process if nobody started it as a service.
+    pub name: String,
+    pub command: String,
+    pub folder: String,
+    pub runs: bool,
+    pub ports: Vec<u16>,
+    /// Milliseconds since 1970; 0 if unknown.
+    pub started: i64,
+    pub ended: Option<i64>,
+    /// How it ended by itself.
+    pub code: Option<i32>,
+    /// Somebody stopped it, or the VM did.
+    pub stopped: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Services {
+    /// Whether the VM runs.
+    pub machine: bool,
+    pub all: Vec<Service>,
+}
+
 /// An earlier measurement, in percent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadPoint {
@@ -705,7 +730,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 16;
+pub const API_VERSION: u32 = 17;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -845,6 +870,28 @@ pub enum Call {
     /// Which ports of the VM have a web server right now. Does not start the VM.
     Ports {
         session: String,
+    },
+    /// Programs that go on running in the VM. Does not start the VM.
+    Services {
+        session: String,
+    },
+    /// Replaces a service with the same name. Without a folder it starts in the project's.
+    StartService {
+        session: String,
+        name: String,
+        command: String,
+        folder: Option<String>,
+    },
+    StopService {
+        session: String,
+        name: String,
+        /// It also leaves the list, with its output.
+        forget: bool,
+    },
+    /// The end of what a service printed.
+    ServiceLog {
+        session: String,
+        name: String,
     },
     /// Makes a port of the VM reachable for this user's own browser.
     Preview {
@@ -1040,6 +1087,8 @@ pub enum Reply {
     Diff(String),
     Files(Vec<String>),
     Ports(Vec<u16>),
+    Services(Services),
+    ServiceLog(String),
     /// Nothing if the file is no text or too large to show.
     File(Option<String>),
     Picture(Picture),

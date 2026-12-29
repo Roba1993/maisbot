@@ -15,7 +15,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{ApiError, Hub, PING, auth::Caller, bad_request, check_name, check_network, live, plugins, preview, turns};
+use crate::{ApiError, Hub, PING, auth::Caller, bad_request, check_name, check_network, live, plugins, preview, services, turns};
 
 /// Changes that come close together are sent as one.
 const GATHER: Duration = Duration::from_millis(100);
@@ -111,6 +111,10 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::FindModels { .. }
                                 | Call::MoveSession { .. }
                                 | Call::Ports { .. }
+                                | Call::Services { .. }
+                                | Call::StartService { .. }
+                                | Call::StopService { .. }
+                                | Call::ServiceLog { .. }
                                 | Call::DeleteSession { .. }
                                 | Call::DeleteProject { .. }
                         ) =>
@@ -266,6 +270,24 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::Ports { session } => {
             hub.may_session(who, &session, Role::Editor)?;
             Reply::Ports(preview::ports(hub, &session).await?)
+        }
+        Call::Services { session } => {
+            hub.may_session(who, &session, Role::Viewer)?;
+            Reply::Services(services::list(hub, &session).await?)
+        }
+        Call::StartService { session, name, command, folder } => {
+            hub.may_session(who, &session, Role::Editor)?;
+            services::start(hub, &session, &name, &command, folder.as_deref()).await?;
+            Reply::Nothing
+        }
+        Call::StopService { session, name, forget } => {
+            hub.may_session(who, &session, Role::Editor)?;
+            services::stop(hub, &session, &name, forget).await?;
+            Reply::Nothing
+        }
+        Call::ServiceLog { session, name } => {
+            hub.may_session(who, &session, Role::Viewer)?;
+            Reply::ServiceLog(services::log(hub, &session, &name).await?)
         }
         Call::Preview { session, port } => {
             let path = preview::open(hub, who, &session, port)?;

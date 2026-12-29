@@ -40,8 +40,8 @@ maisbot-runner allow <folder>       let Maisbot read and change a folder
 maisbot-runner autostart            start the runner with your login, now and always
 maisbot-runner autostart show|off   show how it would be started, or end that";
 
-const IDLE_STOP: Duration = Duration::from_secs(15 * 60);
-const HUB_LOST_STOP: Duration = Duration::from_secs(5 * 60);
+/// How long a VM may take to say whether something runs in it.
+const ANSWER: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(2);
 const PING: Duration = Duration::from_secs(20);
 const MEASURE: Duration = Duration::from_secs(5);
@@ -50,7 +50,7 @@ struct Runner {
     vms: Box<dyn VmRuntime>,
     folders: Folders,
     max_vms: usize,
-    /// Last use and open commands per session, for stopping idle VMs.
+    /// Last use and open commands per session, to find a VM that can make room.
     usage: Mutex<HashMap<String, (Instant, usize)>>,
     /// Serializes VM changes, so the limit holds.
     changes: tokio::sync::Mutex<()>,
@@ -81,16 +81,31 @@ impl Runner {
         let other = |error: anyhow::Error| VmError::Other(format!("{error:#}"));
         let _guard = self.changes.lock().await;
         let mut running = self.vms.running().await.map_err(other)?;
-        // The VMs that nobody has used for the longest time make room; their files stay.
-        while !running.iter().any(|s| s == session) && running.len() >= self.max_vms {
-            let idle = {
+        // The VMs that nobody has used for the longest time make room; their files stay. Never one in which something runs.
+        if !running.iter().any(|s| s == session) && running.len() >= self.max_vms {
+            let mut unused = {
                 let usage = self.usage.lock().unwrap();
-                let unused = running.iter().enumerate().filter(|(_, vm)| usage.get(*vm).is_none_or(|(_, open)| *open == 0));
-                unused.min_by_key(|(_, vm)| usage.get(*vm).map(|(last, _)| *last)).map(|(ix, _)| ix)
+                let last = |vm: &String| match usage.get(vm) {
+                    Some((_, 1..)) => None,
+                    known => Some((known.map(|(last, _)| *last), vm.clone())),
+                };
+                running.iter().filter_map(last).collect::<Vec<_>>()
             };
-            let idle = running.swap_remove(idle.ok_or(VmError::Full)?);
-            tracing::info!(session = idle, "stopping an unused VM to make room");
-            self.vms.stop(&idle).await.map_err(other)?;
+            unused.sort();
+            for (_, idle) in unused {
+                if running.len() < self.max_vms {
+                    break;
+                }
+                if self.runs_something(&idle).await {
+                    continue;
+                }
+                tracing::info!(session = idle, "stopping an unused VM to make room");
+                self.vms.stop(&idle).await.map_err(other)?;
+                running.retain(|vm| *vm != idle);
+            }
+            if running.len() >= self.max_vms {
+                return Err(VmError::Full);
+            }
         }
         let new = self.vms.ensure(session, network).await.map_err(other)?;
         self.usage.lock().unwrap().entry(session.into()).or_insert((Instant::now(), 0)).0 = Instant::now();
@@ -104,20 +119,20 @@ impl Runner {
         Ok(())
     }
 
-    /// Stops running VMs that have been unused for `idle`.
-    async fn stop_idle(&self, idle: Duration) {
+    /// Whether a service or another server runs in the VM. One that does not say so counts as busy.
+    async fn runs_something(&self, session: &str) -> bool {
+        let mut command = self.vms.command(session, &ExecSpec::new(["maisbot-service", "busy"]));
+        let status = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        !matches!(timeout(ANSWER, status).await, Ok(Ok(status)) if status.code() == Some(1))
+    }
+
+    /// Before the runner ends. The hub starts the services again when the device is back.
+    async fn stop_all(&self) {
         let _guard = self.changes.lock().await;
         for session in self.vms.running().await.unwrap_or_default() {
-            let busy = {
-                let mut usage = self.usage.lock().unwrap();
-                let (last, open) = *usage.entry(session.clone()).or_insert((Instant::now(), 0));
-                open > 0 || last.elapsed() < idle
-            };
-            if !busy {
-                tracing::info!(session, "stopping idle VM");
-                if let Err(error) = self.vms.stop(&session).await {
-                    tracing::warn!(session, %error, "could not stop VM");
-                }
+            tracing::info!(session, "stopping VM");
+            if let Err(error) = self.vms.stop(&session).await {
+                tracing::warn!(session, %error, "could not stop VM");
             }
         }
     }
@@ -268,7 +283,7 @@ impl std::fmt::Display for Blocked {
 
 impl std::error::Error for Blocked {}
 
-async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device, lost_since: &Mutex<Option<Instant>>) -> Result<()> {
+async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device) -> Result<()> {
     let mut request = socket_url(&login.hub, "/runner").into_client_request().context("invalid address of the hub")?;
     request.headers_mut().insert("authorization", format!("Bearer {}", login.key).parse()?);
     let (socket, _) = match timeout(Duration::from_secs(20), connect_async(request)).await? {
@@ -311,7 +326,6 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device, lost_since:
                 let Message::Binary(data) = message else { continue };
                 match decode::<ToRunner>(&data)? {
                     ToRunner::Welcome => {
-                        *lost_since.lock().unwrap() = None;
                         tracing::info!("connected to the hub as {}", device.name);
                         tokio::spawn(report_load(runner.clone(), device.folder.clone(), to.clone()));
                     }
@@ -464,29 +478,16 @@ async fn main() -> Result<()> {
     });
     runner.vms.prepare().await?;
 
-    let lost_since = Arc::new(Mutex::new(Some(Instant::now())));
-    tokio::spawn({
-        let (runner, lost_since) = (runner.clone(), lost_since.clone());
-        async move {
-            loop {
-                sleep(Duration::from_secs(30)).await;
-                let lost = lost_since.lock().unwrap().is_some_and(|since| since.elapsed() > HUB_LOST_STOP);
-                runner.stop_idle(if lost { Duration::ZERO } else { IDLE_STOP }).await;
-            }
-        }
-    });
-
     let work = async {
         let mut wait = 1;
         loop {
             let started = Instant::now();
-            let error = serve(&runner, &login, &device, &lost_since).await.expect_err("serve only ends with an error");
+            let error = serve(&runner, &login, &device).await.expect_err("serve only ends with an error");
             if error.is::<Blocked>() {
                 return tracing::error!("{error}");
             }
             // A connection that held for a while resets the waiting time.
             wait = if started.elapsed() > Duration::from_secs(60) { 1 } else { (wait * 2).min(30) };
-            lost_since.lock().unwrap().get_or_insert_with(Instant::now);
             tracing::warn!("{error:#}; next attempt in {wait} s");
             sleep(Duration::from_secs(wait)).await;
         }
@@ -495,6 +496,6 @@ async fn main() -> Result<()> {
         () = work => {}
         () = stop_signal() => {}
     }
-    runner.stop_idle(Duration::ZERO).await;
+    runner.stop_all().await;
     Ok(())
 }

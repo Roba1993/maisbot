@@ -36,6 +36,7 @@ use crate::{
     panels::{self, Kind, Panel, SPANS, since},
     pictures::Pictures,
     platform::{self, Connection, Event, Settings},
+    services::{self, ServicesView},
     speech::Speech,
     start::Start,
     switches::Whose,
@@ -63,15 +64,17 @@ enum View {
     Files,
     Browser,
     Console,
+    Services,
     Machine,
 }
 
-const TABS: [(View, &str); 6] = [
+const TABS: [(View, &str); 7] = [
     (View::Chat, "chat"),
     (View::Changes, "changes"),
     (View::Files, "files"),
     (View::Browser, "browser"),
     (View::Console, "console"),
+    (View::Services, "services"),
     (View::Machine, "performance"),
 ];
 
@@ -124,6 +127,7 @@ pub enum Pending {
     AskProof(Box<(Call, Pending)>),
     AwaitProof,
     Connectors(Wanted),
+    Services(services::Wanted),
     /// With the call, to send it again after the passkey was used.
     Ais(ais::Wanted, Box<Call>),
     Load,
@@ -155,6 +159,7 @@ pub struct Maisbot {
     pub files: Files,
     pub browser: Browser,
     pub console: Console,
+    pub services: ServicesView,
     /// Open while a new project is described.
     pub picker: Option<Picker>,
     /// Settings, shown instead of the session.
@@ -191,6 +196,7 @@ pub struct Maisbot {
     pub load: Vec<DeviceLoad>,
     _watch_load: Task<()>,
     _watch_ports: Task<()>,
+    _watch_services: Task<()>,
     _watch_pictures: Task<()>,
     connection: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -242,6 +248,7 @@ impl Maisbot {
             files: Files::default(),
             browser: Browser::new(window, cx),
             console: Console::new(cx),
+            services: ServicesView::new(window, cx),
             picker: None,
             panel: None,
             plan: None,
@@ -272,6 +279,7 @@ impl Maisbot {
             load: Vec::new(),
             _watch_load: Self::watch_load(window, cx),
             _watch_ports: Self::watch_ports(window, cx),
+            _watch_services: Self::watch_services(window, cx),
             _watch_pictures: Self::watch_pictures(cx),
             connection: Task::ready(()),
             _subscriptions: subscriptions,
@@ -521,6 +529,7 @@ impl Maisbot {
                 }
                 (Some(Pending::Pair { code }), Ok(Reply::Pair(info))) => self.access.found = Some((code, info)),
                 (Some(Pending::Connectors(wanted)), result) => self.connectors_answer(wanted, result, window, cx),
+                (Some(Pending::Services(wanted)), result) => self.services_answer(wanted, result, window, cx),
                 (Some(Pending::Ais(wanted, call)), result) => self.ais_answer(wanted, *call, result, window, cx),
                 (Some(Pending::Panel), Ok(_)) => self.panel = None,
                 (Some(Pending::Moved), Ok(_)) => {
@@ -1119,6 +1128,7 @@ impl Maisbot {
         }
         // Without the pause until the next regular question.
         self.ask_load();
+        self.ask_services();
     }
 
     fn close_views(&mut self, window: &mut Window) {
@@ -1126,6 +1136,14 @@ impl Maisbot {
         self.console.clear();
         self.tell(Call::CloseBrowser);
         self.tell(Call::CloseConsole);
+    }
+
+    pub fn shows_services(&self) -> bool {
+        self.send.is_some() && self.chat.is_some() && self.panel.is_none() && self.tab() == View::Services
+    }
+
+    pub fn waits(&self, for_this: impl Fn(&Pending) -> bool) -> bool {
+        self.pending.values().any(for_this)
     }
 
     pub fn shows_machine(&self) -> bool {
@@ -1225,6 +1243,7 @@ impl Maisbot {
             View::Files => self.files.render(self.language, narrow, cx),
             View::Browser => self.browser.render(self.language, cx),
             View::Console => self.console.render(self.language, window, cx),
+            View::Services => self.render_services(cx).into_any_element(),
             View::Machine => self.render_machine(cx).into_any_element(),
         };
         let error = self.error.clone().map(|error| {

@@ -36,6 +36,7 @@ use crate::{
     oauth, own,
     plugins::{self, Plugin},
     runner_link::Link,
+    services,
 };
 
 /// A server that starts in a VM may have to download itself first.
@@ -77,6 +78,8 @@ enum Source {
     /// The hub itself, in the name of the connector's owner, but only in this project if there is one.
     Hub(Caller, Option<String>),
     Plugin(Stored, Arc<Plugin>),
+    /// What Maisbot itself offers every agent with a VM.
+    Machine,
 }
 
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -380,6 +383,26 @@ impl Toolbox {
         let vm = link.map(|link| (link, session));
         let results = join_all(connectors.iter().map(|stored| connect(hub, stored, vm))).await;
         let (mut toolbox, mut problems, mut used, mut size) = (Self::default(), Vec::new(), HashSet::new(), 0);
+        if link.is_some() {
+            let source = Arc::new(Source::Machine);
+            for tool in services::tools() {
+                used.insert(tool.name.into());
+                toolbox.offers.push(Offer {
+                    ask: AskWhen::Never,
+                    asks: false,
+                    connector: String::new(),
+                    label: String::new(),
+                    owner: String::new(),
+                    spec: ToolSpec {
+                        name: tool.name.into(),
+                        description: tool.description.into(),
+                        schema: tool.schema.to_string(),
+                    },
+                    name: tool.name.into(),
+                    source: source.clone(),
+                });
+            }
+        }
         for (stored, result) in connectors.iter().zip(results) {
             let connector = &stored.connector;
             let (source, tools) = match result {
@@ -427,6 +450,7 @@ impl Toolbox {
     /// Names of what the user connected.
     pub fn connectors(&self) -> Vec<&str> {
         let mut names: Vec<_> = self.offers.iter().map(|offer| offer.label.as_str()).collect();
+        names.retain(|name| !name.is_empty());
         names.dedup();
         names
     }
@@ -573,6 +597,12 @@ impl Hub {
                 },
                 Source::Plugin(stored, plugin) => {
                     return plugins::call_tool(self, stored, plugin, session, &offer.name, Value::Object(arguments)).await;
+                }
+                Source::Machine => {
+                    return match services::call(self, session, &offer.name, &Value::Object(arguments)).await {
+                        Ok(text) => ToolResult { content: json!([{"type": "text", "text": text}]).to_string(), failed: false },
+                        Err(error) => failure(&format!("{error:#}")),
+                    };
                 }
                 Source::Hub(who, project) => {
                     let arguments = Value::Object(arguments);

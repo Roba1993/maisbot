@@ -116,8 +116,7 @@ Maisbot committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar n
 
 - Eine VM je Session, gestartet aus einem Snapshot des Projektabbilds. Im Test dauerte das etwa 0,4 s.
 - **Vorschlag, Standardwerte:** 2 CPUs und 2 GB RAM je VM, höchstens 4 laufende VMs je Gerät, 8 gleichzeitige Agenten auf dem Hub. Alles einstellbar.
-- **Vorschlag:** Nach 15 Minuten Ruhe wird die VM angehalten und bei der nächsten Nachricht geweckt.
-- Verliert der Runner den Hub länger als 5 Minuten (**Vorschlag**), hält er seine VMs an.
+- Eine VM läuft weiter, bis der Runner endet oder eine andere ihren Platz braucht. Dann weicht die am längsten unbenutzte, in der weder ein Befehl noch ein Dienst oder Server läuft. Gibt es keine solche, wartet die neue Aufgabe und sagt das im Chat.
 - **Internet:** in den VMs offen, pro Projekt abschaltbar oder auf bestimmte Adressen begrenzbar. Das lokale Netz ist gesperrt und lässt sich pro Projekt freigeben. Das Gerät selbst und andere VMs sind immer gesperrt. Folge: Bösartiger Code in einem Projekt könnte dessen Dateien ins Internet schicken. Deine Logins und Ordner erreicht er nicht. Bevor später fremde Git-Issues Läufe starten, wird der Zugang für diese Läufe wieder enger.
 - **Browser:** Jede VM hat einen eigenen Browser. Die KI bedient ihn über Werkzeuge, du siehst ihn in der Oberfläche und kannst selbst klicken und tippen.
 - **Port-Vorschau:** Ein Webserver in der VM ist über den Hub erreichbar. Maisbot findet den Port selbst; der Knopf zeigt, ob ein Webserver läuft. Sein Inhalt gilt als fremd und läuft deshalb unter einem anderen Ursprung als die Oberfläche, ohne Zugriff auf deren Anmeldung.
@@ -163,6 +162,8 @@ Links steht ein Baum aus Projekten und Sessions mit Status: arbeitet, wartet, fe
 | **Dateien** | Alle Dateien der Session zum Lesen |
 | **Browser** | Der Browser der VM zum Zusehen und Bedienen |
 | **Konsole** | Eine Shell in der VM |
+| **Dienste** | Was in der VM weiterläuft: Laufzeit, Port und Ausgabe, starten und stoppen |
+| **Leistung** | Was die VM verbraucht und erreicht |
 
 Das Aussehen folgt Editoren wie Zed: flache Flächen, dünne Linien, kleine Schrift, eine Statuszeile unten. Es gibt eine helle und eine dunkle Fassung, wählbar oder nach dem System. Ein Test prüft in beiden die Lesbarkeit der wichtigsten Farben.
 
@@ -343,3 +344,14 @@ ihre Session sehen darf.
 - Jede KI bekommt sie auf ihrem Weg. Wechselt der Nutzer die KI, kommen die letzten drei verpassten Bilder mit.
 - Eigene Bilder, etwa Screenshots, sieht die KI mit dem Werkzeug Lesen.
 - Kann ein Modell keine Bilder sehen, sagt Maisbot das im Chat, und die Aufgabe geht ohne sie weiter.
+
+## 19. Dienste
+
+**Stand 2026-12-29:** umgesetzt und in echten VMs geprüft.
+
+- Ein Dienst ist ein Programm, das nach der Antwort der KI weiterläuft, meist ein Server. Der Nutzer startet ihn im Tab
+  Dienste, jede KI mit `maisbot start_service`. Beide sehen dieselbe Liste, auch andere Server in der VM.
+- In der VM kümmert sich `maisbot-service` darum. Es schreibt die Ausgabe mit (höchstens etwa 8 MB) und merkt sich, wie ein
+  Dienst endete. Er hängt weder am Hub noch am Runner und überlebt deren Verbindungsabbruch.
+- Der Hub merkt sich, welche Dienste laufen sollen. Startet die VM neu, starten sie mit; ist das Gerät wieder da, starten
+  auch die VMs dafür. Was jemand gestoppt hat, bleibt aus.

@@ -10,7 +10,7 @@ use tokio::process::Command;
 pub trait VmRuntime: Send + Sync {
     /// Prepares what all VMs share. Slow the first time only.
     async fn prepare(&self) -> Result<()>;
-    /// Creates the VM or starts it again with its files intact. Returns whether it is new.
+    /// Creates the VM or starts it again with its files intact. Returns whether it did not run before.
     async fn ensure(&self, name: &str, network: &Network) -> Result<bool>;
     /// Deletes the VM with its files. Fine if there is none.
     async fn remove(&self, name: &str) -> Result<()>;
@@ -43,10 +43,11 @@ const BASE: &str = "maisbot-base-1";
 pub const PREFIX: &str = "maisbot-s-";
 
 /// Maisbot's own programs in every VM.
-const GUEST: [(&str, &str); 3] = [
+const GUEST: [(&str, &str); 4] = [
     ("browser", include_str!("guest/browser.py")),
     ("maisbot", include_str!("guest/maisbot.py")),
     ("maisbot-console", include_str!("guest/console.py")),
+    ("maisbot-service", include_str!("guest/service.py")),
 ];
 
 /// Installs these programs. Every VM gets it once per start of the runner, so also old ones have the newest.
@@ -183,11 +184,11 @@ impl VmRuntime for Microsandbox {
 
     async fn ensure(&self, name: &str, reach: &Network) -> Result<bool> {
         let vm = valid(&self.prefix, name)?;
-        let new = match parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) {
+        let started = match parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) {
             Some((_, true)) => false,
             Some((_, false)) => {
                 msb(&["start", &vm]).await?;
-                false
+                true
             }
             None => {
                 let cpus = self.limits.cpus.to_string();
@@ -211,11 +212,11 @@ impl VmRuntime for Microsandbox {
                 true
             }
         };
-        if new || !self.current.lock().unwrap().contains(&vm) {
+        if started || !self.current.lock().unwrap().contains(&vm) {
             msb(&["exec", "-q", &vm, "--", "sh", "-c", &guest_script()]).await?;
             self.current.lock().unwrap().insert(vm);
         }
-        Ok(new)
+        Ok(started)
     }
 
     async fn stop(&self, name: &str) -> Result<()> {

@@ -65,7 +65,7 @@ impl Link {
         self.to.send(ToRunner::RemoveVm { session: session.into() }).await.context("the runner is gone")
     }
 
-    /// Returns whether the VM is new, or nothing if the device has no place for it right now.
+    /// Returns whether the VM did not run before, or nothing if the device has no place for it right now.
     pub async fn ensure_vm(&self, session: &str, network: Network) -> Result<Option<bool>> {
         let request = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();

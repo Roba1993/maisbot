@@ -63,7 +63,7 @@ pub fn hint(toolbox: &Toolbox) -> String {
     let connected = if names.is_empty() { String::new() } else { format!(" The user connected: {}.", names.join(", ")) };
     format!(
         "The command `maisbot` on the machine lets you use what Maisbot offers beyond the machine; `maisbot help` lists \
-         it.{connected}"
+         it. Start servers and other programs that should go on running with `maisbot start_service`, never with &.{connected}"
     )
 }
 

@@ -10,13 +10,14 @@ use maisbot_protocol::{
     Access, AccessKind, CLAUDE, CODEX, Connector, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, Network, NewProject,
     PasskeyInfo, Picture, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow, WEB,
 };
-use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 use tokio::sync::watch;
 
 use crate::{
     ais::StoredAi,
     auth::{BROWSER_LIFE, Caller},
     connectors::Stored,
+    services::Known,
 };
 
 const SCHEMA: &str = "
@@ -269,8 +270,20 @@ CREATE TABLE pictures (
 );
 CREATE INDEX pictures_session ON pictures (session);";
 
+/// Programs that go on running in VMs, and whether they come back with the VM.
+const SERVICES: &str = "
+CREATE TABLE services (
+    session TEXT NOT NULL,
+    name TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    command TEXT NOT NULL,
+    wanted INTEGER NOT NULL,
+    PRIMARY KEY (session, name)
+) STRICT;
+CREATE TRIGGER services_session AFTER DELETE ON sessions BEGIN DELETE FROM services WHERE session = old.id; END;";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 14] = [
+const UPDATES: [&str; 15] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -285,6 +298,7 @@ const UPDATES: [&str; 14] = [
     SWITCHES,
     OWN_AGENT,
     PICTURES,
+    SERVICES,
 ];
 
 pub struct Db {
@@ -1391,6 +1405,43 @@ impl Db {
         self.write(|tx| set_live(tx, session, new))
     }
 
+    pub fn services(&self, session: &str) -> Result<Vec<Known>> {
+        self.read(|connection| {
+            let mut statement = connection
+                .prepare_cached("SELECT name, folder, command, wanted FROM services WHERE session = ?1 ORDER BY name")?;
+            let known =
+                |row: &Row| Ok(Known { name: row.get(0)?, folder: row.get(1)?, command: row.get(2)?, wanted: row.get(3)? });
+            Ok(statement.query_map([session], known)?.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub fn set_service(&self, session: &str, new: &Known) -> Result<()> {
+        self.write(|tx| {
+            let values = params![session, new.name, new.folder, new.command, new.wanted];
+            tx.execute("INSERT OR REPLACE INTO services VALUES (?1, ?2, ?3, ?4, ?5)", values)?;
+            Ok(())
+        })
+    }
+
+    pub fn end_service(&self, session: &str, name: &str, forget: bool) -> Result<()> {
+        let sql = if forget {
+            "DELETE FROM services WHERE session = ?1 AND name = ?2"
+        } else {
+            "UPDATE services SET wanted = 0 WHERE session = ?1 AND name = ?2"
+        };
+        self.write(|tx| Ok(tx.execute(sql, [session, name]).map(drop)?))
+    }
+
+    /// Sessions on this device whose services should run, the newest first.
+    pub fn with_services(&self, device: &str) -> Result<Vec<String>> {
+        self.read(|connection| {
+            let sql = "SELECT id FROM sessions WHERE device = ?1 AND id IN (SELECT session FROM services WHERE wanted) \
+                       ORDER BY created DESC";
+            let mut statement = connection.prepare_cached(sql)?;
+            Ok(statement.query_map([device], |row| row.get(0))?.collect::<Result<_, _>>()?)
+        })
+    }
+
     /// Remembers a connected device under its current name. A device never changes its owner this way.
     pub fn see_device(&self, id: &str, owner: &str, name: &str) -> Result<()> {
         self.write(|tx| {
@@ -1686,6 +1737,20 @@ mod tests {
         db.delete_connector(&user, "c").unwrap();
         // Of the user and of the project, both about the web.
         assert_eq!(db.switches(&user).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wanted_services_come_back_with_their_device() {
+        let (db, user, _) = fill(Db::memory(), &["a"]);
+        db.see_device("d", &user, "d").unwrap();
+        db.assign_device("a", &["d".into()]).unwrap();
+        let web = Known { name: "Web".into(), folder: "/".into(), command: "serve".into(), wanted: true };
+        db.set_service("a", &web).unwrap();
+        assert_eq!((db.with_services("d").unwrap(), db.services("a").unwrap()), (vec!["a".to_owned()], vec![web]));
+        db.end_service("a", "Web", false).unwrap();
+        assert!(db.with_services("d").unwrap().is_empty() && !db.services("a").unwrap()[0].wanted);
+        db.end_service("a", "Web", true).unwrap();
+        assert!(db.services("a").unwrap().is_empty());
     }
 
     #[test]

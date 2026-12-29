@@ -123,7 +123,7 @@ Autostart keeps the variables that are set at that moment. `maisbot-runner autos
 | Variable | Meaning | Default |
 |---|---|---|
 | `MAISBOT_DEVICE` | Name of the device | host name |
-| `MAISBOT_MAX_VMS` | VMs that may run at the same time; unused ones stop to make room | 4 |
+| `MAISBOT_MAX_VMS` | VMs that may run at the same time; one in which nothing runs stops to make room | 4 |
 | `MAISBOT_VM_CPUS`, `MAISBOT_VM_MEMORY` | Size of each VM | 2, 2G |
 | `MAISBOT_VM_PREFIX` | Start of the VM names; a second runner on the same computer needs another one, or they stop the VMs of each other | `maisbot-s-` |
 
@@ -153,6 +153,10 @@ local network. The device itself and other VMs always stay blocked. Allow the lo
 texts from the internet could lead an agent to change something there. All of this applies to VMs that are created
 afterwards. The agent itself still reaches its model. A site that shares its
 servers with others can be used to get around such a list, so it lowers the risk but does not remove it.
+
+Programs that should go on running, such as a server, are *services*. You start them in the Services tab, or the AI does it.
+The tab shows their output, port and running time, and stops them. A VM keeps running with its services, and they come
+back after a restart of the VM or the device.
 
 A web server in a VM opens in your own browser with *Open outside* in the browser tab. Maisbot finds its port by itself;
 the button is filled while a server runs. If there are several, you choose one.

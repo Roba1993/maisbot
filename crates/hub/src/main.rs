@@ -18,6 +18,7 @@ mod own;
 mod plugins;
 mod preview;
 mod runner_link;
+mod services;
 mod turns;
 mod voice;
 
@@ -214,6 +215,14 @@ impl Hub {
         })
     }
 
+    /// The device of the session if its VM runs.
+    fn running_machine(&self, session: &str) -> Result<Option<Arc<Link>>> {
+        let Some((device, _)) = self.db.device_of(session)? else { return Ok(None) };
+        let link = self.runners.borrow().get(&device).cloned();
+        // Locked while the VM starts.
+        Ok(link.filter(|link| link.ready(session).try_lock().is_ok_and(|ready| *ready)))
+    }
+
     /// Waits for the session's device. A new session gets one of the connected devices.
     async fn device(&self, session: &str) -> Result<Arc<Link>> {
         if !self.db.has_machine(session)? {
@@ -247,12 +256,12 @@ impl Hub {
                 Ok(None) => {
                     drop(ready);
                     if !std::mem::replace(&mut told, true) {
-                        let reason = format!("all {} VMs of the device {} are working", link.max_vms, link.name);
+                        let reason = format!("all {} VMs of the device {} are in use", link.max_vms, link.name);
                         self.db.append(session, None, &Entry::Waiting { reason })?;
                     }
                     tokio::time::sleep(VM_FULL).await;
                 }
-                Ok(Some(_)) => {
+                Ok(Some(started)) => {
                     if let Some(live) = self.db.live(session)?
                         && self.files.restore(&link, &self.place(session)?, &live).await?
                         // A session that never ran just gets its first files.
@@ -260,6 +269,9 @@ impl Hub {
                     {
                         let text = "the VM was new; its files were restored from the hub".into();
                         self.db.append(session, None, &Entry::Note { text })?;
+                    }
+                    if started || !*ready {
+                        services::wake(&link, session, self.db.services(session)?);
                     }
                     *ready = true;
                     return Ok(link.clone());
@@ -433,10 +445,13 @@ async fn serve_runner(hub: Arc<Hub>, who: Caller, socket: WebSocket) -> Result<(
 
     let removals = hub.db.removals(&link.id)?;
     tokio::spawn({
-        let link = link.clone();
+        let (hub, link) = (hub.clone(), link.clone());
         async move {
             for session in removals {
                 link.remove_vm(&session).await.ok();
+            }
+            if let Err(error) = services::return_all(&hub, &link).await {
+                tracing::warn!("services: {error:#}");
             }
         }
     });
