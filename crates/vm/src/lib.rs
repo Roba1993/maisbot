@@ -2,7 +2,7 @@
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{ExecSpec, Load};
+use robos_protocol::{ExecSpec, Internet, Load};
 use serde::Deserialize;
 use tokio::process::Command;
 
@@ -11,7 +11,7 @@ pub trait VmRuntime: Send + Sync {
     /// Prepares what all VMs share. Slow the first time only.
     async fn prepare(&self) -> Result<()>;
     /// Creates the VM or starts it again with its files intact. Returns whether it is new.
-    async fn ensure(&self, name: &str, internet: bool) -> Result<bool>;
+    async fn ensure(&self, name: &str, internet: &Internet) -> Result<bool>;
     /// Deletes the VM with its files. Fine if there is none.
     async fn remove(&self, name: &str) -> Result<()>;
     async fn stop(&self, name: &str) -> Result<()>;
@@ -42,6 +42,25 @@ fn base_script() -> String {
     include_str!("base.sh")
         .replace("@browser@", include_str!("guest/browser.py"))
         .replace("@console@", include_str!("guest/console.py"))
+}
+
+/// The options of `msb create` for the network. Without a rule nothing is reachable: no local network, host or other VMs.
+fn network(internet: &Internet) -> Result<Vec<String>> {
+    if !internet.is_valid() {
+        bail!("the list of allowed hosts is not valid");
+    }
+    let options = |list: &[&str]| list.iter().map(|option| (*option).to_owned()).collect();
+    Ok(match internet {
+        Internet::All => options(&["--net", "public"]),
+        Internet::None => options(&["--net", "none"]),
+        Internet::Only(hosts) => {
+            // Not strict: strict would need to read encrypted connections. The name that a connection
+            // asks for and the address still have to belong to an allowed host.
+            let mut all: Vec<String> = options(&["--no-net", "--net-strict=false", "--net-rule", "allow@dns"]);
+            all.extend(hosts.iter().flat_map(|host| ["--net-rule".to_owned(), format!("allow@{host}")]));
+            all
+        }
+    })
 }
 
 /// One entry of `msb metrics`.
@@ -137,15 +156,15 @@ impl VmRuntime for Microsandbox {
         msb(&["rm", &vm]).await.map(drop)
     }
 
-    async fn ensure(&self, name: &str, internet: bool) -> Result<bool> {
+    async fn ensure(&self, name: &str, internet: &Internet) -> Result<bool> {
         let vm = valid(name)?;
         match parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) {
             Some((_, true)) => {}
             Some((_, false)) => drop(msb(&["start", &vm]).await?),
             None => {
                 let cpus = self.limits.cpus.to_string();
-                // "public" allows the internet only: no home network, host or other VMs.
-                msb(&[
+                let network = network(internet)?;
+                let mut args = vec![
                     "create",
                     "--name",
                     &vm,
@@ -156,12 +175,11 @@ impl VmRuntime for Microsandbox {
                     &cpus,
                     "--memory",
                     &self.limits.memory,
-                    "--net",
-                    if internet { "public" } else { "none" },
                     "--from-snapshot",
                     BASE,
-                ])
-                .await?;
+                ];
+                args.extend(network.iter().map(String::as_str));
+                msb(&args).await?;
                 return Ok(true);
             }
         }
@@ -193,6 +211,17 @@ impl VmRuntime for Microsandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn networks_only_open_what_is_allowed() {
+        assert_eq!(network(&Internet::None).unwrap(), ["--net", "none"]);
+        let some = network(&Internet::only("a.example *.b.example")).unwrap();
+        assert_eq!(some[0], "--no-net");
+        assert_eq!(some[2..], ["--net-rule", "allow@dns", "--net-rule", "allow@a.example", "--net-rule", "allow@*.b.example"]);
+        for bad in ["private", "192.168.1.1", "a.example,allow@private"] {
+            assert!(network(&Internet::Only(vec![bad.into()])).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn names_cannot_smuggle_options() {

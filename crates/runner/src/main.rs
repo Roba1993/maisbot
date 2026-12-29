@@ -19,7 +19,8 @@ use futures_util::{SinkExt, StreamExt};
 use load::{Meter, Rates};
 use robos_pair::{Login, pair, socket_url};
 use robos_protocol::{
-    AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, PairRequest, ToRunner, VERSION, VmError, decode, encode,
+    AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, Internet, PairRequest, ToRunner, VERSION, VmError, decode,
+    encode,
 };
 use robos_vm::{Limits, Microsandbox, VmRuntime};
 use serde_bytes::ByteBuf;
@@ -76,7 +77,7 @@ impl Drop for InUse {
 
 impl Runner {
     /// Returns whether the VM is new.
-    async fn ensure(&self, session: &str, internet: bool) -> Result<bool, VmError> {
+    async fn ensure(&self, session: &str, internet: &Internet) -> Result<bool, VmError> {
         let other = |error: anyhow::Error| VmError::Other(format!("{error:#}"));
         let _guard = self.changes.lock().await;
         let mut running = self.vms.running().await.map_err(other)?;
@@ -328,7 +329,7 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device, lost_since:
                     ToRunner::EnsureVm { request, session, internet } => {
                         let (runner, to) = (runner.clone(), to.clone());
                         tokio::spawn(async move {
-                            let result = runner.ensure(&session, internet).await;
+                            let result = runner.ensure(&session, &internet).await;
                             to.send(FromRunner::VmReady { request, result }).await.ok();
                         });
                     }

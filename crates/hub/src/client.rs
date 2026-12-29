@@ -220,7 +220,11 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::ChangeProject { project, name, internet } => {
             hub.may_project(who, &project, Role::Owner)?;
             check_name(&name)?;
-            hub.db.change_project(&project, name.trim(), internet)?;
+            if !internet.is_valid() {
+                let text = "write 1 to 50 names such as example.com or *.example.com, no numeric addresses";
+                return Err(bad_request(text));
+            }
+            hub.db.change_project(&project, name.trim(), &internet)?;
             Reply::Nothing
         }
         Call::RenameSession { session, title } => {

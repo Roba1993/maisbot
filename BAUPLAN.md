@@ -224,7 +224,7 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Wird der Hub oder der Agentenbereich beendet, gilt die laufende Aufgabe als unterbrochen und wird nicht von selbst wiederholt. Wartende Nachrichten starten danach von selbst.
 - Fällt nur der Runner oder die VM kurz aus, arbeitet die KI nach bis zu 60 Sekunden Wartezeit weiter. Der gerade laufende Befehl schlägt fehl.
 - Nach jeder Aufgabe hält robos den Stand in der VM fest. Nicht darin enthalten sind Dateien aus `.gitignore` und Git-Repos innerhalb des Projekts, Letztere werden im Verlauf genannt.
-- Noch nicht umgesetzt: Projekte als eigene Ebene über den Sessions (kommt mit der Oberfläche), Aufräumen alter Stände, Grenze für gleichzeitige Agenten (Meilenstein 6).
+- Stände nach jeder Aufgabe bleiben, solange es die Session gibt. Die Zwischenstände der laufenden Synchronisierung räumt Git von selbst weg.
 
 **Stand Meilenstein 5 (2026-12-28):** Projekte entstehen aus freigegebenen Ordnern, Änderungen gehen auf Klick zurück.
 
@@ -244,7 +244,7 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 
 - Höchstens 8 KIs gleichzeitig (`ROBOS_MAX_AGENTS`), weitere Aufgaben warten sichtbar. Sind alle VM-Plätze belegt, macht die am längsten ungenutzte VM Platz.
 - Beide KIs befolgen `CLAUDE.md` oder `AGENTS.md`. robos liest die Datei zu Beginn jeder Aufgabe aus der Kopie im Hub.
-- Je Projekt lässt sich das Internet sperren. Geprüft: Die KI arbeitet weiter, die VM erreicht nichts mehr. Eine Liste erlaubter Adressen gibt es noch nicht.
+- Je Projekt lässt sich das Internet sperren. Geprüft: Die KI arbeitet weiter, die VM erreicht nichts mehr. Alternativ sind nur bestimmte Seiten erlaubt, zum Beispiel `github.com *.npmjs.org`. Name und Adresse einer Verbindung müssen beide zu einer erlaubten Seite gehören. Zahlen-Adressen lassen sich nicht eintragen, damit das lokale Netz immer gesperrt bleibt.
 
 ## 11. Größte Risiken
 

@@ -127,14 +127,58 @@ pub enum Role {
     Owner,
 }
 
+/// Where the VMs of a project may connect to. Local networks are always out of reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Internet {
+    #[default]
+    All,
+    None,
+    /// Names such as `example.com`, or `*.example.com` for everything below it.
+    Only(Vec<String>),
+}
+
+impl Internet {
+    pub const MAX_HOSTS: usize = 50;
+
+    /// Reads a list as people write it, separated by spaces, commas or lines.
+    pub fn only(text: &str) -> Self {
+        let hosts = text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';')).filter(|host| !host.is_empty());
+        let mut list: Vec<String> = Vec::new();
+        for host in hosts.map(str::to_lowercase) {
+            if !list.contains(&host) {
+                list.push(host);
+            }
+        }
+        Self::Only(list)
+    }
+
+    /// Whether all hosts are names on the internet. Addresses are not, because they could be local.
+    pub fn is_valid(&self) -> bool {
+        let label = |label: &str| {
+            let fine = label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            fine && (1..=63).contains(&label.len()) && !label.starts_with('-') && !label.ends_with('-')
+        };
+        let host = |host: &String| {
+            let labels: Vec<_> = host.strip_prefix("*.").unwrap_or(host).split('.').collect();
+            let end = labels.last().is_some_and(|end| end.starts_with(|c: char| c.is_ascii_lowercase()));
+            host.len() <= 253 && labels.len() >= 2 && end && labels.into_iter().all(label)
+        };
+        match self {
+            Self::Only(hosts) => (1..=Self::MAX_HOSTS).contains(&hosts.len()) && hosts.iter().all(host),
+            Self::All | Self::None => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInfo {
     pub id: String,
     pub name: String,
     pub role: Role,
     pub folder: Option<FolderPlace>,
-    /// Whether new VMs of the project reach the internet.
-    pub internet: bool,
+    /// For new VMs of the project.
+    pub internet: Internet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,7 +450,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 4;
+pub const API_VERSION: u32 = 5;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -465,7 +509,7 @@ pub enum Call {
     ChangeProject {
         project: String,
         name: String,
-        internet: bool,
+        internet: Internet,
     },
     RenameSession {
         session: String,
@@ -727,4 +771,39 @@ pub enum ServerMessage {
     ConsoleClosed {
         reason: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_names_on_the_internet_can_be_allowed() {
+        let list = Internet::only(" GitHub.com, *.npmjs.org\nxn--bcher-kva.example;github.com ");
+        assert_eq!(list, Internet::Only(vec!["github.com".into(), "*.npmjs.org".into(), "xn--bcher-kva.example".into()]));
+        assert!(list.is_valid() && Internet::All.is_valid() && Internet::None.is_valid());
+        for bad in [
+            "",
+            "localhost",
+            "*.com",
+            "192.168.1.1",
+            "10.0.0.0/8",
+            "::1",
+            "0x7f.1",
+            "a.b:80",
+            "https://a.example",
+            "*",
+            "a.*.example",
+            "-a.example",
+            "a..example",
+            "public",
+            "dns",
+            "suffix=a.example",
+            "a.example@b",
+        ] {
+            assert!(!Internet::only(bad).is_valid(), "{bad}");
+        }
+        assert!(!Internet::Only(vec!["a.example,allow@private".into()]).is_valid());
+        assert!(!Internet::Only((0..=Internet::MAX_HOSTS).map(|n| format!("a{n}.example")).collect()).is_valid());
+    }
 }

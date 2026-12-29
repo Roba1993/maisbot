@@ -129,6 +129,11 @@ A new session goes to the connected device with the fewest sessions and stays th
 VM; the server copies changes shortly after they happen, also in the middle of a task. If a VM is lost, the
 next message restores the files in a new one. Files that `.gitignore` excludes are not copied.
 
+VMs reach the internet, but never the local network, the device or other VMs. In the settings of a project you can
+block the internet or allow only certain sites, for example `github.com *.githubusercontent.com registry.npmjs.org`.
+This applies to VMs that are created afterwards. The agent itself still reaches its model. A site that shares its
+servers with others can be used to get around such a list, so it lowers the risk but does not remove it.
+
 Under Load the interface shows what each device and each running VM uses: processor, memory, disk and network, with
 the last 10 minutes. The bar at the bottom shows the VM of the open session.
 

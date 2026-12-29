@@ -621,13 +621,8 @@ mod tests {
         let (who, _) = login(&hub, AccessKind::App, None);
         let ask = |id: &str| {
             let (answer, answered) = oneshot::channel();
-            let question = Question {
-                session: "s".into(),
-                owner: who.user.clone(),
-                connector: "c".into(),
-                tool: "write".into(),
-                answer,
-            };
+            let question =
+                Question { session: "s".into(), owner: who.user.clone(), connector: "c".into(), tool: "write".into(), answer };
             hub.state.lock().unwrap().permissions.open.insert(id.into(), question);
             answered
         };

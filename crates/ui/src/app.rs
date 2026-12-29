@@ -14,8 +14,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use robos_api::{
-    API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace, LOGIN_NEEDED,
-    Login, NewProject, NewSession, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
+    API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace, Internet,
+    LOGIN_NEEDED, Login, NewProject, NewSession, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo,
+    TurnRequest,
 };
 
 use crate::{
@@ -810,14 +811,14 @@ impl Robos {
 
     pub fn open_panel(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         let (name, internet) = match &kind {
-            Kind::Settings | Kind::Access | Kind::Connectors | Kind::Load => (String::new(), true),
+            Kind::Settings | Kind::Access | Kind::Connectors | Kind::Load => (String::new(), Internet::All),
             Kind::Project(id) => {
                 let project = self.overview.projects.iter().find(|project| project.id == *id);
-                project.map(|project| (project.name.clone(), project.internet)).unwrap_or_default()
+                project.map(|project| (project.name.clone(), project.internet.clone())).unwrap_or_default()
             }
             Kind::Session(id) => {
                 let session = self.overview.sessions.iter().find(|session| session.id == *id);
-                (session.map(|session| session.title.clone()).unwrap_or_default(), true)
+                (session.map(|session| session.title.clone()).unwrap_or_default(), Internet::All)
             }
         };
         if kind == Kind::Settings {
@@ -843,7 +844,17 @@ impl Robos {
         let name = panel.name.read(cx).value().trim().to_owned();
         let call = match panel.kind.clone() {
             Kind::Settings | Kind::Access | Kind::Connectors | Kind::Load => return,
-            Kind::Project(project) => Call::ChangeProject { project, name, internet: panel.internet },
+            Kind::Project(project) => {
+                let internet = match &panel.internet {
+                    Internet::Only(_) => Internet::only(&panel.hosts.read(cx).value()),
+                    other => other.clone(),
+                };
+                if !internet.is_valid() {
+                    self.error = Some(self.language.get("internet_hosts_wrong"));
+                    return cx.notify();
+                }
+                Call::ChangeProject { project, name, internet }
+            }
             Kind::Session(session) => Call::RenameSession { session, title: name },
         };
         self.error = None;

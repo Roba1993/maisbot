@@ -7,7 +7,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Overview, Role, Usage, UsageRow};
+use robos_api::{Internet, Overview, Role, Usage, UsageRow};
 
 use crate::{app::Robos, look::LOOKS, platform, text::Language};
 
@@ -28,7 +28,9 @@ pub enum Kind {
 pub struct Panel {
     pub kind: Kind,
     pub name: Entity<InputState>,
-    pub internet: bool,
+    pub internet: Internet,
+    /// The hosts for `Internet::Only`, as typed.
+    pub hosts: Entity<InputState>,
     /// Deleting needs a second click.
     pub confirm: bool,
     pub busy: bool,
@@ -58,9 +60,11 @@ pub fn length(minutes: i64) -> String {
 }
 
 impl Panel {
-    pub fn new(kind: Kind, name: &str, internet: bool, window: &mut Window, cx: &mut Context<Robos>) -> Self {
+    pub fn new(kind: Kind, name: &str, internet: Internet, window: &mut Window, cx: &mut Context<Robos>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
-        Self { kind, name, internet, confirm: false, busy: false, usage: Default::default() }
+        let hosts = if let Internet::Only(hosts) = &internet { hosts.join(" ") } else { String::new() };
+        let hosts = cx.new(|cx| InputState::new(window, cx).placeholder("github.com *.npmjs.org").default_value(hosts));
+        Self { kind, name, internet, hosts, confirm: false, busy: false, usage: Default::default() }
     }
 
     /// The empty page with its title.
@@ -102,11 +106,13 @@ impl Panel {
                     return page.into_any_element();
                 };
                 let owner = project.role >= Role::Owner;
-                let internet = |id, on: bool, key, cx: &mut Context<Robos>| {
-                    let button = Button::new(id).small().selected(self.internet == on).label(text(key)).disabled(!owner);
+                let only = matches!(self.internet, Internet::Only(_));
+                let internet = |id, to: Internet, key, cx: &mut Context<Robos>| {
+                    let same = std::mem::discriminant(&self.internet) == std::mem::discriminant(&to);
+                    let button = Button::new(id).small().selected(same).label(text(key)).disabled(!owner);
                     button.on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(panel) = &mut this.panel {
-                            panel.internet = on;
+                            panel.internet = to.clone();
                         }
                         cx.notify();
                     }))
@@ -120,15 +126,24 @@ impl Panel {
                     )
                     .child(
                         v_flex()
+                            .w_full()
+                            .items_start()
                             .gap_1()
                             .child(text("internet"))
-                            .child(h_flex().gap_2().child(internet("internet-on", true, "internet_on", cx)).child(internet(
-                                "internet-off",
-                                false,
-                                "internet_off",
-                                cx,
-                            )))
-                            .child(div().text_sm().text_color(muted).child(text("internet_hint"))),
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(internet("internet-on", Internet::All, "internet_on", cx))
+                                    .child(internet("internet-only", Internet::Only(Vec::new()), "internet_only", cx))
+                                    .child(internet("internet-off", Internet::None, "internet_off", cx)),
+                            )
+                            .when(only, |list| {
+                                let input = Input::new(&self.hosts).disabled(!owner).aria_label(text("internet_hosts"));
+                                list.child(div().w(px(480.)).max_w_full().child(input))
+                                    .child(div().w_full().text_sm().text_color(muted).child(text("internet_hosts_hint")))
+                            })
+                            .child(div().w_full().text_sm().text_color(muted).child(text("internet_hint"))),
                     )
                     .when(owner, |page| {
                         page.child(self.save(language, cx)).child(self.delete("delete_project_hint", language, error, cx))

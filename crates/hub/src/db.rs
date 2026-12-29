@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::{Result, bail};
 use robos_protocol::{
-    Access, AccessKind, Agent, Connector, Entry, FolderPlace, KeyInfo, LoginEvent, PasskeyInfo, ProjectInfo, Record, Role,
-    SessionInfo, Usage, UsageRow,
+    Access, AccessKind, Agent, Connector, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, PasskeyInfo, ProjectInfo, Record,
+    Role, SessionInfo, Usage, UsageRow,
 };
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use tokio::sync::watch;
@@ -198,8 +198,11 @@ CREATE TABLE plugin_values (
 ) STRICT;
 ";
 
+/// The hosts that VMs may reach if it is not the whole internet, one per line.
+const HOSTS: &str = "ALTER TABLE projects ADD COLUMN hosts TEXT;";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 3] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES];
+const UPDATES: [&str; 4] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS];
 
 pub struct Db {
     connection: Mutex<Connection>,
@@ -216,6 +219,14 @@ pub struct TurnRow {
     pub agent: Agent,
     pub model: Option<String>,
     pub prompt: String,
+}
+
+fn internet(open: bool, hosts: Option<String>) -> Internet {
+    match hosts {
+        _ if !open => Internet::None,
+        Some(hosts) => Internet::Only(hosts.lines().map(Into::into).collect()),
+        None => Internet::All,
+    }
 }
 
 /// Ends all turns that match and returns them.
@@ -294,7 +305,10 @@ fn set_live(tx: &Transaction, session: &str, new: &Snapshot) -> Result<()> {
 }
 
 fn add_project(tx: &Transaction, user: &str, id: &str, name: &str) -> Result<()> {
-    tx.execute("INSERT INTO projects SELECT ?1, id, ?2, ?3, 1 FROM hub", params![id, name, now()])?;
+    tx.execute(
+        "INSERT INTO projects (id, origin, name, created, internet) SELECT ?1, id, ?2, ?3, 1 FROM hub",
+        params![id, name, now()],
+    )?;
     tx.execute("INSERT INTO members VALUES (?1, ?2, 'owner')", [id, user])?;
     Ok(())
 }
@@ -680,7 +694,7 @@ impl Db {
     pub fn projects(&self, user: &str) -> Result<Vec<ProjectInfo>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet
+                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts
                  FROM projects p JOIN members m ON m.project = p.id LEFT JOIN folders f ON f.project = p.id
                  WHERE m.user = ?1 ORDER BY p.created, p.id",
             )?;
@@ -690,7 +704,13 @@ impl Db {
                 let place = (row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?);
                 let folder = if let (Some(device), Some(path)) = place { Some(FolderPlace { device, path }) } else { None };
                 let role = role(&row.get::<_, String>(2)?)?;
-                all.push(ProjectInfo { id: row.get(0)?, name: row.get(1)?, role, folder, internet: row.get(5)? });
+                all.push(ProjectInfo {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    role,
+                    folder,
+                    internet: internet(row.get(5)?, row.get(6)?),
+                });
             }
             Ok(all)
         })
@@ -789,9 +809,11 @@ impl Db {
         })
     }
 
-    pub fn change_project(&self, project: &str, name: &str, internet: bool) -> Result<()> {
+    pub fn change_project(&self, project: &str, name: &str, internet: &Internet) -> Result<()> {
+        let hosts = if let Internet::Only(hosts) = internet { Some(hosts.join("\n")) } else { None };
         self.write(|tx| {
-            tx.execute("UPDATE projects SET name = ?2, internet = ?3 WHERE id = ?1", params![project, name, internet])?;
+            let sql = "UPDATE projects SET name = ?2, internet = ?3, hosts = ?4 WHERE id = ?1";
+            tx.execute(sql, params![project, name, *internet != Internet::None, hosts])?;
             Ok(())
         })
     }
@@ -976,11 +998,11 @@ impl Db {
         })
     }
 
-    /// Whether VMs of the session reach the internet.
-    pub fn internet(&self, session: &str) -> Result<bool> {
+    /// What VMs of the session reach.
+    pub fn internet(&self, session: &str) -> Result<Internet> {
         self.read(|connection| {
-            let sql = "SELECT p.internet FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
-            Ok(connection.query_row(sql, [session], |row| row.get(0))?)
+            let sql = "SELECT p.internet, p.hosts FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
+            Ok(connection.query_row(sql, [session], |row| Ok(internet(row.get(0)?, row.get(1)?)))?)
         })
     }
 
@@ -1173,6 +1195,19 @@ mod tests {
             .unwrap();
         }
         (db, user, project)
+    }
+
+    #[test]
+    fn projects_keep_their_network() {
+        let db = Db::memory();
+        let user = db.first_user().unwrap();
+        let project = db.create_project(&user, "a").unwrap();
+        let network = || db.projects(&user).unwrap()[0].internet.clone();
+        assert_eq!(network(), Internet::All);
+        for internet in [Internet::only("a.example *.b.example"), Internet::None, Internet::All] {
+            db.change_project(&project, "a", &internet).unwrap();
+            assert_eq!(network(), internet);
+        }
     }
 
     #[test]
