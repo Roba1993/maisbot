@@ -42,6 +42,8 @@ pub struct Panel {
     /// These two are only used for a project.
     pub network: NetworkForm,
     pub machine: bool,
+    /// Where a session is to move.
+    pub device: Option<String>,
     /// Deleting needs a second click.
     pub confirm: bool,
     pub busy: bool,
@@ -70,13 +72,41 @@ pub fn length(minutes: i64) -> String {
     }
 }
 
+impl Robos {
+    /// Which device holds the VM of a session, and the way to another one.
+    pub fn render_move(&self, panel: &Panel, cx: &mut Context<Self>) -> Option<Div> {
+        let Kind::Session(id) = &panel.kind else { return None };
+        let info = self.overview().sessions.iter().find(|info| info.id == *id)?;
+        if !self.has_machine(&info.project) {
+            return None;
+        }
+        let text = |key| self.language.get(key);
+        let chosen = panel.device.clone().or_else(|| info.device_id.clone());
+        let changed = panel.device.is_some() && panel.device != info.device_id;
+        let choose = |this: &mut Self, id| {
+            if let Some(panel) = this.panel.as_mut().filter(|panel| !panel.busy) {
+                panel.device = id;
+            }
+        };
+        let menu = self.device_menu("panel-device", chosen, false, choose, cx);
+        let button = changed.then(|| {
+            let label = if panel.busy { "moving" } else { "move_session" };
+            let button = Button::new("panel-move").small().primary().disabled(panel.busy).label(text(label));
+            button.on_click(cx.listener(|this, _, _, cx| this.move_panel(cx)))
+        });
+        let row = h_flex().gap_2().flex_wrap().child(menu).children(button);
+        let hint = self.hint(text("move_hint"), cx).max_w(px(640.));
+        Some(v_flex().w_full().pt_4().gap_1().items_start().child(text("device")).child(row).child(hint))
+    }
+}
+
 impl Panel {
     pub fn new(kind: Kind, name: &str, project: Option<&ProjectInfo>, window: &mut Window, cx: &mut Context<Robos>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
         let network = project.map(|project| project.network.clone()).unwrap_or_default();
         let network = NetworkForm::new(network, window, cx);
         let machine = project.is_none_or(|project| project.machine);
-        Self { kind, name, network, machine, confirm: false, busy: false, usage: Default::default() }
+        Self { kind, name, network, machine, device: None, confirm: false, busy: false, usage: Default::default() }
     }
 
     /// The empty page with its title.
@@ -111,6 +141,7 @@ impl Panel {
         language: Language,
         error: bool,
         look: &str,
+        device: Option<Div>,
         cx: &mut Context<Robos>,
     ) -> AnyElement {
         let text = |key| language.get(key);
@@ -156,14 +187,10 @@ impl Panel {
                     })
                     .into_any_element()
             }
-            Kind::Session(id) => page
+            Kind::Session(_) => page
                 .child(div().w(px(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("session_name"))))
-                .children(overview.sessions.iter().find(|session| session.id == *id).and_then(|session| {
-                    let device = session.device.as_ref()?;
-                    let muted = cx.theme().muted_foreground;
-                    Some(div().text_sm().text_color(muted).child(format!("{}: {device}", text("device"))))
-                }))
                 .child(self.save(language, cx))
+                .children(device)
                 .child(self.delete("delete_session_hint", language, error, cx))
                 .into_any_element(),
         }

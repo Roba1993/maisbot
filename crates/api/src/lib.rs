@@ -96,6 +96,8 @@ pub struct AiLogin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Model {
     pub name: String,
+    /// How the provider calls it, for people to read.
+    pub label: String,
     /// Whether it is offered for messages.
     pub shown: bool,
     /// Added by the user instead of reported by the agent.
@@ -120,8 +122,10 @@ pub struct Ai {
     /// How many tokens the models of that server can keep in mind.
     pub context: Option<u32>,
     pub models: Vec<Model>,
-    /// Used for messages without a model; without one the agent decides.
+    /// The user's choice for messages without a model.
     pub standard: Option<String>,
+    /// What the agent takes by itself, as far as it is known.
+    pub usual: Option<String>,
     pub account: Account,
     pub login: Option<AiLogin>,
 }
@@ -130,6 +134,15 @@ impl Ai {
     /// Whether it was added by the user.
     pub fn is_own(&self) -> bool {
         self.id != CLAUDE && self.id != CODEX
+    }
+
+    /// The model for messages without one. An own server cannot choose by itself.
+    pub fn preferred(&self) -> Option<&Model> {
+        let mut shown = self.models.iter().filter(|model| model.shown);
+        let named = |name: &Option<String>| self.models.iter().find(|model| Some(&model.name) == name.as_ref());
+        let usual = named(&self.usual).filter(|model| model.shown);
+        // Somebody who hides the usual model does not want it to be used.
+        named(&self.standard).or(usual).or_else(|| shown.next().filter(|_| self.usual.is_some()))
     }
 
     /// Whether messages to it can be answered, as far as the hub knows.
@@ -288,6 +301,8 @@ pub struct ProjectInfo {
     pub network: Network,
     /// Whether sessions have files and a VM. Without them they are only chats and need no device.
     pub machine: bool,
+    /// Whether it holds the chats that belong to no project.
+    pub chats: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +312,7 @@ pub struct SessionInfo {
     pub title: String,
     /// Name of the device that holds the session's VM.
     pub device: Option<String>,
+    pub device_id: Option<String>,
     pub waiting: i64,
     pub working: bool,
     /// Whether the agent waits for the user's permission.
@@ -346,10 +362,25 @@ pub struct FolderPlace {
     pub path: String,
 }
 
-/// Body of the hub's `/api/sessions`. A session stays on its device, because its VM is there.
+/// The title of a session that begins with this message.
+pub fn title_of(message: &str) -> String {
+    const LENGTH: usize = 50;
+    let line = message.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    let line: String = line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if line.chars().count() <= LENGTH {
+        return line;
+    }
+    let start: String = line.chars().take(LENGTH).collect();
+    // Half a word looks like a mistake, unless there is only one.
+    let end = start.rfind(' ').filter(|end| *end > 0).unwrap_or(start.len());
+    format!("{}…", start[..end].trim_end())
+}
+
+/// Body of the hub's `/api/sessions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewSession {
-    pub project: String,
+    /// Without a project it is only a chat.
+    pub project: Option<String>,
     pub title: String,
     /// Id of a device; without one the hub chooses.
     pub device: Option<String>,
@@ -585,7 +616,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 9;
+pub const API_VERSION: u32 = 10;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -650,6 +681,12 @@ pub enum Call {
     RenameSession {
         session: String,
         title: String,
+    },
+    /// Gives the session a VM on another device and deletes the old one. Only the files that the hub has come along,
+    /// so ignored files and running programs stay behind.
+    MoveSession {
+        session: String,
+        device: String,
     },
     /// Deletes history, files and VM for good. The folder of the project stays as it is.
     DeleteSession {
@@ -995,6 +1032,28 @@ pub enum ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_are_short_and_end_with_a_word() {
+        assert_eq!(title_of("\n  Fix the login \nand more"), "Fix the login");
+        assert_eq!(title_of(&"word ".repeat(20)), format!("{}…", ["word"; 10].join(" ")));
+        assert_eq!(title_of(&"ä".repeat(60)), format!("{}…", "ä".repeat(50)));
+        assert_eq!(title_of(" \n"), "");
+    }
+
+    #[test]
+    fn a_hidden_model_is_only_used_if_somebody_chose_it() {
+        let model = |name: &str, shown| Model { name: name.into(), label: name.into(), shown, added: false };
+        let mut ai = Ai { models: vec![model("a", false), model("b", true)], ..Default::default() };
+        let preferred = |ai: &Ai| ai.preferred().map(|model| model.name.clone());
+        assert_eq!(preferred(&ai), None);
+        ai.usual = Some("a".into());
+        assert_eq!(preferred(&ai).as_deref(), Some("b"));
+        ai.models[0].shown = true;
+        assert_eq!(preferred(&ai).as_deref(), Some("a"));
+        ai.standard = Some("b".into());
+        assert_eq!(preferred(&ai).as_deref(), Some("b"));
+    }
 
     #[test]
     fn previews_open_on_their_own_port() {

@@ -52,7 +52,7 @@ Du öffnest robos als App oder im Browser, legst aus einem Ordner ein Projekt an
 
 Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen offenen Port.
 
-**Mehrere Geräte:** An einem Server hängen beliebig viele Runner. Eine neue Session bekommt das verbundene Gerät mit den wenigsten Sessions oder das, das du beim Anlegen wählst. Danach bleibt sie dort. Projekte vom Typ „Nur Chat“ haben keine Dateien und keine VM und brauchen deshalb kein Gerät.
+**Mehrere Geräte:** An einem Server hängen beliebig viele Runner. Eine neue Session bekommt das verbundene Gerät mit den wenigsten Sessions oder das, das du beim Anlegen wählst. Später lässt sie sich auf ein anderes Gerät verschieben: Chat und Dateien kommen mit, die alte VM wird gelöscht. Zurück bleiben Dateien aus `.gitignore` und laufende Programme. Projekte vom Typ „Nur Chat“ haben keine Dateien und keine VM und brauchen deshalb kein Gerät. Das gilt auch für Chats ohne Projekt.
 
 **Mehrere Benutzer:** Projekte und Geräte gehören einem Benutzer. Rechte hängen an der Mitgliedschaft im Projekt und werden bei jeder Anfrage geprüft. Teilen von Projekten und Geräten baut später darauf auf.
 

@@ -31,6 +31,8 @@ struct Hearing {
     before: SharedString,
     /// From 0 to 1.
     volume: f32,
+    /// Whether the message goes out with the last words.
+    send: bool,
 }
 
 enum Event {
@@ -75,6 +77,18 @@ impl Speech {
     /// The entry that is read, and whether it can already be heard.
     pub fn reading(&self) -> Option<(i64, bool)> {
         self.reading.map(|(entry, stage)| (entry, stage == Stage::On))
+    }
+
+    /// Whether the message goes out as soon as the last words are written down.
+    pub fn will_send(&self) -> bool {
+        self.hearing.as_ref().is_some_and(|hearing| hearing.send)
+    }
+
+    /// Leaves the message in its field after all, because it is on another page now.
+    pub fn keep(&mut self) {
+        if let Some(hearing) = &mut self.hearing {
+            hearing.send = false;
+        }
     }
 
     pub fn is_hearing(&self) -> bool {
@@ -166,7 +180,7 @@ impl Robos {
             None => {
                 let start = async move { drop(events.unbounded_send(Event::Listening(ear.start(Source::Microphone).await))) };
                 cx.foreground_executor().spawn(start).detach();
-                Some(Hearing { stage: Stage::Loading, before, volume: 0. })
+                Some(Hearing { stage: Stage::Loading, before, volume: 0., send: false })
             }
             Some(hearing) => {
                 let running = hearing.stage == Stage::On;
@@ -177,12 +191,34 @@ impl Robos {
                     }
                 };
                 cx.foreground_executor().spawn(stop).detach();
-                running.then(|| Hearing { stage: Stage::Ending, before: hearing.before.clone(), volume: 0. })
+                running.then(|| Hearing { stage: Stage::Ending, before: hearing.before.clone(), volume: 0., send: false })
             }
         };
         self.speech.hearing = stage;
         self.speech.loaded = None;
+        // The button must not keep the focus, so that Enter sends.
+        self.message.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
+    }
+
+    /// Turns the microphone off to send the message. Returns whether that is possible right now; otherwise it
+    /// happens with the last words.
+    pub fn end_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.speech.hearing.as_ref().map(|hearing| hearing.stage) {
+            None => return true,
+            Some(Stage::Loading) => {
+                // Nothing was said yet.
+                self.dictate(window, cx);
+                return true;
+            }
+            Some(Stage::On) => self.dictate(window, cx),
+            Some(Stage::Ending) => {}
+        }
+        if let Some(hearing) = &mut self.speech.hearing {
+            hearing.send = true;
+        }
+        cx.notify();
+        false
     }
 
     /// The microphone is never on without the button that turns it off.
@@ -237,8 +273,11 @@ impl Robos {
             Event::Text(text) => self.write_down(&text, window, cx),
             Event::Heard(text) => {
                 self.write_down(&text, window, cx);
-                self.speech.hearing = None;
+                let send = self.speech.hearing.take().is_some_and(|hearing| hearing.send);
                 self.message.update(cx, |state, cx| state.focus(window, cx));
+                if send {
+                    self.send_message(window, cx);
+                }
             }
             Event::Lost(error) => {
                 if matches!(error, VoiceError::Worker(_)) && self.speech.hearing.as_ref().is_some_and(|h| h.stage == Stage::On) {

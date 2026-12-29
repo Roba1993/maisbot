@@ -11,6 +11,7 @@ mod folder;
 mod history;
 mod live;
 mod load;
+mod moving;
 mod oauth;
 mod own;
 mod plugins;
@@ -49,8 +50,8 @@ use axum::{
 use futures_util::{SinkExt, StreamExt, stream};
 use robos_protocol::{
     AccessKind, Account, Agent, AgentEvent, AiLogin, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec,
-    FromBridge, FromRunner, Limit, Local, LocalHello, Network, NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo,
-    ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
+    FromBridge, FromRunner, Limit, Local, LocalHello, Model, Network, NewProject, NewSession, ProjectInfo, Reply, Role,
+    SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
 };
 use serde::Deserialize;
 use tokio::{
@@ -99,7 +100,8 @@ struct Hub {
 
 #[derive(Default)]
 struct Reports {
-    models: Vec<(Agent, Vec<String>)>,
+    /// With the one that the agent takes by itself.
+    models: Vec<(Agent, Vec<Model>, Option<String>)>,
     limits: Vec<Limit>,
     accounts: HashMap<Agent, Account>,
     logins: HashMap<Agent, AiLogin>,
@@ -501,11 +503,11 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                 tokio::select! {
                     Some(message) = outgoing.recv() => if let Err(error) = tx.send(&message).await { break Err(error) },
                     message = rx.next::<FromBridge>() => match message {
-                        Ok(Some(FromBridge { event: AgentEvent::Models { agent, models }, .. })) => {
+                        Ok(Some(FromBridge { event: AgentEvent::Models { agent, models, usual }, .. })) => {
                             hub.reports.send_modify(|reports| {
-                                reports.models.retain(|(known, _)| *known != agent);
-                                reports.models.push((agent, models));
-                                reports.models.sort_by_key(|(agent, _)| *agent as u8);
+                                reports.models.retain(|(known, ..)| *known != agent);
+                                reports.models.push((agent, models, usual));
+                                reports.models.sort_by_key(|(agent, ..)| *agent as u8);
                             });
                         }
                         Ok(Some(FromBridge { event: AgentEvent::Limits { limits }, .. })) => {

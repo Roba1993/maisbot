@@ -15,14 +15,16 @@ mod network;
 mod panels;
 mod platform;
 mod speech;
+mod start;
 mod text;
+mod tree;
 mod typing;
 
 use std::borrow::Cow;
 
 use gpui_kit::{prelude::*, *};
 
-gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, Folder, FolderOpen, Settings, Sun, Moon, Mic, Square, Volume2]);
+gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, File, Folder, FolderOpen, FolderPlus, SquarePen, Settings, Sun, Moon, Mic, Square, Volume2]);
 
 pub fn launch(cx: &mut App) {
     gpui_kit::init(cx);
@@ -35,6 +37,7 @@ pub fn launch(cx: &mut App) {
         ])
         .expect("fonts load");
     look::init(cx);
+    typing::init(cx);
     gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| app::Robos::new(window, cx)))
         .detach_and_log_err(cx);
     cx.activate(true);

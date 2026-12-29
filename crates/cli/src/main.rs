@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use robos_pair::{Login, pair};
 use robos_protocol::{
     AccessKind, Call, DeviceLoad, Entry, ExecResult, ExecSpec, FolderPlace, FolderPlan, Internet, Load, NewProject, NewSession,
-    Overview, PairRequest, Permission, ProjectInfo, Record, Reply, TurnRequest, TurnStarted, preview_url,
+    Overview, PairRequest, Permission, ProjectInfo, Record, Reply, TurnRequest, TurnStarted, preview_url, title_of,
 };
 
 use crate::{
@@ -46,7 +46,10 @@ robos scan <device> <folder>                      show what a project from this 
 Sessions
 robos sessions                                    list them
 robos new <project> <session> [device]            create one, if wanted on a certain device
+robos chat <AI> [--model M] <text>                start a chat that belongs to no project
 robos rename <session> <name>
+robos move <session> <device>                     give it a VM on another device. Its files come along, except for
+                                                  ignored ones
 robos delete <session>                            delete its history, files and VM for good
 robos turn <session> <AI> [--model M] <text>      give an AI a task and watch it
 robos log <session> [--follow]                    show the history, and what else happens
@@ -213,7 +216,8 @@ fn follow(hub: &Hub, session: &str, mut after: i64, done: impl Fn(&Record) -> bo
     }
 }
 
-fn turn(hub: &Hub, session: &str, ai: &str, rest: &[String]) -> Result<()> {
+/// The model, if one is given, and the text.
+fn task(rest: &[String]) -> Result<(Option<String>, String)> {
     let (model, words) = match rest {
         [flag, model, words @ ..] if flag == "--model" => (Some(model.clone()), words),
         words => (None, words),
@@ -221,7 +225,20 @@ fn turn(hub: &Hub, session: &str, ai: &str, rest: &[String]) -> Result<()> {
     if words.is_empty() {
         bail!("the task is missing");
     }
-    let request = TurnRequest { session: session.into(), ai: ai.into(), model, prompt: words.join(" ") };
+    Ok((model, words.join(" ")))
+}
+
+fn chat(hub: &Hub, ai: &str, rest: &[String]) -> Result<()> {
+    let title = title_of(&task(rest)?.1);
+    let new = NewSession { project: None, title: title.clone(), device: None };
+    let Reply::Created(session) = hub.call(&Call::CreateSession(new))? else { return unexpected() };
+    println!("{}\n  id {session}\n", plain(&title));
+    turn(hub, &session, ai, rest)
+}
+
+fn turn(hub: &Hub, session: &str, ai: &str, rest: &[String]) -> Result<()> {
+    let (model, prompt) = task(rest)?;
+    let request = TurnRequest { session: session.into(), ai: ai.into(), model, prompt };
     let answer = hub.send("/api/turn", Some(("application/json", serde_json::to_vec(&request)?)))?;
     let started: TurnStarted = serde_json::from_reader(answer)?;
     let end = follow(hub, session, started.seq, |record| record.turn == Some(started.turn) && record.entry.is_end())?;
@@ -390,7 +407,7 @@ fn usage(hub: &Hub, days: i64) -> Result<()> {
 fn main() -> Result<()> {
     let mut args: Vec<String> = env::args().skip(1).collect();
     // Tasks and commands for the VM may contain the same word.
-    let own = !matches!(args.first().map(String::as_str), Some("turn" | "exec" | "browser"));
+    let own = !matches!(args.first().map(String::as_str), Some("turn" | "chat" | "exec" | "browser"));
     let yes = own && flag(&mut args, "--yes");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(words[..], [] | ["help" | "--help" | "-h"]) {
@@ -424,6 +441,7 @@ fn main() -> Result<()> {
             words.extend(yes.then(|| "--yes".into()));
             access::run(&hub, words)?
         }
+        ["chat", ai, ..] => chat(&hub, ai, &args[2..]).map(|()| true)?,
         ["turn", session, ai, ..] => turn(&hub, &hub.session(session)?, ai, &args[3..]).map(|()| true)?,
         ["exec", session, _, ..] => {
             show(hub.exec(&hub.session(session)?, ExecSpec::new(args[2..].to_vec()), Vec::new())?).map(|()| true)?
@@ -459,7 +477,11 @@ fn general(hub: &Hub, words: &[&str]) -> Result<bool> {
         ["access"] => access::list(hub)?,
         ["new", project, title, ref device @ ..] if device.len() < 2 => {
             let device = device.first().map(|name| hub.device(name)).transpose()?;
-            hub.create(&Call::CreateSession(NewSession { project: hub.project(project)?.id, title: title.into(), device }))?;
+            hub.create(&Call::CreateSession(NewSession {
+                project: Some(hub.project(project)?.id),
+                title: title.into(),
+                device,
+            }))?;
         }
         ["folders", device] | ["folders", device, _] => {
             let call = Call::Folders { device: hub.device(device)?, path: words.get(2).map(|path| path.to_string()) };
@@ -509,6 +531,7 @@ fn session(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
         }
         ("stop", []) => drop(hub.call(&Call::Stop { session: id()? })?),
         ("rename", [title]) => drop(hub.call(&Call::RenameSession { session: id()?, title: (*title).into() })?),
+        ("move", [device]) => drop(hub.call(&Call::MoveSession { session: id()?, device: hub.device(device)? })?),
         ("delete", []) => {
             let info = hub.session_info(name)?;
             confirm(&format!("Delete the session {} with its history, files and VM?", plain(&info.title)), yes)?;

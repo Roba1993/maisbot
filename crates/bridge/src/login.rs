@@ -107,15 +107,21 @@ impl Shared {
         });
         let logged_in = matches!(account, Account::LoggedIn { .. });
         self.send(AgentEvent::Account { agent, account });
-        if agent == Agent::Codex {
-            match self.codex.models().await {
-                Ok(models) => self.send(AgentEvent::Models { agent, models }),
-                Err(error) => tracing::warn!("models of Codex: {error:#}"),
-            }
-            // An API key has no limits.
-            if logged_in && let Ok(limits) = self.codex.limits().await {
-                self.send(AgentEvent::Limits { limits });
-            }
+        // They depend on the subscription.
+        let models = match agent {
+            Agent::Claude => claude::models(&self.settings).await,
+            Agent::Codex => self.codex.models().await,
+        };
+        match models {
+            Ok((models, usual)) => self.send(AgentEvent::Models { agent, models, usual }),
+            Err(error) => tracing::warn!("models of {agent:?}: {error:#}"),
+        }
+        // An API key has no limits.
+        if agent == Agent::Codex
+            && logged_in
+            && let Ok(limits) = self.codex.limits().await
+        {
+            self.send(AgentEvent::Limits { limits });
         }
     }
 

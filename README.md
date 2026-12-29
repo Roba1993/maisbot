@@ -96,7 +96,7 @@ docker compose run --rm -T robos sh -c 'mkdir -p /data/hub && tar -x -C /data/hu
 Needs [microsandbox](https://github.com/superradcompany/microsandbox) and Rust. So far tested on macOS
 with Apple silicon.
 
-Only projects with files need a device; *Only chat* works without one.
+Only projects with files need a device; chats without a project and *Only chat* projects work without one.
 
 Install the runner and connect it once. It shows a link; open it in a browser that is logged in to robos and confirm
 with your passkey. Or enter the code that it also shows under *Settings, Access*:
@@ -136,8 +136,12 @@ stay out. Every session works on its own copy. Nothing changes in the folder unt
 a session back: you see the list first, your own changes in other places are kept, and with a conflict
 nothing is written. The last write can be taken back.
 
-A new session goes to the device that you choose, otherwise to the connected one with the fewest sessions, and stays there. Its files are in its
-VM; the server copies changes shortly after they happen, also in the middle of a task. If a VM is lost, the
+A new session goes to the device that you choose, otherwise to the connected one with the fewest sessions. You can move it to
+another device later, on its page or with `robos move`. Chat and files come along and the old VM is deleted; files that
+`.gitignore` excludes and running programs stay behind. A session that is working has to be stopped first. If the old
+device is not connected, the files are those that the server had last.
+
+The files of a session are in its VM; the server copies changes shortly after they happen, also in the middle of a task. If a VM is lost, the
 next message restores the files in a new one. Files that `.gitignore` excludes are not copied.
 
 VMs reach the internet, but not the local network of their device. For each project you can block the internet or
@@ -162,8 +166,8 @@ versions without a login, and the build of the container stops if it fails. Run 
 
 ## Voice
 
-The button beside an answer reads it aloud, the microphone beside Send writes down what you say. You can edit the
-text before you send it. Both work in the browser and in the app, in German and English.
+The button beside an answer reads it aloud, the microphone beside Send writes down what you say. You can stop
+and edit the text before you send it, or send while it still listens. Both work in the browser and in the app, in German and English.
 
 Everything is computed on your own device; no sound leaves it. When you use the voice for the first time, the server
 loads the models once and hands them to your device, which keeps them: 18 MB (English) or 70 MB (German) for reading
@@ -256,6 +260,14 @@ robos turn checkout claude "Write tests for the discount codes"
 
 ```bash
 robos console checkout
+```
+
+```bash
+robos move checkout laptop
+```
+
+```bash
+robos chat claude "What is a monad?"
 ```
 
 `robos help` lists everything else, also for projects, AIs, tools and access. Keys are never arguments; `--key` asks for

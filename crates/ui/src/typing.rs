@@ -3,6 +3,13 @@ use std::ops::Range;
 
 use gpui_kit::*;
 
+/// The key context of views that send all keys on, also those that otherwise move the focus.
+pub const TYPING: &str = "Typing";
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys(["tab", "shift-tab"].map(|key| KeyBinding::new(key, NoAction {}, Some(TYPING))));
+}
+
 pub enum Typed {
     Text(String),
     Pasted(String),

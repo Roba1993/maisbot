@@ -9,7 +9,7 @@ use crate::{
     app::Robos,
     look::{Palette, palette},
     text::Language,
-    typing::{Typed, Typing},
+    typing::{TYPING, Typed, Typing},
 };
 
 const FONT_SIZE: f32 = 13.;
@@ -231,6 +231,7 @@ impl Console {
         };
         div()
             .id("console")
+            .key_context(TYPING)
             .size_full()
             .relative()
             .p_2()

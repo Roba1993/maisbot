@@ -18,7 +18,7 @@ use zune_jpeg::{
 use crate::{
     app::Robos,
     text::Language,
-    typing::{Typed, Typing},
+    typing::{TYPING, Typed, Typing},
 };
 
 pub struct Browser {
@@ -195,6 +195,7 @@ impl Browser {
         };
         let view = div()
             .id("browser-page")
+            .key_context(TYPING)
             .relative()
             .flex_1()
             .min_h_0()

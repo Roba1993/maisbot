@@ -1,15 +1,19 @@
 //! Runs a turn with Claude Code. Its own tools are off; it only gets the VM tools.
-use std::process::Stdio;
+use std::{process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{Account, Agent, AgentEvent, Limit, REPO_DIR, Turn, Usage};
+use robos_protocol::{Account, Agent, AgentEvent, Limit, Model, REPO_DIR, Turn, Usage};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
+    time::timeout,
 };
 
 use crate::{Events, ONLY_CHAT, Settings, TOOL_TIMEOUT, short};
+
+/// How long the program may take to start and answer.
+const START: Duration = Duration::from_secs(30);
 
 /// Claude's own message names a command of its terminal, which nobody sees here.
 fn is_no_login(text: &str) -> bool {
@@ -85,6 +89,61 @@ pub fn command(settings: &Settings) -> Command {
         .env("DISABLE_AUTOUPDATER", "1")
         .envs(settings.env.iter().map(|(name, value)| (name, value)));
     command
+}
+
+/// Reads the list for the user's subscription. The usual model stands in it twice, once only as `default`.
+fn read_models(list: &[Value]) -> (Vec<Model>, Option<String>) {
+    let text = |model: &Value, key: &str| model[key].as_str().unwrap_or_default().to_owned();
+    // Older versions of the models are marked as `overflow`.
+    let offered = list.iter().filter(|model| model["value"] != "default" && model["overflow"] != true);
+    let mut models: Vec<_> = offered
+        .map(|model| Model { name: text(model, "value"), label: text(model, "displayName"), shown: true, added: false })
+        .filter(|model| !model.name.is_empty())
+        .collect();
+    for model in models.iter_mut().filter(|model| model.label.is_empty()) {
+        model.label = model.name.clone();
+    }
+    let usual = list.iter().find(|model| model["value"] == "default").map(|usual| text(usual, "resolvedModel"));
+    let usual = usual.filter(|name| !name.is_empty()).map(|usual| {
+        let same = list.iter().find(|model| model["value"] != "default" && text(model, "resolvedModel") == usual);
+        let name = same.map_or(usual, |model| text(model, "value"));
+        if !models.iter().any(|model| model.name == name) {
+            let label = same.map(|model| text(model, "displayName")).filter(|label| !label.is_empty());
+            let label = label.unwrap_or_else(|| name.clone());
+            models.insert(0, Model { name: name.clone(), label, shown: true, added: false });
+        }
+        name
+    });
+    (models, usual)
+}
+
+/// Models that Claude Code offers to the user, and the name of the usual one. This asks no model anything.
+pub async fn models(settings: &Settings) -> Result<(Vec<Model>, Option<String>)> {
+    let mut command = command(settings);
+    command
+        .args(["-p", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--verbose"])
+        .args(["--input-format", "stream-json", "--output-format", "stream-json"])
+        .current_dir(&settings.work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn().context("Claude Code could not start")?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let ask = json!({"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}});
+    stdin.write_all(format!("{ask}\n").as_bytes()).await?;
+    let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).lines();
+    let answer = async {
+        while let Some(line) = lines.next_line().await? {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+            if message["type"] == "control_response" {
+                let list = message["response"]["response"]["models"].as_array().context("no models")?;
+                return Ok(read_models(list));
+            }
+        }
+        bail!("Claude Code ended without an answer")
+    };
+    timeout(START, answer).await.context("Claude Code does not answer")?
 }
 
 pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)>, send: &Events) -> Result<()> {
@@ -179,6 +238,21 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_usual_model_is_one_of_the_offered() {
+        let model =
+            |value: &str, resolved: &str, label: &str| json!({"value": value, "resolvedModel": resolved, "displayName": label});
+        let mut list = vec![model("default", "m-5", "Default"), model("opus", "m-5", "Opus 5"), model("haiku", "h-5", "")];
+        let names = |list: &[Value]| {
+            let (models, usual) = read_models(list);
+            (models.into_iter().map(|model| format!("{}={}", model.name, model.label)).collect::<Vec<_>>(), usual)
+        };
+        assert_eq!(names(&list), (vec!["opus=Opus 5".into(), "haiku=haiku".into()], Some("opus".into())));
+        list[0]["resolvedModel"] = json!("x-1");
+        assert_eq!(names(&list), (vec!["x-1=x-1".into(), "opus=Opus 5".into(), "haiku=haiku".into()], Some("x-1".into())));
+        assert_eq!(read_models(&[]), (Vec::new(), None));
+    }
 
     #[test]
     fn reads_claude_messages() {

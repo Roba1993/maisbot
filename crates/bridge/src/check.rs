@@ -30,7 +30,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{Events, Settings, codex::Codex, offers::Offers, run};
+use crate::{Events, Settings, claude, codex::Codex, offers::Offers, run};
 
 const TIME: Duration = Duration::from_secs(90);
 /// Printed by the command that has to run in the VM.
@@ -359,7 +359,15 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
         rules: None,
         tools: Some("1".into()),
     };
-    let models = if agent == Agent::Codex { codex.models().await? } else { Vec::new() };
+    let models = match agent {
+        Agent::Codex => codex.models().await?.0.into_iter().map(|model| model.name).collect(),
+        // Every model gets the same tools, but the list must be readable.
+        Agent::Claude => {
+            let (models, usual) = claude::models(&settings).await?;
+            ensure!(!models.is_empty() && usual.is_some(), "Claude Code does not tell its models");
+            Vec::new()
+        }
+    };
     let (to, mut events) = mpsc::unbounded_channel();
     tokio::time::timeout(TIME, run(settings, codex, offers, turn, Events { turn: 1, to })).await.context("it took too long")?;
     let mut end = None;

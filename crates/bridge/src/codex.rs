@@ -12,7 +12,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use robos_protocol::{
-    Account, Agent, AgentEvent, AiLogin, ExecInput, ExecOutput, ExecSpec, Limit, LoginWay, ModelServer, REPO_DIR, Turn, Usage,
+    Account, Agent, AgentEvent, AiLogin, ExecInput, ExecOutput, ExecSpec, Limit, LoginWay, Model, ModelServer, REPO_DIR, Turn,
+    Usage,
 };
 use serde_bytes::ByteBuf;
 use serde_json::{Value, json};
@@ -282,11 +283,17 @@ fn limits(answer: &Value) -> Vec<Limit> {
 }
 
 impl Codex {
-    /// Models that the user's account offers.
-    pub async fn models(&self) -> Result<Vec<String>> {
+    /// Models that the user's account offers, and the name of the usual one.
+    pub async fn models(&self) -> Result<(Vec<Model>, Option<String>)> {
         let answer = self.server().await?.request("model/list", json!({})).await?;
         let models = answer["data"].as_array().context("no models")?;
-        Ok(models.iter().filter_map(|model| Some(model["model"].as_str()?.to_owned())).collect())
+        let usual = models.iter().find(|model| model["isDefault"] == true).and_then(|model| model["model"].as_str());
+        let models = models.iter().filter_map(|model| {
+            let name = model["model"].as_str()?;
+            let label = model["displayName"].as_str().filter(|label| !label.is_empty()).unwrap_or(name);
+            Some(Model { name: name.into(), label: label.into(), shown: true, added: false })
+        });
+        Ok((models.collect(), usual.map(Into::into)))
     }
 
     pub async fn account(&self) -> Result<Account> {

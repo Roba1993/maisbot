@@ -109,6 +109,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::AwaitLogin { .. }
                                 | Call::AwaitProof
                                 | Call::FindModels { .. }
+                                | Call::MoveSession { .. }
                                 | Call::DeleteSession { .. }
                                 | Call::DeleteProject { .. }
                         ) =>
@@ -224,6 +225,9 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.may_project(who, &project, Role::Owner)?;
             check_name(&name)?;
             check_network(&network)?;
+            if machine && hub.db.chats(&who.user)? == project {
+                return Err(bad_request("chats without a project have no files"));
+            }
             if !machine && hub.db.folder(&project)?.is_some() {
                 return Err(bad_request("a project with a folder needs its files"));
             }
@@ -234,6 +238,10 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.may_session(who, &session, Role::Editor)?;
             check_name(&title)?;
             hub.db.rename_session(&session, title.trim())?;
+            Reply::Nothing
+        }
+        Call::MoveSession { session, device } => {
+            hub.move_session(who, &session, &device).await?;
             Reply::Nothing
         }
         Call::DeleteSession { session } => {

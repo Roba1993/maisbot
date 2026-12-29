@@ -227,8 +227,21 @@ UPDATE threads SET seen = coalesce((
     SELECT max(id) FROM turns WHERE session = threads.session AND agent = threads.agent AND state = 'ended'), 0);
 ";
 
+/// A session that moved can leave VMs on several devices. Each user has one project for chats without a project.
+const MOVES: &str = "
+CREATE TABLE new_removals (
+    session TEXT NOT NULL,
+    device TEXT NOT NULL REFERENCES devices,
+    PRIMARY KEY (session, device)
+) STRICT;
+INSERT INTO new_removals SELECT session, device FROM removals;
+DROP TABLE removals;
+ALTER TABLE new_removals RENAME TO removals;
+ALTER TABLE projects ADD COLUMN chats INTEGER NOT NULL DEFAULT 0;
+";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 8] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES, SEEN];
+const UPDATES: [&str; 9] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES, SEEN, MOVES];
 
 pub struct Db {
     connection: Mutex<Connection>,
@@ -717,11 +730,30 @@ impl Db {
         })
     }
 
+    /// The project for the user's chats that belong to no other. It is created with the first one.
+    pub fn chats(&self, user: &str) -> Result<String> {
+        const FIND: &str = "SELECT p.id FROM projects p JOIN members m ON m.project = p.id
+             WHERE m.user = ?1 AND m.role = 'owner' AND p.chats ORDER BY p.created LIMIT 1";
+        if let Some(id) = self.read(|connection| Ok(connection.query_row(FIND, [user], |row| row.get(0)).optional()?))? {
+            return Ok(id);
+        }
+        self.write(|tx| {
+            // Another request may have been faster.
+            if let Some(id) = tx.query_row(FIND, [user], |row| row.get(0)).optional()? {
+                return Ok(id);
+            }
+            let id = new_id();
+            add_project(tx, user, &id, "Chats")?;
+            tx.execute("UPDATE projects SET chats = 1, machine = 0 WHERE id = ?1", [&id])?;
+            Ok(id)
+        })
+    }
+
     /// The projects that the user is a member of.
     pub fn projects(&self, user: &str) -> Result<Vec<ProjectInfo>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine
+                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine, p.chats
                  FROM projects p JOIN members m ON m.project = p.id LEFT JOIN folders f ON f.project = p.id
                  WHERE m.user = ?1 ORDER BY p.created, p.id",
             )?;
@@ -738,6 +770,7 @@ impl Db {
                     folder,
                     network: Network { internet: internet(row.get(5)?, row.get(6)?), local: row.get(7)? },
                     machine: row.get(8)?,
+                    chats: row.get(9)?,
                 });
             }
             Ok(all)
@@ -1108,7 +1141,7 @@ impl Db {
                     EXISTS (SELECT 1 FROM applies WHERE session = s.id AND NOT undone),
                     coalesce((SELECT entry ->> 'type' FROM events WHERE session = s.id
                         AND entry ->> 'type' IN ('done', 'failed', 'stopped', 'interrupted') ORDER BY seq DESC LIMIT 1)
-                        IN ('failed', 'interrupted'), 0)
+                        IN ('failed', 'interrupted'), 0), s.device
                  FROM sessions s JOIN members m ON m.project = s.project
                  WHERE m.user = ?1 ORDER BY s.created, s.id",
             )?;
@@ -1124,6 +1157,7 @@ impl Db {
                     saved: row.get(7)?,
                     applied: row.get(8)?,
                     failed: row.get(9)?,
+                    device_id: row.get(10)?,
                     asks: false,
                 })
             })?;
@@ -1257,6 +1291,16 @@ impl Db {
             let mut statement = connection
                 .prepare_cached("SELECT d.id, d.name FROM sessions s JOIN devices d ON d.id = s.device WHERE s.id = ?1")?;
             Ok(statement.query_row([session], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+        })
+    }
+
+    /// Gives the session to another device. The VM on the old one is to be removed.
+    pub fn move_session(&self, session: &str, device: &str) -> Result<()> {
+        self.write(|tx| {
+            let sql = "INSERT OR IGNORE INTO removals SELECT id, device FROM sessions WHERE id = ?1 AND device IS NOT NULL";
+            tx.execute(sql, [session])?;
+            tx.execute("UPDATE sessions SET device = ?2 WHERE id = ?1", [session, device])?;
+            Ok(())
         })
     }
 
@@ -1459,5 +1503,28 @@ mod tests {
         assert_eq!(db.removals("d").unwrap(), std::slice::from_ref(&session));
         db.removed("d", &session).unwrap();
         assert!(db.removals("d").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_moved_session_leaves_a_vm_on_each_old_device() {
+        let (db, user, _) = fill(Db::memory(), &["a"]);
+        for device in ["d", "e", "f"] {
+            db.see_device(device, &user, device).unwrap();
+            db.move_session("a", device).unwrap();
+        }
+        assert_eq!(db.device_of("a").unwrap().unwrap().0, "f");
+        db.delete_session("a").unwrap();
+        assert!(["d", "e", "f"].iter().all(|device| db.removals(device).unwrap() == ["a"]));
+    }
+
+    #[test]
+    fn chats_without_a_project_share_one() {
+        let (db, user, project) = fill(Db::memory(), &["a"]);
+        let chats = db.chats(&user).unwrap();
+        assert!(chats != project && db.chats(&user).unwrap() == chats);
+        let known = db.projects(&user).unwrap();
+        let flags = |id: &str| known.iter().find(|known| known.id == id).map(|known| (known.chats, known.machine));
+        assert_eq!((flags(&chats), flags(&project)), (Some((true, false)), Some((false, true))));
+        assert!(!db.has_machine(&db.create_session(&chats, "s", None, None).unwrap()).unwrap());
     }
 }

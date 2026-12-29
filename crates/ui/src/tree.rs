@@ -1,0 +1,160 @@
+//! The side bar with projects and sessions, and how the lines of a tree look.
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
+use gpui_kit::{assets::IconName, prelude::*, *};
+use robos_api::{ProjectInfo, Role, SessionInfo};
+
+use crate::{app::Robos, panels::Kind, start::Start};
+
+pub const ROW: f32 = 28.;
+
+/// How a line of the tree looks.
+pub struct Row {
+    pub icon: Option<IconName>,
+    pub label: SharedString,
+    pub indent: f32,
+    pub selected: bool,
+}
+
+impl Row {
+    pub fn new(icon: Option<IconName>, label: impl Into<SharedString>, indent: f32) -> Self {
+        Self { icon, label: label.into(), indent, selected: false }
+    }
+
+    /// The button for the name fills the line, so that it can be hit easily.
+    pub fn render(self, button: Button, cx: &App) -> Div {
+        let Self { icon, label, indent, selected } = self;
+        // A button centers its own label, so the name comes as a child of full width.
+        let name = h_flex().w_full().min_w_0().gap_1p5().children(icon.map(|icon| Icon::new(icon).small()));
+        let name = name.child(div().flex_1().min_w_0().truncate().child(label.clone()));
+        let button = button.accessibility_label(label).child(name);
+        let theme = cx.theme();
+        let (active, hover) = (theme.sidebar_accent, theme.accent);
+        h_flex()
+            .w_full()
+            .h(px(ROW))
+            .pl(px(indent))
+            .pr_1()
+            .when(selected, |row| row.bg(active))
+            .when(!selected, |row| row.hover(|row| row.bg(hover)))
+            .child(div().flex_1().min_w_0().child(button.small().text().w_full()))
+    }
+}
+
+fn sign(info: &SessionInfo) -> &'static str {
+    if info.asks {
+        "? "
+    } else if info.working {
+        "● "
+    } else if info.waiting > 0 {
+        "… "
+    } else if info.failed {
+        "! "
+    } else {
+        ""
+    }
+}
+
+impl Robos {
+    fn fold(&mut self, project: &str, cx: &mut Context<Self>) {
+        if !self.unfolded.remove(project) {
+            self.unfolded.insert(project.into());
+        }
+        cx.notify();
+    }
+
+    /// Shows the settings of a project and its sessions. A second click only folds them.
+    fn click_project(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = Kind::Project(project.clone());
+        if self.panel.as_ref().is_some_and(|panel| panel.kind == kind) {
+            return self.fold(&project, cx);
+        }
+        self.unfolded.insert(project);
+        self.open_panel(kind, window, cx);
+    }
+
+    fn project_row(&self, ix: usize, project: &ProjectInfo, cx: &mut Context<Self>) -> Div {
+        // With the name, because screen readers only have this text.
+        let hint = |key| format!("{}: {}", self.language.get(key), project.name);
+        let open = self.unfolded.contains(&project.id);
+        let id = project.id.clone();
+        let fold = Button::new(("project-fold", ix)).xsmall().ghost();
+        let fold = fold.icon(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }));
+        let fold = fold.tooltip(hint(if open { "fold" } else { "unfold" }));
+        let fold = fold.on_click(cx.listener(move |this, _, _, cx| this.fold(&id, cx)));
+        let id = project.id.clone();
+        let button = Button::new(("project", ix));
+        let button = button.on_click(cx.listener(move |this, _, window, cx| this.click_project(id.clone(), window, cx)));
+        let new = (project.role >= Role::Editor).then(|| {
+            let id = project.id.clone();
+            let new =
+                Button::new(("project-new", ix)).small().ghost().icon(Icon::new(IconName::Plus)).tooltip(hint("new_session"));
+            new.on_click(cx.listener(move |this, _, window, cx| this.prepare(Start::Session(id.clone()), window, cx)))
+        });
+        let selected = self.panel.as_ref().is_some_and(|panel| panel.kind == Kind::Project(project.id.clone()))
+            || self.starting() == Some(Start::Session(project.id.clone()));
+        let row = Row { selected, ..Row::new(None, project.name.clone(), 24.) }.render(button, cx).children(new);
+        div().w_full().relative().child(row).child(div().absolute().left_1().top(px(4.)).child(fold))
+    }
+
+    fn session_row(&self, ix: usize, info: &SessionInfo, indent: f32, cx: &mut Context<Self>) -> Div {
+        let kind = Kind::Session(info.id.clone());
+        let settings = self.panel.as_ref().is_some_and(|panel| panel.kind == kind);
+        let covered = self.panel.is_some() || self.picker.is_some() || self.starting().is_some();
+        let shown = self.chat.as_ref().is_some_and(|chat| chat.session == info.id);
+        let id = info.id.clone();
+        let button = Button::new(("session", ix));
+        let button = button.on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)));
+        let more = (shown || settings).then(|| {
+            let hint = format!("{}: {}", self.language.get("settings"), info.title);
+            let more = Button::new(("session-more", ix)).small().ghost().icon(Icon::new(IconName::Ellipsis)).tooltip(hint);
+            more.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
+        });
+        let label = format!("{}{}", sign(info), info.title);
+        let look = Row { selected: settings || (shown && !covered), ..Row::new(None, label, indent) };
+        look.render(button, cx).children(more)
+    }
+
+    pub fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let text = |key| self.language.get(key);
+        let look = |icon, key, selected| Row { selected, ..Row::new(Some(icon), text(key), 8.) };
+        let chat = Button::new("new-chat").on_click(cx.listener(|this, _, window, cx| this.prepare(Start::Chat, window, cx)));
+        let chat = look(IconName::SquarePen, "new_chat", self.starting() == Some(Start::Chat)).render(chat, cx);
+        let new = Button::new("new-project").on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)));
+        let new = look(IconName::FolderPlus, "new_project", self.picker.is_some()).render(new, cx);
+
+        let title = |key| self.hint(text(key), cx).px_3().pt_4().pb_1().text_xs();
+        let (projects, chats) = (title("projects"), title("chats"));
+        let mut rows = Vec::new();
+        for (ix, project) in self.projects().iter().enumerate().filter(|(_, project)| !project.chats) {
+            rows.push(self.project_row(ix, project, cx));
+            if self.unfolded.contains(&project.id) {
+                let sessions = self.overview().sessions.iter().enumerate().filter(|(_, info)| info.project == project.id);
+                rows.extend(sessions.map(|(ix, info)| self.session_row(ix, info, 28., cx)));
+            }
+        }
+        let chatty = |info: &SessionInfo| self.projects().iter().any(|project| project.chats && project.id == info.project);
+        // The newest are the ones that somebody looks for.
+        let talks = self.overview().sessions.iter().enumerate().rev().filter(|(_, info)| chatty(info));
+        let talks: Vec<_> = talks.map(|(ix, info)| self.session_row(ix, info, 8., cx)).collect();
+        let head = self.bar(cx).px_3().child(self.hint("robos".into(), cx));
+        v_flex().size_full().bg(cx.theme().sidebar).child(head).child(
+            v_flex()
+                .id("projects")
+                .flex_1()
+                .min_h_0()
+                .py_1()
+                .items_start()
+                .overflow_y_scroll()
+                .child(chat)
+                .child(new)
+                .child(projects)
+                .when(rows.is_empty(), |list| list.child(self.hint(text("no_projects"), cx).px_3().py_1()))
+                .children(rows)
+                .when(!talks.is_empty(), |list| list.child(chats).children(talks)),
+        )
+    }
+}

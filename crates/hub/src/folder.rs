@@ -80,23 +80,27 @@ impl Hub {
 
     /// Creates a session with the files that the folder of the project has now.
     pub async fn create_session(&self, who: &Caller, new: &NewSession) -> Result<String, ApiError> {
-        self.may_project(who, &new.project, Role::Editor)?;
         check_name(&new.title)?;
+        let Some(project) = &new.project else {
+            let project = self.db.chats(&who.user)?;
+            return Ok(self.db.create_session(&project, &new.title, None, None)?);
+        };
+        self.may_project(who, project, Role::Editor)?;
         if let Some(device) = &new.device
             && !self.db.owns_device(&who.user, device)?
         {
             return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
         }
-        let Some((folder, last)) = self.db.folder(&new.project)? else {
-            return Ok(self.db.create_session(&new.project, &new.title, new.device.as_deref(), None)?);
+        let Some((folder, last)) = self.db.folder(project)? else {
+            return Ok(self.db.create_session(project, &new.title, new.device.as_deref(), None)?);
         };
-        let lock = self.sync_lock(&new.project);
+        let lock = self.sync_lock(project);
         let _only = lock.lock().await;
         let mut notes = Vec::new();
-        let state = match self.read_folder(&new.project, &folder, Some(&last)).await {
+        let state = match self.read_folder(project, &folder, Some(&last)).await {
             Ok(state) => {
                 let now = snapshot(&state);
-                self.db.set_folder(&new.project, &now)?;
+                self.db.set_folder(project, &now)?;
                 let left_out = [&state.info.secrets[..], &state.info.skipped].concat();
                 if !left_out.is_empty() {
                     notes.push(format!("not copied from the folder: {}", left_out.join(", ")));
@@ -109,9 +113,9 @@ impl Hub {
             }
         };
         let id = new_id();
-        let from = Place { project: new.project.clone(), session: FOLDER.into() };
+        let from = Place { project: project.clone(), session: FOLDER.into() };
         self.files.copy(&from, &Place { session: id.clone(), ..from.clone() }, &state).await?;
-        self.db.create_session(&new.project, &new.title, new.device.as_deref(), Some((&id, &state)))?;
+        self.db.create_session(project, &new.title, new.device.as_deref(), Some((&id, &state)))?;
         for text in notes {
             self.db.append(&id, None, &Entry::Note { text })?;
         }

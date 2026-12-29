@@ -11,7 +11,7 @@ mod tools;
 use std::{collections::HashMap, env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use robos_protocol::{Agent, AgentEvent, FromBridge, Local, LocalHello, ToBridge, Turn, VERSION};
+use robos_protocol::{Agent, AgentEvent, FromBridge, Local, LocalHello, Model, ToBridge, Turn, VERSION};
 use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
 
 use login::Logins;
@@ -98,8 +98,10 @@ async fn serve(settings: &Settings, codex: &Arc<codex::Codex>, offers: &Offers) 
     tx.send(&LocalHello::Bridge { version: VERSION }).await?;
     tracing::info!("connected to the hub");
     let (to, mut outgoing) = mpsc::unbounded_channel();
-    let claude = CLAUDE_MODELS.map(Into::into).to_vec();
-    to.send(FromBridge { turn: 0, event: AgentEvent::Models { agent: Agent::Claude, models: claude } }).ok();
+    // Claude Code needs a moment to tell which ones there really are.
+    let model = |name: &str| Model { name: name.into(), label: name.into(), shown: true, added: false };
+    let claude = CLAUDE_MODELS.map(model).to_vec();
+    to.send(FromBridge { turn: 0, event: AgentEvent::Models { agent: Agent::Claude, models: claude, usual: None } }).ok();
     let mut running = HashMap::new();
     // Dropping these at the end stops all turns and logins.
     let mut tasks = JoinSet::new();

@@ -48,8 +48,9 @@ pub fn list(hub: &Hub) -> Result<()> {
         }
         limits(&all, &ai.id).iter().for_each(|limit| println!("  {limit}"));
         for model in &ai.models {
-            let standard = if ai.standard.as_ref() == Some(&model.name) { "  (standard)" } else { "" };
-            println!("  {} {}{standard}", if model.shown { "+" } else { "-" }, plain(&model.name));
+            let standard = if ai.preferred() == Some(model) { "  (standard)" } else { "" };
+            let label = if model.label == model.name { String::new() } else { format!("  {}", plain(&model.label)) };
+            println!("  {} {}{label}{standard}", if model.shown { "+" } else { "-" }, plain(&model.name));
         }
     }
     println!("\n+ is offered for tasks, - is hidden");
@@ -72,7 +73,7 @@ fn find_models(hub: &Hub, ai: &mut Ai, secret: Option<&String>) -> Result<()> {
     let few = names.len() <= FEW;
     let old = std::mem::take(&mut ai.models);
     let shown = |name: &String| old.iter().find(|model| model.name == *name).map_or(few, |model| model.shown);
-    ai.models = names.into_iter().map(|name| Model { shown: shown(&name), name, added: true }).collect();
+    ai.models = names.into_iter().map(|name| Model { shown: shown(&name), label: name.clone(), name, added: true }).collect();
     if !ai.models.iter().any(|model| Some(&model.name) == ai.standard.as_ref()) {
         ai.standard = ai.models.first().filter(|_| few).map(|model| model.name.clone());
     }
@@ -151,7 +152,7 @@ pub fn run(hub: &Hub, mut args: Vec<String>) -> Result<bool> {
             match ai.models.iter_mut().find(|known| known.name == model) {
                 Some(model) => model.shown = shown,
                 // Providers often know more models than they list.
-                None if shown => ai.models.push(Model { name: model.into(), shown, added: true }),
+                None if shown => ai.models.push(Model { name: model.into(), label: model.into(), shown, added: true }),
                 None => bail!("there is no model {model}"),
             }
             save(hub, ai, None)?;

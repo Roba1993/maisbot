@@ -213,7 +213,7 @@ pub async fn call(
             let (project, title) = (text(args, "project")?, text(args, "title")?);
             inside(Some(&project))?;
             let device = args["device"].as_str().map(Into::into);
-            ask(Call::CreateSession(NewSession { project, title, device })).await?
+            ask(Call::CreateSession(NewSession { project: Some(project), title, device })).await?
         }
         "send_message" => {
             let session = session()?;

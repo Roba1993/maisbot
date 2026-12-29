@@ -150,8 +150,9 @@ impl Hub {
             let place = stored.iter().position(|ai| ai.id == id);
             let settings = place.map(|ix| stored.remove(ix).settings).unwrap_or_default();
             let settings = AiSettings { name: name.into(), ..settings };
-            let known = reports.models.iter().find(|(known, _)| *known == agent).map(|(_, models)| models.as_slice());
-            let mut ai = view(id, settings, false, known.unwrap_or_default());
+            let known = reports.models.iter().find(|(known, ..)| *known == agent);
+            let mut ai = view(id, settings, false, known.map(|(_, models, _)| models.as_slice()).unwrap_or_default());
+            ai.usual = known.and_then(|(.., usual)| usual.clone());
             ai.account = reports.accounts.get(&agent).cloned().unwrap_or_default();
             ai.login = reports.logins.get(&agent).cloned();
             ais.push(ai);
@@ -179,7 +180,8 @@ impl Hub {
         if !ai.enabled {
             return Err(bad_request("this AI is turned off"));
         }
-        let model = request.model.as_deref().or(ai.standard.as_deref());
+        let usual = ai.preferred().map(|model| model.name.as_str()).or(ai.standard.as_deref());
+        let model = request.model.as_deref().or(usual);
         if ai.is_own() && model.is_none() {
             return Err(bad_request("choose a model"));
         }
@@ -315,11 +317,11 @@ impl Hub {
     }
 }
 
-fn view(id: &str, settings: AiSettings, secret: bool, known: &[String]) -> Ai {
+fn view(id: &str, settings: AiSettings, secret: bool, known: &[Model]) -> Ai {
     let AiSettings { name, enabled, address, context, hidden, added, standard } = settings;
-    let new = added.iter().filter(|name| !known.contains(name));
-    let models = known.iter().map(|name| (name, false)).chain(new.map(|name| (name, true)));
-    let models = models.map(|(name, added)| Model { name: name.clone(), shown: !hidden.contains(name), added });
+    let new = added.iter().filter(|name| !known.iter().any(|model| model.name == **name));
+    let new = new.map(|name| Model { name: name.clone(), label: name.clone(), shown: true, added: true });
+    let models = known.iter().cloned().chain(new).map(|model| Model { shown: !hidden.contains(&model.name), ..model });
     let models = models.collect();
     Ai { id: id.into(), name, enabled, address, secret, context, models, standard, ..Default::default() }
 }
@@ -333,7 +335,7 @@ mod tests {
     use crate::tests::{login, start};
 
     fn own(address: &str) -> Ai {
-        let models = vec![Model { name: "qwen3:8b".into(), shown: true, added: true }];
+        let models = vec![Model { name: "qwen3:8b".into(), label: "qwen3:8b".into(), shown: true, added: true }];
         Ai { name: "Keller".into(), enabled: true, address: Some(address.into()), models, ..Default::default() }
     }
 

@@ -113,7 +113,7 @@ impl Robos {
                         .into_iter()
                         .map(|name| {
                             let shown = old.iter().find(|model| model.name == name).map_or(few, |model| model.shown);
-                            Model { name, shown, added: true }
+                            Model { label: name.clone(), name, shown, added: true }
                         })
                         .collect();
                     let known = |name: &String| edit.ai.models.iter().any(|model| model.name == *name);
@@ -204,7 +204,7 @@ impl Robos {
         }
         match edit.ai.models.iter_mut().find(|model| model.name == name) {
             Some(model) => model.shown = true,
-            None => edit.ai.models.push(Model { name, shown: true, added: true }),
+            None => edit.ai.models.push(Model { label: name.clone(), name, shown: true, added: true }),
         }
         edit.model.update(cx, |state, cx| state.set_value("", window, cx));
         cx.notify();
@@ -496,7 +496,7 @@ impl Robos {
         });
         let found = edit.found.map(|count| self.hint(format!("{} {count}", text("models_found")).into(), cx));
         let models = ai.models.iter().enumerate().map(|(ix, model)| {
-            let button = Button::new(("ai-model", ix)).small().selected(model.shown).label(model.name.clone());
+            let button = Button::new(("ai-model", ix)).small().selected(model.shown).label(model.label.clone());
             button.on_click(cx.listener(move |this, _, _, cx| {
                 this.change_ai(
                     |ai| {
@@ -526,22 +526,27 @@ impl Robos {
             .child(h_flex().w_full().gap_2().child(div().w(px(280.)).child(input)).child(add))
             .child(self.hint(text("add_model"), cx));
 
-        let shown = ai.models.iter().filter(|model| model.shown).map(|model| Some(model.name.clone()));
-        let label = |name: &Option<String>| name.clone().map_or_else(|| text("ai_decides"), SharedString::from);
-        let standard = std::iter::once(None).filter(|_| !own).chain(shown).map(|name| (label(&name), name));
+        let chosen = ai.preferred().map(|model| model.name.clone());
+        let standard = ai.models.iter().filter(|model| model.shown || Some(&model.name) == chosen.as_ref()).map(|model| {
+            let usual = ai.usual.as_ref() == Some(&model.name);
+            let hint = if usual { format!(" ({})", text("recommended")) } else { String::new() };
+            // The usual one stays the usual one, even when the provider replaces it.
+            (SharedString::from(format!("{}{hint}", model.label)), model.name.clone(), (!usual).then(|| model.name.clone()))
+        });
         let standard: Vec<_> = standard.collect();
+        let label = ai.preferred().map_or(text("choose a model"), |model| model.label.clone().into());
         let row = |label, buttons: Vec<Button>| {
             v_flex().w_full().gap_1().child(text(label)).child(h_flex().gap_2().flex_wrap().children(buttons))
         };
         let standard = (!standard.is_empty()).then(|| {
-            let (chosen, robos) = (ai.standard.clone(), cx.entity().downgrade());
-            let button = Button::new("ai-standard").small().label(label(&chosen)).dropdown_caret(true);
+            let robos = cx.entity().downgrade();
+            let button = Button::new("ai-standard").small().label(label).dropdown_caret(true);
             let menu = button.dropdown_menu(move |menu, _, _| {
                 let menu = menu.scrollable(true).max_h(px(320.));
-                standard.iter().fold(menu, |menu, (label, name)| {
-                    let (robos, name) = (robos.clone(), name.clone());
-                    menu.item(PopupMenuItem::new(label.clone()).checked(name == chosen).on_click(move |_, _, cx| {
-                        _ = robos.update(cx, |this, cx| this.change_ai(|ai| ai.standard = name.clone(), cx));
+                standard.iter().fold(menu, |menu, (label, name, stored)| {
+                    let (robos, stored, checked) = (robos.clone(), stored.clone(), Some(name) == chosen.as_ref());
+                    menu.item(PopupMenuItem::new(label.clone()).checked(checked).on_click(move |_, _, cx| {
+                        _ = robos.update(cx, |this, cx| this.change_ai(|ai| ai.standard = stored.clone(), cx));
                     }))
                 })
             });
