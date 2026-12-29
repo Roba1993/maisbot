@@ -229,6 +229,15 @@ impl Robos {
         }
     }
 
+    /// Nothing listens or speaks while the window is hidden. What was said stays in the message.
+    #[cfg(target_os = "macos")]
+    pub fn hush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_reading(cx);
+        if self.speech.hearing.as_ref().is_some_and(|hearing| hearing.stage != Stage::Ending) {
+            self.dictate(window, cx);
+        }
+    }
+
     /// Ends everything, also the microphone.
     pub fn end_speech(&mut self, cx: &mut Context<Self>) {
         let Some(parts) = std::mem::take(&mut self.speech).parts else { return };

@@ -249,6 +249,17 @@ impl Robos {
         };
         look::apply(&this.settings.look, window, cx);
         this.begin(window, cx);
+        // On macOS an app goes on without its window. Hidden instead of closed, a click on the icon in the Dock
+        // brings the window back as it was.
+        #[cfg(target_os = "macos")]
+        {
+            let robos = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                robos.update(cx, |this, cx| this.hush(window, cx)).ok();
+                cx.hide();
+                false
+            });
+        }
         this
     }
 
