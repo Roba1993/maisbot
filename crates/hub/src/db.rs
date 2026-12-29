@@ -282,8 +282,32 @@ CREATE TABLE services (
 ) STRICT;
 CREATE TRIGGER services_session AFTER DELETE ON sessions BEGIN DELETE FROM services WHERE session = old.id; END;";
 
+/// Every project gets a chat for planning, and a list of tasks.
+const TASKS: &str = "
+ALTER TABLE sessions ADD COLUMN planner INTEGER NOT NULL DEFAULT 0;
+INSERT INTO sessions (id, project, title, created, device, base, planner)
+    SELECT lower(hex(randomblob(16))), id, 'Planner', created, NULL, '', 1 FROM projects WHERE NOT chats;
+CREATE TABLE tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    title TEXT NOT NULL,
+    text TEXT NOT NULL,
+    after INTEGER,
+    ai TEXT,
+    model TEXT,
+    state TEXT NOT NULL,
+    session TEXT,
+    -- Whether the planner knows how it ended.
+    checked INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX tasks_project ON tasks (project);
+CREATE TRIGGER tasks_session AFTER DELETE ON sessions BEGIN
+    UPDATE tasks SET session = NULL, state = iif(state = 'done', 'done', 'open') WHERE session = old.id;
+END;
+CREATE TRIGGER tasks_project AFTER DELETE ON projects BEGIN DELETE FROM tasks WHERE project = old.id; END;";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 15] = [
+const UPDATES: [&str; 16] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -299,6 +323,7 @@ const UPDATES: [&str; 15] = [
     OWN_AGENT,
     PICTURES,
     SERVICES,
+    TASKS,
 ];
 
 pub struct Db {
@@ -467,7 +492,7 @@ impl Db {
     }
 
     /// Runs `work` in one transaction. Waiting for the disk does not block other tasks.
-    fn write<T>(&self, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+    pub fn write<T>(&self, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
         let result = tokio::task::block_in_place(|| {
             let mut connection = self.connection.lock().unwrap();
             let tx = connection.transaction()?;
@@ -486,7 +511,7 @@ impl Db {
         Ok(result)
     }
 
-    fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         tokio::task::block_in_place(|| work(&self.connection.lock().unwrap()))
     }
 
@@ -503,6 +528,7 @@ impl Db {
         model: Option<&str>,
         prompt: &str,
         pictures: &[Picture],
+        by: Option<&str>,
     ) -> Result<(i64, i64)> {
         self.write(|tx| {
             let mut ids = Vec::new();
@@ -517,7 +543,7 @@ impl Db {
                 params![session, ai.0, model, prompt],
             )?;
             let turn = tx.last_insert_rowid();
-            let entry = Entry::User { ai: ai.1.into(), text: prompt.into(), pictures: ids };
+            let entry = Entry::User { ai: ai.1.into(), text: prompt.into(), pictures: ids, by: by.map(Into::into) };
             Ok((turn, append(tx, session, Some(turn), &entry)?))
         })
     }
@@ -817,6 +843,10 @@ impl Db {
         self.write(|tx| {
             let id = files.map_or_else(new_id, |(id, ..)| id.into());
             add_project(tx, user, &id, &new.name)?;
+            tx.execute(
+                "INSERT INTO sessions (id, project, title, created, base, planner) VALUES (?1, ?2, 'Planner', ?3, '', 1)",
+                params![new_id(), id, now()],
+            )?;
             change_project(tx, &id, &new.name, &new.network, new.machine)?;
             if let Some((_, folder, Snapshot { commit, head, branch, .. })) = files {
                 tx.execute(
@@ -893,19 +923,22 @@ impl Db {
         })
     }
 
-    /// `files`: an id for the session and the files that it starts with.
+    /// `files`: an id for the session, the files that it starts with and the commit that its changes are compared with.
     pub fn create_session(
         &self,
         project: &str,
         title: &str,
         device: Option<&str>,
-        files: Option<(&str, &Snapshot)>,
+        files: Option<(&str, &Snapshot, &str)>,
     ) -> Result<String> {
         self.write(|tx| {
-            let id = files.map_or_else(new_id, |(id, _)| id.into());
-            let base = files.map_or("", |(_, files)| &files.commit);
-            tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, project, title, now(), device, base])?;
-            if let Some((_, files)) = files {
+            let id = files.map_or_else(new_id, |(id, ..)| id.into());
+            let base = files.map_or("", |(.., base)| base);
+            tx.execute(
+                "INSERT INTO sessions (id, project, title, created, device, base) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, project, title, now(), device, base],
+            )?;
+            if let Some((_, files, _)) = files {
                 set_live(tx, &id, files)?;
             }
             Ok(id)
@@ -1205,6 +1238,23 @@ impl Db {
         })
     }
 
+    /// The last text that an agent wrote in the session.
+    pub fn last_text(&self, session: &str) -> Result<Option<String>> {
+        self.read(|connection| {
+            let sql =
+                "SELECT entry ->> 'text' FROM events WHERE session = ?1 AND entry ->> 'type' = 'text' ORDER BY seq DESC LIMIT 1";
+            Ok(connection.query_row(sql, [session], |row| row.get(0)).optional()?)
+        })
+    }
+
+    /// Number of the state that the session had before its first turn. Nothing if it started without files.
+    pub fn first_snapshot(&self, session: &str) -> Result<Option<i64>> {
+        self.read(|connection| {
+            let sql = "SELECT number FROM states WHERE session = ?1 AND number = 1 AND turn IS NULL";
+            Ok(connection.query_row(sql, [session], |row| row.get(0)).optional()?)
+        })
+    }
+
     /// Whether a turn runs or waits.
     pub fn is_busy(&self, session: &str) -> Result<bool> {
         self.read(|connection| {
@@ -1266,7 +1316,7 @@ impl Db {
     /// Whether the session has files and a VM.
     pub fn has_machine(&self, session: &str) -> Result<bool> {
         self.read(|connection| {
-            let sql = "SELECT p.machine FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
+            let sql = "SELECT p.machine AND NOT s.planner FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
             Ok(connection.query_row(sql, [session], |row| row.get(0))?)
         })
     }
@@ -1290,7 +1340,7 @@ impl Db {
                     EXISTS (SELECT 1 FROM applies WHERE session = s.id AND NOT undone),
                     coalesce((SELECT entry ->> 'type' FROM events WHERE session = s.id
                         AND entry ->> 'type' IN ('done', 'failed', 'stopped', 'interrupted') ORDER BY seq DESC LIMIT 1)
-                        IN ('failed', 'interrupted'), 0), s.device
+                        IN ('failed', 'interrupted'), 0), s.device, s.planner
                  FROM sessions s JOIN members m ON m.project = s.project
                  WHERE m.user = ?1 ORDER BY s.created, s.id",
             )?;
@@ -1307,6 +1357,7 @@ impl Db {
                     applied: row.get(8)?,
                     failed: row.get(9)?,
                     device_id: row.get(10)?,
+                    planner: row.get(11)?,
                     asks: false,
                     tools: Default::default(),
                 })
@@ -1529,7 +1580,7 @@ mod tests {
         let project = db.create_project(&user, &NewProject::named("p"), None).unwrap();
         for id in sessions {
             db.write(|tx| {
-                tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?1, 0, NULL, '')", [*id, &project])?;
+                tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?1, 0, NULL, '', 0)", [*id, &project])?;
                 Ok(())
             })
             .unwrap();
@@ -1561,8 +1612,8 @@ mod tests {
     #[test]
     fn turns_run_one_after_the_other() {
         let (db, ..) = fill(Db::memory(), &["a"]);
-        let (first, _) = db.queue_turn("a", ("claude", "Claude"), None, "one", &[]).unwrap();
-        let (second, _) = db.queue_turn("a", ("codex", "Codex"), Some("m"), "two", &[]).unwrap();
+        let (first, _) = db.queue_turn("a", ("claude", "Claude"), None, "one", &[], None).unwrap();
+        let (second, _) = db.queue_turn("a", ("codex", "Codex"), Some("m"), "two", &[], None).unwrap();
         assert_eq!(db.start_next("a").unwrap().unwrap().id, first);
         assert!(db.start_next("a").unwrap().is_none());
         db.end_turn("a", first, &Entry::Done { usage: Usage::default() }).unwrap();
@@ -1575,7 +1626,7 @@ mod tests {
         let (db, ..) = fill(Db::memory(), &["a", "b"]);
         // Runs a turn and returns the messages and answers that its AI missed.
         let run = |ai: &str, prompt: &str, answers: bool| {
-            db.queue_turn("a", (ai, ai), None, prompt, &[]).unwrap();
+            db.queue_turn("a", (ai, ai), None, prompt, &[], None).unwrap();
             let turn = db.start_next("a").unwrap().unwrap();
             let missed = db.missed(&turn).unwrap().into_iter().filter_map(|entry| match entry {
                 Entry::User { text, .. } | Entry::Text { text } => Some(text),
@@ -1609,10 +1660,10 @@ mod tests {
         let answer = Entry::Text { text: "done with ünicode".into() };
         let (turn, seq) = {
             let (db, ..) = fill(Db::open(&folder).unwrap(), &["a"]);
-            let ids = db.queue_turn("a", ("claude", "Claude"), None, "one", &[]).unwrap();
+            let ids = db.queue_turn("a", ("claude", "Claude"), None, "one", &[], None).unwrap();
             db.start_next("a").unwrap();
             db.append("a", Some(ids.0), &answer).unwrap();
-            db.queue_turn("a", ("claude", "Claude"), None, "two", &[]).unwrap();
+            db.queue_turn("a", ("claude", "Claude"), None, "two", &[], None).unwrap();
             ids
         };
         let db = Db::open(&folder).unwrap();
@@ -1621,7 +1672,7 @@ mod tests {
         let entries: Vec<_> = db.events("a", seq, 10).unwrap().into_iter().map(|r| r.entry).collect();
         assert_eq!(
             entries,
-            [answer, Entry::User { ai: "Claude".into(), text: "two".into(), pictures: Vec::new() }, Entry::Interrupted]
+            [answer, Entry::User { ai: "Claude".into(), text: "two".into(), pictures: Vec::new(), by: None }, Entry::Interrupted]
         );
         assert_eq!(db.start_next("a").unwrap().unwrap().prompt, "two");
         // A late end of the old turn changes nothing.
@@ -1633,9 +1684,9 @@ mod tests {
     #[test]
     fn stopping_ends_waiting_turns_only() {
         let (db, user, _) = fill(Db::memory(), &["a"]);
-        db.queue_turn("a", ("claude", "Claude"), None, "one", &[]).unwrap();
+        db.queue_turn("a", ("claude", "Claude"), None, "one", &[], None).unwrap();
         db.start_next("a").unwrap();
-        db.queue_turn("a", ("claude", "Claude"), None, "two", &[]).unwrap();
+        db.queue_turn("a", ("claude", "Claude"), None, "two", &[], None).unwrap();
         assert_eq!(db.stop_waiting("a").unwrap().len(), 1);
         let info = &db.sessions(&user).unwrap()[0];
         assert_eq!((info.waiting, info.working, info.turns), (0, true, 2));
@@ -1680,13 +1731,14 @@ mod tests {
         db.see_device("d", &user, "alpha").unwrap();
         let project = db.create_project(&user, &NewProject::named("p"), None).unwrap();
         let session = db.create_session(&project, "s", Some("d"), None).unwrap();
-        let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[]).unwrap();
+        let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[], None).unwrap();
         db.start_next(&session).unwrap();
         db.add_snapshot(&session, Some(turn), &Snapshot::default(), 1).unwrap();
         db.end_turn(&session, turn, &Entry::Done { usage: Usage { input: 5, output: 2 } }).unwrap();
         assert_eq!(db.usage(&user, 0).unwrap()[0].usage, Usage { input: 5, output: 2 });
         assert!(db.usage(&user, i64::MAX).unwrap().is_empty() && db.usage("other", 0).unwrap().is_empty());
         db.delete_session(&session).unwrap();
+        db.delete_session(&db.planner_of(&project).unwrap().unwrap()).unwrap();
         db.delete_project(&project).unwrap();
         assert!(db.sessions(&user).unwrap().is_empty() && db.projects(&user).unwrap().is_empty());
         assert_eq!(db.removals("d").unwrap(), std::slice::from_ref(&session));

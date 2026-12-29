@@ -175,7 +175,8 @@ impl Hub {
     }
 
     /// Stores a message for the AI that the request names. Returns the turn and the number of the message.
-    pub fn queue(&self, request: &TurnRequest) -> Result<(i64, i64), ApiError> {
+    /// `by` tells what wrote the message if it was not the user.
+    pub fn queue(&self, request: &TurnRequest, by: Option<&str>) -> Result<(i64, i64), ApiError> {
         request.model.as_deref().map_or(Ok(()), check_model)?;
         let pictures = &request.pictures;
         if request.prompt.trim().is_empty() && pictures.is_empty() {
@@ -204,7 +205,7 @@ impl Hub {
         if ai.is_own() && model.is_none() {
             return Err(bad_request("choose a model"));
         }
-        Ok(self.db.queue_turn(&request.session, (&ai.id, &ai.name), model, &request.prompt, &request.pictures)?)
+        Ok(self.db.queue_turn(&request.session, (&ai.id, &ai.name), model, &request.prompt, &request.pictures, by)?)
     }
 
     /// Which program works for a turn, and with whose models.
@@ -416,7 +417,10 @@ mod tests {
         let session = hub.db.create_session(&project, "s", None, None).unwrap();
         let ask = |kind: &str, data: &str| {
             let pictures = vec![Picture { kind: kind.into(), data: data.into() }];
-            hub.queue(&TurnRequest { session: session.clone(), ai: CODEX.into(), model: None, prompt: String::new(), pictures })
+            hub.queue(
+                &TurnRequest { session: session.clone(), ai: CODEX.into(), model: None, prompt: String::new(), pictures },
+                None,
+            )
         };
         assert!(reason(ask("image/svg+xml", "PHN2Zz4=")).contains("PNG and JPEG"));
         assert!(reason(ask("image/png", "/9j/")).contains("PNG and JPEG"));
@@ -436,13 +440,16 @@ mod tests {
         let project = hub.db.create_project(&who.user, &maisbot_protocol::NewProject::named("p"), None).unwrap();
         let session = hub.db.create_session(&project, "s", None, None).unwrap();
         let ask = |ai: &str, model: Option<&str>| {
-            hub.queue(&TurnRequest {
-                session: session.clone(),
-                ai: ai.into(),
-                model: model.map(Into::into),
-                prompt: "x".into(),
-                pictures: Vec::new(),
-            })
+            hub.queue(
+                &TurnRequest {
+                    session: session.clone(),
+                    ai: ai.into(),
+                    model: model.map(Into::into),
+                    prompt: "x".into(),
+                    pictures: Vec::new(),
+                },
+                None,
+            )
         };
         assert!(reason(ask("Keller", None)).contains("no such AI"));
         let id = hub.save_ai(&who, own("http://a.example"), None).unwrap();

@@ -15,7 +15,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{ApiError, Hub, PING, auth::Caller, bad_request, check_name, check_network, live, plugins, preview, services, turns};
+use crate::{
+    ApiError, Hub, PING, auth::Caller, bad_request, check_name, check_network, live, plugins, preview, services, tasks, turns,
+};
 
 /// Changes that come close together are sent as one.
 const GATHER: Duration = Duration::from_millis(100);
@@ -111,6 +113,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::FindModels { .. }
                                 | Call::MoveSession { .. }
                                 | Call::Ports { .. }
+                                | Call::StartTasks { .. }
                                 | Call::Services { .. }
                                 | Call::StartService { .. }
                                 | Call::StopService { .. }
@@ -190,7 +193,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::CreateSession(new) => Reply::Created(hub.create_session(who, &new).await?),
         Call::Send(new) => {
             hub.may_session(who, &new.session, Role::Editor)?;
-            let (turn, seq) = hub.queue(&new)?;
+            let (turn, seq) = hub.queue(&new, None)?;
             turns::start(hub, &new.session)?;
             Reply::Started(TurnStarted { turn, seq })
         }
@@ -270,6 +273,29 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::Ports { session } => {
             hub.may_session(who, &session, Role::Editor)?;
             Reply::Ports(preview::ports(hub, &session).await?)
+        }
+        Call::SaveTask { project, id, title, text, independent } => {
+            hub.may_project(who, &project, Role::Editor)?;
+            match id {
+                Some(id) => hub.db.change_task(&project, id, &title, &text, independent)?,
+                None => drop(hub.db.add_tasks(&project, &[tasks::NewTask { title, text, independent }])?),
+            }
+            Reply::Nothing
+        }
+        Call::DeleteTask { project, id } => {
+            hub.may_project(who, &project, Role::Editor)?;
+            hub.db.delete_task(&project, id)?;
+            Reply::Nothing
+        }
+        Call::StartTasks { project, ids, ai, model } => {
+            hub.may_project(who, &project, Role::Editor)?;
+            tasks::start(hub, &project, &ids, &ai, model.as_deref()).await?;
+            Reply::Nothing
+        }
+        Call::StopTasks { project } => {
+            hub.may_project(who, &project, Role::Editor)?;
+            tasks::stop(hub, &project)?;
+            Reply::Nothing
         }
         Call::Services { session } => {
             hub.may_session(who, &session, Role::Viewer)?;
@@ -441,6 +467,7 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
         ais: hub.ais(manages_ais)?,
         manages_ais,
         limits: hub.reports.borrow().limits.clone(),
+        tasks: hub.db.all_tasks(&who.user)?,
     })
 }
 

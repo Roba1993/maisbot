@@ -656,7 +656,8 @@ fn on_time() -> Any | Error { ret maisbot::log("time"); }
         for _ in 0..2 {
             hub.plugins.call(&hub, &stored, &plugin, None, "on_time", None).await.unwrap();
         }
-        let sessions = crate::client::overview(&hub, &who).unwrap().sessions;
+        let mut sessions = crate::client::overview(&hub, &who).unwrap().sessions;
+        sessions.retain(|session| !session.planner);
         let mut titles: Vec<_> = sessions.iter().map(|session| session.title.chars().take(8).collect::<String>()).collect();
         titles.sort();
         assert_eq!(titles, ["#1 Broke", "#2 xxxxx"]);

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use crate::{
-    Events, ONLY_CHAT, Settings,
+    Events, Settings,
     offers::{Access, Offers},
     show,
     tools::{self, Vm},
@@ -478,7 +478,8 @@ impl Own {
             json!({"type": "function", "function": function})
         };
         let machine = format!("The project is in {REPO_DIR} on a machine of its own, where your tools work. {}", crate::MACHINE);
-        let mut system = vec![PROMPT.to_owned(), if turn.machine { machine } else { ONLY_CHAT.into() }];
+        let mut system = vec![PROMPT.to_owned()];
+        system.extend(turn.machine.then_some(machine));
         system.extend((turn.web && access.is_some()).then(|| web::HINT.into()));
         system.extend(turn.rules.clone());
         let talk = Talk {

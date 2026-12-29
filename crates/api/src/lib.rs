@@ -196,6 +196,9 @@ pub enum Entry {
         /// Ids for `Call::Picture`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pictures: Vec<String>,
+        /// What wrote it if nobody typed it, for example `plan`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
     },
     /// The turn cannot start yet.
     Waiting {
@@ -359,6 +362,9 @@ pub struct SessionInfo {
     /// Whether the agent waits for the user's permission.
     pub asks: bool,
     pub turns: i64,
+    /// The chat of the project in which its work is planned. Every project has one.
+    #[serde(default)]
+    pub planner: bool,
     /// Whether the last turn failed or was cut off.
     pub failed: bool,
     /// Number of the newest stored state of the files.
@@ -368,6 +374,34 @@ pub struct SessionInfo {
     /// What differs from the project, by the id of the tool.
     #[serde(default)]
     pub tools: BTreeMap<String, bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskState {
+    /// Only planned.
+    Open,
+    /// Starts as soon as the task before it is done.
+    Queued,
+    Running,
+    Done,
+    Failed,
+}
+
+/// Something that an AI is to do in a session of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: i64,
+    pub project: String,
+    pub title: String,
+    pub text: String,
+    /// The task that has to be done first. This one goes on with its files.
+    pub after: Option<i64>,
+    /// Chosen when it starts.
+    pub ai: Option<String>,
+    pub model: Option<String>,
+    pub state: TaskState,
+    pub session: Option<String>,
 }
 
 /// Answer to a request that created something.
@@ -727,10 +761,12 @@ pub struct Overview {
     /// What agents may use besides the VM, `WEB` first.
     #[serde(default)]
     pub tools: Vec<Tool>,
+    #[serde(default)]
+    pub tasks: Vec<Task>,
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 17;
+pub const API_VERSION: u32 = 18;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -870,6 +906,30 @@ pub enum Call {
     /// Which ports of the VM have a web server right now. Does not start the VM.
     Ports {
         session: String,
+    },
+    /// Adds a task at the end of the list, or changes one that has not run yet.
+    SaveTask {
+        project: String,
+        id: Option<i64>,
+        title: String,
+        text: String,
+        /// It may run beside the tasks before it.
+        independent: bool,
+    },
+    DeleteTask {
+        project: String,
+        id: i64,
+    },
+    /// Starts these tasks and those that they build on, or all if there are none.
+    StartTasks {
+        project: String,
+        ids: Vec<i64>,
+        ai: String,
+        model: Option<String>,
+    },
+    /// Stops all tasks that run or wait.
+    StopTasks {
+        project: String,
     },
     /// Programs that go on running in the VM. Does not start the VM.
     Services {

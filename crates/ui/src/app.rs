@@ -40,6 +40,7 @@ use crate::{
     speech::Speech,
     start::Start,
     switches::Whose,
+    tasks::TasksView,
     text::Language,
 };
 
@@ -60,6 +61,9 @@ const TAB_HEIGHT: f32 = 28.;
 enum View {
     #[default]
     Chat,
+    /// Tasks and sessions of the project, beside its planner.
+    Tasks,
+    Sessions,
     Changes,
     Files,
     Browser,
@@ -77,6 +81,9 @@ const TABS: [(View, &str); 7] = [
     (View::Services, "services"),
     (View::Machine, "performance"),
 ];
+
+/// The page of a project: its planner with what belongs to it.
+const PROJECT_TABS: [(View, &str); 3] = [(View::Chat, "planner"), (View::Tasks, "task_list"), (View::Sessions, "sessions")];
 
 /// How often the browser page looks for servers in the VM.
 const PORTS_PAUSE: Duration = Duration::from_secs(3);
@@ -128,6 +135,8 @@ pub enum Pending {
     AwaitProof,
     Connectors(Wanted),
     Services(services::Wanted),
+    /// A task was saved; the fields for it are empty again.
+    Task,
     /// With the call, to send it again after the passkey was used.
     Ais(ais::Wanted, Box<Call>),
     Load,
@@ -160,6 +169,9 @@ pub struct Maisbot {
     pub browser: Browser,
     pub console: Console,
     pub services: ServicesView,
+    pub tasks: TasksView,
+    /// A new project that opens as soon as it is known.
+    wanted: Option<String>,
     /// Open while a new project is described.
     pub picker: Option<Picker>,
     /// Settings, shown instead of the session.
@@ -249,6 +261,8 @@ impl Maisbot {
             browser: Browser::new(window, cx),
             console: Console::new(cx),
             services: ServicesView::new(window, cx),
+            tasks: TasksView::new(window, cx),
+            wanted: None,
             picker: None,
             panel: None,
             plan: None,
@@ -391,6 +405,9 @@ impl Maisbot {
                 let gone = |chat: &Chat| known(&self.overview, &chat.session) && !known(&overview, &chat.session);
                 let gone = self.chat.as_ref().is_some_and(gone);
                 self.overview = overview;
+                if let Some(project) = self.wanted.take() {
+                    self.open_project(&project, window, cx);
+                }
                 self.open_login_page(cx);
                 if !matches!(self.state, State::Connected) {
                     // The first message after the login.
@@ -529,6 +546,7 @@ impl Maisbot {
                 }
                 (Some(Pending::Pair { code }), Ok(Reply::Pair(info))) => self.access.found = Some((code, info)),
                 (Some(Pending::Connectors(wanted)), result) => self.connectors_answer(wanted, result, window, cx),
+                (Some(Pending::Task), Ok(_)) => self.tasks.close(),
                 (Some(Pending::Services(wanted)), result) => self.services_answer(wanted, result, window, cx),
                 (Some(Pending::Ais(wanted, call)), result) => self.ais_answer(wanted, *call, result, window, cx),
                 (Some(Pending::Panel), Ok(_)) => self.panel = None,
@@ -539,7 +557,7 @@ impl Maisbot {
                 }
                 (Some(Pending::NewProject), Ok(Reply::Created(id))) => {
                     self.picker = None;
-                    self.prepare(Start::Session(id), window, cx);
+                    self.open_project(&id, window, cx);
                 }
                 (Some(Pending::Apply { session }), result) => {
                     self.writing = false;
@@ -626,6 +644,7 @@ impl Maisbot {
             self.speech.keep();
             self.chat = Some(Chat::new(session));
             self.pictures.forget();
+            self.tasks.close();
             self.changes.clear(cx);
             self.files = Files::default();
             (self.plan, self.writing) = (None, false);
@@ -677,7 +696,7 @@ impl Maisbot {
     }
 
     /// Without a model the hub takes the standard one. Own servers may have none.
-    fn chosen_model(&self, ai: &Ai) -> Option<String> {
+    pub fn chosen_model(&self, ai: &Ai) -> Option<String> {
         let mut shown = ai.models.iter().filter(|model| model.shown).map(|model| &model.name);
         let chosen = self.models.get(&ai.id).filter(|name| shown.clone().any(|model| model == *name));
         chosen.or_else(|| shown.next().filter(|_| ai.is_own() && ai.standard.is_none())).cloned()
@@ -1152,14 +1171,40 @@ impl Maisbot {
 
     /// Whether the open session has more than its chat.
     fn shows_files(&self) -> bool {
-        self.current().is_none_or(|info| self.has_machine(&info.project))
+        self.current().is_none_or(|info| self.has_machine(&info.project) && !info.planner)
+    }
+
+    fn tabs(&self) -> &'static [(View, &'static str)] {
+        if self.current().is_some_and(|info| info.planner) {
+            &PROJECT_TABS
+        } else if self.shows_files() {
+            &TABS
+        } else {
+            &TABS[..1]
+        }
     }
 
     fn tab(&self) -> View {
-        if !self.shows_files() {
-            return View::Chat;
+        let open = self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)).copied().unwrap_or_default();
+        if self.tabs().iter().any(|(tab, _)| *tab == open) { open } else { View::Chat }
+    }
+
+    pub fn show_tasks(&mut self, cx: &mut Context<Self>) {
+        self.show_tab(View::Tasks);
+        cx.notify();
+    }
+
+    /// Opens the planner of the project, or waits until the hub has told about it.
+    pub fn open_project(&mut self, project: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.unfolded.insert(project.into());
+        let planner = self.overview.sessions.iter().find(|info| info.planner && info.project == project);
+        match planner.map(|info| info.id.clone()) {
+            Some(planner) => {
+                self.wanted = None;
+                self.open(planner, window, cx);
+            }
+            None => self.wanted = Some(project.into()),
         }
-        self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)).copied().unwrap_or_default()
     }
 
     fn show_tab(&mut self, tab: View) {
@@ -1171,12 +1216,14 @@ impl Maisbot {
     /// The tabs of the session and the view of the open one.
     fn render_session(&self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let open = self.tab();
-        let shown = if self.shows_files() { &TABS[..] } else { &TABS[..1] };
+        let shown = self.tabs();
         let tabs = TabBar::new("tabs")
             .selected_index(shown.iter().position(|(tab, _)| *tab == open).unwrap_or_default())
             .children(shown.iter().map(|(_, key)| Tab::new().label(self.language.get(key))))
             .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                this.show_tab(TABS[*ix].0);
+                if let Some((tab, _)) = this.tabs().get(*ix) {
+                    this.show_tab(*tab);
+                }
                 this.show_view(window, cx);
                 cx.notify();
             }));
@@ -1232,6 +1279,8 @@ impl Maisbot {
                 div().size_full().children(start.map(|start| self.render_start(&start, cx))).into_any_element()
             }
             View::Chat => self.render_chat(cx).into_any_element(),
+            View::Tasks => self.render_tasks(cx).into_any_element(),
+            View::Sessions => self.render_sessions(cx).into_any_element(),
             View::Changes => {
                 let view = match &self.plan {
                     Some(plan) => plan.render(self.language, self.writing, cx),
@@ -1343,8 +1392,14 @@ impl Maisbot {
             let composer = self.render_composer(busy.then(|| chat.session.clone()), true, cx);
             composer.border_t_1().border_color(cx.theme().border)
         });
-        let history = chat.render(self.language, self.may_edit(), self.speech.reading(), self.known_pictures(), cx);
-        v_flex().size_full().min_w_0().child(history).children(works).children(composer)
+        let planner = self.current().is_some_and(|info| info.planner);
+        let history = if planner && chat.is_empty() {
+            self.render_new_plan(cx).into_any_element()
+        } else {
+            chat.render(self.language, self.may_edit(), self.speech.reading(), self.known_pictures(), cx).into_any_element()
+        };
+        let tasks = if planner { self.render_task_bar(cx) } else { None };
+        v_flex().size_full().min_w_0().child(history).children(works).children(tasks).children(composer)
     }
 }
 

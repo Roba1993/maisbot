@@ -44,7 +44,7 @@ impl Row {
     }
 }
 
-fn sign(info: &SessionInfo) -> &'static str {
+pub fn sign(info: &SessionInfo) -> &'static str {
     if info.asks {
         "? "
     } else if info.working {
@@ -66,14 +66,17 @@ impl Maisbot {
         cx.notify();
     }
 
-    /// Shows the settings of a project and its sessions. A second click only folds them.
+    /// Shows the page of a project and its sessions. A second click only folds them.
     fn click_project(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = Kind::Project(project.clone());
-        if self.panel.as_ref().is_some_and(|panel| panel.kind == kind) {
+        if self.shows_project(&project) {
             return self.fold(&project, cx);
         }
-        self.unfolded.insert(project);
-        self.open_panel(kind, window, cx);
+        self.open_project(&project, window, cx);
+    }
+
+    fn shows_project(&self, project: &str) -> bool {
+        let covered = self.panel.is_some() || self.picker.is_some() || self.starting().is_some();
+        !covered && self.current().is_some_and(|info| info.planner && info.project == project)
     }
 
     fn project_row(&self, ix: usize, project: &ProjectInfo, cx: &mut Context<Self>) -> Div {
@@ -85,6 +88,9 @@ impl Maisbot {
         let fold = fold.icon(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }));
         let fold = fold.tooltip(hint(if open { "fold" } else { "unfold" }));
         let fold = fold.on_click(cx.listener(move |this, _, _, cx| this.fold(&id, cx)));
+        // The project itself has no sign, so the one of its planner stands here.
+        let planner = self.overview().sessions.iter().find(|info| info.planner && info.project == project.id);
+        let label = format!("{}{}", planner.map_or("", sign), project.name);
         let id = project.id.clone();
         let button = Button::new(("project", ix));
         let button = button.on_click(cx.listener(move |this, _, window, cx| this.click_project(id.clone(), window, cx)));
@@ -94,9 +100,16 @@ impl Maisbot {
                 Button::new(("project-new", ix)).small().ghost().icon(Icon::new(IconName::Plus)).tooltip(hint("new_session"));
             new.on_click(cx.listener(move |this, _, window, cx| this.prepare(Start::Session(id.clone()), window, cx)))
         });
-        let selected = self.panel.as_ref().is_some_and(|panel| panel.kind == Kind::Project(project.id.clone()))
-            || self.starting() == Some(Start::Session(project.id.clone()));
-        let row = Row { selected, ..Row::new(None, project.name.clone(), 24.) }.render(button, cx).children(new);
+        let kind = Kind::Project(project.id.clone());
+        let settings = self.panel.as_ref().is_some_and(|panel| panel.kind == kind);
+        let shown = self.shows_project(&project.id);
+        let more = (shown || settings).then(|| {
+            let more =
+                Button::new(("project-more", ix)).small().ghost().icon(Icon::new(IconName::Ellipsis)).tooltip(hint("settings"));
+            more.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
+        });
+        let selected = settings || shown || self.starting() == Some(Start::Session(project.id.clone()));
+        let row = Row { selected, ..Row::new(None, label, 24.) }.render(button, cx).children(more).children(new);
         div().w_full().relative().child(row).child(div().absolute().left_1().top(scaled(4.)).child(fold))
     }
 
@@ -132,7 +145,8 @@ impl Maisbot {
         for (ix, project) in self.projects().iter().enumerate().filter(|(_, project)| !project.chats) {
             rows.push(self.project_row(ix, project, cx));
             if self.unfolded.contains(&project.id) {
-                let sessions = self.overview().sessions.iter().enumerate().filter(|(_, info)| info.project == project.id);
+                let sessions =
+                    self.overview().sessions.iter().enumerate().filter(|(_, info)| info.project == project.id && !info.planner);
                 rows.extend(sessions.map(|(ix, info)| self.session_row(ix, info, 28., cx)));
             }
         }

@@ -62,10 +62,6 @@ impl Events {
     }
 }
 
-/// Tells an agent without a VM what it is there for.
-const ONLY_CHAT: &str = "This is only a chat: there is no machine, so you have no files and cannot run commands. Answer in \
-    the chat itself. If a task needs files or commands, say that the user can turn them on in the settings of the project.";
-
 /// What every agent should know about the machine of the project.
 const MACHINE: &str = "Its command `browser` controls a browser there (run `browser help`); the user watches the same browser \
     live. Use it to check web pages that you build.";

@@ -12,7 +12,7 @@ use maisbot_protocol::{AccessKind, Call, Entry, NewProject, NewSession, Record, 
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use crate::{ApiError, Hub, auth::Caller, client, connectors::cut};
+use crate::{ApiError, Hub, auth::Caller, client, connectors::cut, tasks};
 
 /// Longest answer in characters. The rest can be read in further calls.
 const ANSWER: usize = 60_000;
@@ -85,6 +85,15 @@ pub fn tools() -> Vec<OwnTool> {
             json!({"session": session(), "from_character": number("Where to go on in a long patch")}),
         ),
         tool(
+            "add_tasks",
+            false,
+            "Adds tasks to the list of a project without starting them. Each runs in a session of its own once the user starts it.",
+            &["project", "tasks"],
+            json!({"project": text("Id of the project"), "tasks": {"type": "array", "items": {"type": "object",
+                "required": ["title", "text"], "properties": {"title": text("Short title"),
+                "text": text("Everything the AI must know")}}}}),
+        ),
+        tool(
             "stop",
             false,
             "Stops the current task of a session and all that wait.",
@@ -110,7 +119,7 @@ fn part(text: &str, from: usize) -> String {
 
 fn line(record: &Record) -> String {
     let text = match &record.entry {
-        Entry::User { ai, text, pictures } => {
+        Entry::User { ai, text, pictures, .. } => {
             format!("user to {ai}: {}{text}", "[picture] ".repeat(pictures.len()))
         }
         Entry::Text { text } => format!("agent: {text}"),
@@ -205,6 +214,7 @@ pub async fn call(
             let mut all = client::overview(hub, &who)?;
             all.projects.retain(|project| inside(Some(&project.id)).is_ok());
             all.sessions.retain(|session| inside(Some(&session.project)).is_ok());
+            all.tasks.clear();
             return Ok(serde_json::to_string(&all)?);
         }
         "create_project" if limit.is_some() => return inside(None).map(|()| String::new()),
@@ -234,6 +244,13 @@ pub async fn call(
             return history(hub, &session, args["after"].as_i64().unwrap_or(0), wait).await;
         }
         "read_changes" => ask(Call::Diff { session: session()?, from: None, to: None }).await?,
+        "add_tasks" => {
+            let project = text(args, "project")?;
+            inside(Some(&project))?;
+            hub.may_project(who, &project, Role::Editor).map_err(|ApiError(_, reason)| anyhow!(reason))?;
+            let ids = hub.db.add_tasks(&project, &tasks::read_new(&args["tasks"])?)?;
+            return Ok(format!("added {} tasks", ids.len()));
+        }
         "stop" => ask(Call::Stop { session: session()? }).await?,
         _ => bail!("there is no such tool"),
     };

@@ -21,6 +21,7 @@ mod services;
 mod speech;
 mod start;
 mod switches;
+mod tasks;
 mod text;
 mod tree;
 mod typing;

@@ -30,7 +30,7 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::{Events, MACHINE, ONLY_CHAT, Settings, TOOL_TIMEOUT, exec, show, web};
+use crate::{Events, MACHINE, Settings, TOOL_TIMEOUT, exec, show, web};
 
 type Shared<T> = Arc<Mutex<T>>;
 
@@ -416,7 +416,7 @@ impl Codex {
         // The VM is the sandbox, so Codex needs none of its own.
         let sandbox = if turn.machine { "danger-full-access" } else { "read-only" };
         let machine = format!("Your commands run on the project machine. {MACHINE}");
-        let mut hint = vec![if turn.machine { machine.as_str() } else { ONLY_CHAT }];
+        let mut hint = Vec::from_iter(turn.machine.then_some(machine.as_str()));
         hint.extend((turn.web && offered.is_some()).then_some(web::HINT));
         hint.extend(turn.rules.as_deref());
         let mut start = json!({"approvalPolicy": "never", "sandbox": sandbox, "developerInstructions": hint.join("\n\n")});

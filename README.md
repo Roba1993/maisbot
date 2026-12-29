@@ -303,6 +303,16 @@ Changes that need your passkey, such as connecting a device or logging in an AI,
 a browser that knows your passkey, compare the code and confirm. This then holds for five minutes. The app does the same.
 Only passkeys themselves are always created in a browser.
 
+## Projects, planner and tasks
+
+A click on a project opens its planner. Tell it what you want to build: it reads the project's files, asks what it must
+know and writes a list of tasks. You start them with one click. Each task runs as a session of its own that you can watch,
+and usually goes on with the files of the task before. In the end the planner checks the results and tells you what is
+still missing. For something small, start a session directly with the plus next to the project.
+
+A chat that belongs to no project is for all other questions. It can also look into all your projects, start sessions and
+add tasks; Maisbot asks you before every change.
+
 ## App
 
 The same interface as in the browser, as a native window. It connects with a code like a device:

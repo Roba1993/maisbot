@@ -134,7 +134,7 @@ fn show(result: ExecResult) -> Result<()> {
 
 fn print(record: &Record) {
     match &record.entry {
-        Entry::User { ai, text, pictures } => {
+        Entry::User { ai, text, pictures, .. } => {
             let pictures = "[picture] ".repeat(pictures.len());
             println!("[{}] to {}: {pictures}{}\n", record.seq, plain(ai), plain(text))
         }

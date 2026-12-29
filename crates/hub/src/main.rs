@@ -19,6 +19,7 @@ mod plugins;
 mod preview;
 mod runner_link;
 mod services;
+mod tasks;
 mod turns;
 mod voice;
 
@@ -642,7 +643,7 @@ async fn turn(
     Json(request): Json<TurnRequest>,
 ) -> Result<Json<TurnStarted>, ApiError> {
     hub.may_session(&who, &request.session, Role::Editor)?;
-    let (turn, seq) = hub.queue(&request)?;
+    let (turn, seq) = hub.queue(&request, None)?;
     turns::start(&hub, &request.session)?;
     Ok(Json(TurnStarted { turn, seq }))
 }
@@ -901,6 +902,7 @@ async fn main() -> Result<()> {
     for turn in &cut {
         plugins::task_ended(&hub, turn, &Entry::Interrupted);
     }
+    tasks::recover(&hub).await?;
     for session in waiting {
         turns::start(&hub, &session)?;
     }
@@ -1002,7 +1004,7 @@ mod tests {
         let project = hub.db.create_project(&hub.db.first_user().unwrap(), &NewProject::named("p"), None).unwrap();
         let id = hub.db.create_session(&project, "a", None, None).unwrap();
         let a = id.as_str();
-        hub.db.queue_turn(a, ("claude", "Claude"), None, "x", &[]).unwrap();
+        hub.db.queue_turn(a, ("claude", "Claude"), None, "x", &[], None).unwrap();
         turns::start(&hub, a).unwrap();
         // No device is connected, so the turn waits visibly.
         let entries = async || hub.db.events(a, 0, 10).unwrap().into_iter().map(|r| r.entry).collect::<Vec<_>>();

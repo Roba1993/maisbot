@@ -355,3 +355,19 @@ ihre Session sehen darf.
   Dienst endete. Er hängt weder am Hub noch am Runner und überlebt deren Verbindungsabbruch.
 - Der Hub merkt sich, welche Dienste laufen sollen. Startet die VM neu, starten sie mit; ist das Gerät wieder da, starten
   auch die VMs dafür. Was jemand gestoppt hat, bleibt aus.
+
+## 20. Planer, Aufgaben und Chats
+
+**Stand 2026-12-29:** umgesetzt, in echten VMs und mit einem lokalen Modell (qwen3-vl:8b) ausprobiert.
+
+- Ein Klick auf ein Projekt öffnet seine Seite mit den Tabs Planer, Aufgaben und Sessions. Die Einstellungen liegen hinter
+  den drei Punkten in der Zeile des Projekts.
+- **Planer:** Jedes Projekt hat genau einen. Er ist eine Session ohne VM, liest die Dateien aus dem Git-Speicher des Hubs,
+  schreibt die Aufgabenliste und prüft Ergebnisse. Code schreibt er nicht. Er sieht nur sein Projekt.
+- **Aufgaben:** Sie haben Titel und Text und folgen normalerweise aufeinander: Jede beginnt mit den Dateien der vorigen.
+  Unabhängige dürfen nebeneinander laufen. Starten kann sie nur der Nutzer, oder der Planer nach einer Rückfrage.
+  Jede läuft als eigene, sichtbare Session. Eigene Unteragenten der KIs braucht es dafür nicht.
+- Scheitert eine Aufgabe oder hält der Nutzer sie an, warten die folgenden. Läuft nichts mehr, bekommt der Planer eine
+  Nachricht und sieht nach, was entstanden ist. Hat der Nutzer angehalten oder nie mit ihm gesprochen, entfällt das.
+- **Standard-Chats** gehören zu keinem Projekt. Sie finden über `find_tools` die Werkzeuge von Maisbot und können so in allen
+  Projekten des Nutzers nachsehen, Sessions starten und Aufgaben anlegen. Vor jeder Änderung fragt Maisbot.

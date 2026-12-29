@@ -10,7 +10,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{Events, MACHINE, ONLY_CHAT, Settings, TOOL_TIMEOUT, show, web};
+use crate::{Events, MACHINE, Settings, TOOL_TIMEOUT, show, web};
 
 /// How long the program may take to start and answer.
 const START: Duration = Duration::from_secs(30);
@@ -173,7 +173,7 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
          their paths and commands refer to that machine. {MACHINE} Folders of the project may hold their own CLAUDE.md or AGENTS.md with rules \
          for the files in them; read these before you change files there."
     );
-    let mut hint = vec![if turn.machine { machine } else { ONLY_CHAT.into() }];
+    let mut hint = Vec::from_iter(turn.machine.then_some(machine));
     hint.extend((turn.web && offered.is_some()).then(|| web::HINT.into()));
     hint.extend(turn.rules.clone());
     let (tools, allowed) = if turn.web { (SEARCH, "mcp__vm,mcp__hub,WebSearch") } else { ("", "mcp__vm,mcp__hub") };

@@ -36,7 +36,7 @@ use crate::{
     oauth, own,
     plugins::{self, Plugin},
     runner_link::Link,
-    services,
+    services, tasks,
 };
 
 /// A server that starts in a VM may have to download itself first.
@@ -61,6 +61,8 @@ const DETAIL: usize = 10_000;
 const FOUND: usize = 40;
 const ABOUT: usize = 140;
 /// The two tools of agents without a VM.
+/// Stands for the connector of the hub's own tools.
+const MAISBOT: &str = "maisbot";
 const FIND: &str = "find_tools";
 const RUN: &str = "run_tool";
 
@@ -80,6 +82,8 @@ enum Source {
     Plugin(Stored, Arc<Plugin>),
     /// What Maisbot itself offers every agent with a VM.
     Machine,
+    /// What the planner of a project works with.
+    Planner,
 }
 
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -95,6 +99,8 @@ struct Offer {
     label: String,
     owner: String,
     source: Arc<Source>,
+    /// An agent without a VM gets the tool itself, because it always needs it.
+    direct: bool,
 }
 
 /// The tools of one turn. Dropping it ends all connections.
@@ -383,23 +389,50 @@ impl Toolbox {
         let vm = link.map(|link| (link, session));
         let results = join_all(connectors.iter().map(|stored| connect(hub, stored, vm))).await;
         let (mut toolbox, mut problems, mut used, mut size) = (Self::default(), Vec::new(), HashSet::new(), 0);
-        if link.is_some() {
-            let source = Arc::new(Source::Machine);
-            for tool in services::tools() {
-                used.insert(tool.name.into());
+        let planner = hub.db.is_planner(session)?;
+        let owner = hub.db.owner_of(&hub.db.project_of(session)?)?;
+        let own = match (link, planner) {
+            (Some(_), _) => (Source::Machine, services::tools()),
+            (None, true) => (Source::Planner, tasks::tools()),
+            (None, false) => (Source::Machine, Vec::new()),
+        };
+        let source = Arc::new(own.0);
+        for tool in own.1 {
+            used.insert(tool.name.into());
+            toolbox.offers.push(Offer {
+                ask: AskWhen::Never,
+                // The user decides when work begins.
+                asks: tool.name == "start_tasks",
+                connector: String::new(),
+                label: String::new(),
+                owner: owner.clone(),
+                spec: ToolSpec { name: tool.name.into(), description: tool.description.into(), schema: tool.schema.to_string() },
+                name: tool.name.into(),
+                source: source.clone(),
+                direct: planner,
+            });
+        }
+        // Chats manage projects and sessions, a planner those of its project. An own connector for this comes with own settings.
+        let has_own = connectors.iter().any(|stored| stored.connector.target == ConnectorTarget::Hub);
+        if link.is_none() && !has_own && (planner || hub.db.is_chat(session)?) {
+            let who = Caller { key: String::new(), user: owner.clone(), kind: AccessKind::Mcp, device: None };
+            let limit = if planner { Some(hub.db.project_of(session)?) } else { None };
+            let source = Arc::new(Source::Hub(who, limit));
+            for tool in own::tools().into_iter().filter(|tool| !planner || !matches!(tool.name, "create_project" | "add_tasks")) {
                 toolbox.offers.push(Offer {
-                    ask: AskWhen::Never,
-                    asks: false,
-                    connector: String::new(),
-                    label: String::new(),
-                    owner: String::new(),
+                    ask: AskWhen::Changes,
+                    asks: !tool.reads,
+                    connector: MAISBOT.into(),
+                    label: "Maisbot".into(),
+                    owner: owner.clone(),
                     spec: ToolSpec {
-                        name: tool.name.into(),
+                        name: tool_name(MAISBOT, tool.name, &used),
                         description: tool.description.into(),
                         schema: tool.schema.to_string(),
                     },
                     name: tool.name.into(),
                     source: source.clone(),
+                    direct: false,
                 });
             }
         }
@@ -433,6 +466,7 @@ impl Toolbox {
                     spec: ToolSpec { name, description, schema },
                     name: tool.name.into_owned(),
                     source: source.clone(),
+                    direct: false,
                 });
             }
             if left_out > 0 {
@@ -464,7 +498,7 @@ impl Toolbox {
             let points = |word: &&str| 3 * usize::from(name.contains(*word)) + usize::from(about.contains(*word));
             words.iter().map(points).sum::<usize>()
         };
-        let mut found: Vec<_> = self.offers.iter().map(|offer| (score(offer), offer)).collect();
+        let mut found: Vec<_> = self.offers.iter().filter(|offer| !offer.direct).map(|offer| (score(offer), offer)).collect();
         if found.iter().any(|(score, _)| *score > 0) {
             found.retain(|(score, _)| *score > 0);
             found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
@@ -485,8 +519,9 @@ impl Toolbox {
 
     /// Agents without a VM have no command, so they get these two instead of all tools, which would fill their memory.
     pub fn chat_tools(&self) -> Vec<ToolSpec> {
-        if self.offers.is_empty() {
-            return Vec::new();
+        let direct: Vec<_> = self.offers.iter().filter(|offer| offer.direct).map(|offer| offer.spec.clone()).collect();
+        if direct.len() == self.offers.len() {
+            return direct;
         }
         let tool = |name: &str, description: String, schema: Value| ToolSpec {
             name: name.into(),
@@ -494,7 +529,7 @@ impl Toolbox {
             schema: schema.to_string(),
         };
         let names = self.connectors().join(", ");
-        vec![
+        let search = vec![
             tool(
                 FIND,
                 format!("Finds tools for a task and says what they need. There are tools from: {names}."),
@@ -507,13 +542,15 @@ impl Toolbox {
                 json!({"type": "object", "required": ["name", "arguments"], "properties": {
                     "name": {"type": "string"}, "arguments": {"type": "object"}}}),
             ),
-        ]
+        ];
+        direct.into_iter().chain(search).collect()
     }
 
     /// Changes with the list of `chat_tools`; nothing if there are none.
     pub fn version(&self) -> Option<String> {
         let mut hasher = DefaultHasher::new();
         self.connectors().hash(&mut hasher);
+        self.offers.iter().filter(|offer| offer.direct).for_each(|offer| offer.spec.name.hash(&mut hasher));
         (!self.offers.is_empty()).then(|| format!("{:016x}", hasher.finish()))
     }
 }
@@ -563,6 +600,9 @@ impl Hub {
                 let arguments = if arguments == "null" { "{}" } else { &arguments };
                 self.call_tool(toolbox, turn, input["name"].as_str().unwrap_or_default(), arguments, over).await
             }
+            name if toolbox.offers.iter().any(|offer| offer.direct && offer.spec.name == name) => {
+                self.call_tool(toolbox, turn, name, arguments, over).await
+            }
             _ => failure("there is no such tool"),
         }
     }
@@ -598,8 +638,13 @@ impl Hub {
                 Source::Plugin(stored, plugin) => {
                     return plugins::call_tool(self, stored, plugin, session, &offer.name, Value::Object(arguments)).await;
                 }
-                Source::Machine => {
-                    return match services::call(self, session, &offer.name, &Value::Object(arguments)).await {
+                own @ (Source::Machine | Source::Planner) => {
+                    let arguments = Value::Object(arguments);
+                    let result = match own {
+                        Source::Planner => tasks::call(self, session, &offer.name, &arguments).await,
+                        _ => services::call(self, session, &offer.name, &arguments).await,
+                    };
+                    return match result {
                         Ok(text) => ToolResult { content: json!([{"type": "text", "text": text}]).to_string(), failed: false },
                         Err(error) => failure(&format!("{error:#}")),
                     };
@@ -826,6 +871,7 @@ mod tests {
             }
         }
         let offer = |ask| Offer {
+            direct: false,
             label: String::new(),
             spec: ToolSpec { name: "maisbot__read_history".into(), description: String::new(), schema: "{}".into() },
             name: "read_history".into(),

@@ -26,6 +26,8 @@ enum Item {
         text: Entity<TextViewState>,
         /// Their ids.
         pictures: Vec<String>,
+        /// Nobody typed it.
+        planned: bool,
     },
     Text {
         /// Number of the entry.
@@ -230,6 +232,10 @@ impl Chat {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.draft.is_none()
+    }
+
     /// Whether something on the screen moves already while the AI works.
     pub fn is_lively(&self) -> bool {
         let runs = |step: &Step| step.state == Progress::Runs;
@@ -281,7 +287,7 @@ impl Chat {
         let mut markdown = |text: &str| cx.new(|cx| TextViewState::markdown(text, cx));
         let line = |key, detail: String, bad| Item::Line { key, detail: detail.into(), bad };
         let item = match record.entry {
-            Entry::User { ai, text, pictures } => {
+            Entry::User { ai, text, pictures, by } => {
                 // Older messages have the id of the AI instead of its name.
                 let ai = match ai.as_str() {
                     "claude" => "Claude".into(),
@@ -290,7 +296,11 @@ impl Chat {
                 };
                 self.ai = ai;
                 // Two spaces keep the line breaks, which Markdown would otherwise join.
-                Item::User { text: markdown(&text.replace('\n', "  \n")), pictures }
+                if by.as_deref() == Some("check") {
+                    line("tasks_checked", String::new(), false)
+                } else {
+                    Item::User { text: markdown(&text.replace('\n', "  \n")), pictures, planned: by.is_some() }
+                }
             }
             Entry::Text { text } => {
                 if let Some((_, ix)) = self.draft.take()
@@ -391,9 +401,12 @@ impl Chat {
             let small = || div().text_sm().text_color(theme.muted_foreground);
             match &items[ix] {
                 Item::Name(name) => row.pt_3().child(small().child(name.clone())).into_any_element(),
-                Item::User { text, pictures: ids } => row
+                Item::User { text, pictures: ids, planned } => row
                     .py_3()
                     .items_end()
+                    .when(*planned, |row| {
+                        row.child(div().px_4().text_xs().text_color(theme.muted_foreground).child(language.get("from_plan")))
+                    })
                     .child(
                         v_flex()
                             .max_w(relative(0.85))

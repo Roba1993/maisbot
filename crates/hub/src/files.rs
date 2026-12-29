@@ -474,6 +474,27 @@ impl Files {
         Ok(names.split(|b| *b == 0).filter(|n| !n.is_empty()).map(|n| String::from_utf8_lossy(n).into_owned()).collect())
     }
 
+    /// Lines with this text, as `path:line:text`.
+    pub async fn search(&self, place: &Place, commit: &str, text: &str) -> Result<String> {
+        const LINES: usize = 100;
+        let args = ["grep", "-n", "-I", "-i", "-F", "--max-count=20", "-e", text, commit];
+        let output = self.git(place, &args).stdin(Stdio::null()).output().await.context("git is not installed")?;
+        // Code 1: there is no such line.
+        if output.status.code().is_none_or(|code| code > 1) {
+            bail!("git: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let start = format!("{commit}:");
+        let mut lines: Vec<String> =
+            text.lines().take(LINES).map(|line| line.trim_start_matches(&start).chars().take(300).collect()).collect();
+        match text.lines().count() {
+            0 => lines.push("nothing found".into()),
+            count if count > LINES => lines.push(format!("[{} more]", count - LINES)),
+            _ => {}
+        }
+        Ok(lines.join("\n"))
+    }
+
     /// The text of a file, or nothing if it is no text or larger than `limit`.
     pub async fn read(&self, place: &Place, commit: &str, path: &str, limit: usize) -> Result<Option<String>> {
         // The name goes through the standard input, so it cannot be taken for an option.

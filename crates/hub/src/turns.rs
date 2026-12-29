@@ -7,7 +7,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     Draft, Grant, Hub, command, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link,
+    tasks,
 };
+
+/// Tells an agent without a VM what it is there for.
+const ONLY_CHAT: &str = "This is only a chat: there is no machine, so you have no files and cannot run commands. Answer in \
+    the chat itself. If a task needs files or commands, say that the user can turn them on in the settings of the project.";
 
 /// A cancelled command gets 2 s to end; only then the files are final.
 const COMMANDS_END: Duration = Duration::from_secs(3);
@@ -69,6 +74,7 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
     }
     hub.state.lock().unwrap().working.remove(&turn.session);
     plugins::task_ended(&hub, &turn, &end);
+    tasks::turn_ended(&hub, &turn.session, &end);
     if let Err(error) = start(&hub, &turn.session) {
         tracing::error!(session = turn.session, "could not start the next turn: {error:#}");
     }
@@ -147,7 +153,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         record(Entry::Waiting { reason })?;
     }
     // First the device, so a missing one does not take a place from others.
-    let machine = hub.db.has_machine(&turn.session)?;
+    let (machine, planner) = (hub.db.has_machine(&turn.session)?, hub.db.is_planner(&turn.session)?);
     if machine {
         hub.device(&turn.session).await?;
     }
@@ -197,7 +203,14 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     if earlier > 0 {
         prompt = format!("[The first {earlier} of the attached pictures are from earlier messages of the user.]\n\n{prompt}");
     }
-    let notes: Vec<_> = hint.into_iter().chain(rules(hub, turn, agent).await?).collect();
+    let own = if planner {
+        Some(tasks::planner_rules(hub, &turn.session)?)
+    } else if !machine {
+        Some(ONLY_CHAT.into())
+    } else {
+        tasks::task_rules(hub, &turn.session)?
+    };
+    let notes: Vec<_> = own.into_iter().chain(hint).chain(rules(hub, turn, agent).await?).collect();
     let message = Turn {
         id: turn.id,
         session: turn.session.clone(),

@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use maisbot_protocol::Role;
 use tokio::time::sleep;
 
-use crate::{ApiError, Hub, auth::Caller, turns};
+use crate::{ApiError, Hub, auth::Caller, bad_request, turns};
 
 /// How long a stopped turn gets to clean up.
 const TURN_ENDS: Duration = Duration::from_secs(30);
@@ -13,6 +13,9 @@ const TURN_ENDS: Duration = Duration::from_secs(30);
 impl Hub {
     pub async fn delete_session(self: &Arc<Self>, who: &Caller, session: &str) -> Result<(), ApiError> {
         self.may_session(who, session, Role::Editor)?;
+        if self.db.is_planner(session)? {
+            return Err(bad_request("the planner belongs to its project"));
+        }
         self.remove_session(session).await
     }
 
@@ -46,6 +49,8 @@ impl Hub {
 
     pub async fn delete_project(self: &Arc<Self>, who: &Caller, project: &str) -> Result<(), ApiError> {
         self.may_project(who, project, Role::Owner)?;
+        // Otherwise the end of one task would start the next.
+        self.db.forget_tasks(project)?;
         for session in self.db.sessions_of(project)? {
             self.remove_session(&session).await?;
         }

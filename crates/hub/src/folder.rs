@@ -105,9 +105,21 @@ impl Hub {
         {
             return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
         }
-        let Some((folder, last)) = self.db.folder(project)? else {
+        let Some((from, state, notes)) = self.folder_files(project).await? else {
             return Ok(self.db.create_session(project, &new.title, new.device.as_deref(), None)?);
         };
+        let id = new_id();
+        self.files.copy(&from, &Place { session: id.clone(), ..from.clone() }, &state).await?;
+        self.db.create_session(project, &new.title, new.device.as_deref(), Some((&id, &state, &state.commit)))?;
+        for text in notes {
+            self.db.append(&id, None, &Entry::Note { text })?;
+        }
+        Ok(id)
+    }
+
+    /// The files that the folder of the project has now, and what the user should know about them.
+    pub async fn folder_files(&self, project: &str) -> Result<Option<(Place, Snapshot, Vec<String>)>> {
+        let Some((folder, last)) = self.db.folder(project)? else { return Ok(None) };
         let lock = self.sync_lock(project);
         let _only = lock.lock().await;
         let mut notes = Vec::new();
@@ -126,14 +138,30 @@ impl Hub {
                 last
             }
         };
+        Ok(Some((Place { project: project.into(), session: FOLDER.into() }, state, notes)))
+    }
+
+    /// Whether the project's folder already has all files of the session.
+    pub fn is_in_folder(&self, session: &str) -> Result<bool> {
+        let (applied, live) = (self.db.last_apply(session)?, self.db.live(session)?);
+        Ok(applied.is_some_and(|(_, commit)| live.is_some_and(|live| live.commit == commit)))
+    }
+
+    /// Creates a session that goes on with the files of another one of the project.
+    pub async fn follow_session(&self, who: &Caller, project: &str, title: &str, before: &str) -> Result<String, ApiError> {
+        let live = self.db.live(before)?;
+        let Some(live) = live.filter(|_| !self.is_in_folder(before).unwrap_or(false)) else {
+            let new = NewSession { project: Some(project.into()), title: title.into(), device: None, tools: Default::default() };
+            return self.create_session(who, &new).await;
+        };
+        check_name(title)?;
+        self.may_project(who, project, Role::Editor)?;
         let id = new_id();
-        let from = Place { project: project.clone(), session: FOLDER.into() };
-        self.files.copy(&from, &Place { session: id.clone(), ..from.clone() }, &state).await?;
-        self.db.create_session(project, &new.title, new.device.as_deref(), Some((&id, &state)))?;
-        for text in notes {
-            self.db.append(&id, None, &Entry::Note { text })?;
-        }
-        Ok(id)
+        let from = Place { project: project.into(), session: before.into() };
+        self.files.copy(&from, &Place { session: id.clone(), ..from.clone() }, &live).await?;
+        // What is not in the folder yet belongs to the changes of the new session too.
+        let base = self.db.last_apply(before)?.map_or_else(|| self.db.base(before), |(_, commit)| Ok(commit))?;
+        Ok(self.db.create_session(project, title, None, Some((&id, &live, &base)))?)
     }
 
     /// Brings the changes of a session into the project's folder. `commit` is the state that the user has seen;
