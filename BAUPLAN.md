@@ -16,7 +16,7 @@ Du öffnest robos als App oder im Browser, legst aus einem Ordner ein Projekt an
 3. Nach einem Neustart von Hub, Gerät oder VM geht keine abgeschlossene Antwort und keine Änderung daraus verloren.
 4. Dein Ordner ändert sich nur, wenn du auf Übernehmen klickst.
 
-**Nicht in Version 1:** lokale KIs, Chats ohne Projekt, Linux- und Windows-Runner, Push zu GitHub, Tasks, Handy-App. MCP und Plugins kamen am 29.12.2026 auf Wunsch dazu, siehe Abschnitt 13. Damit gehen auch eine einfache Haupt-KI und der Start aus Git-Issues.
+**Nicht in Version 1:** Chats ohne Projekt, Linux- und Windows-Runner, Push zu GitHub, Tasks, Handy-App. MCP, Plugins und eigene, auch lokale KIs kamen am 29.12.2026 auf Wunsch dazu, siehe Abschnitte 13 und 16. Damit gehen auch eine einfache Haupt-KI und der Start aus Git-Issues.
 
 ## 2. Aufbau
 
@@ -150,7 +150,7 @@ Passkeys hängen fest an der Adresse. Wähle sie deshalb vor der Einrichtung end
 
 **Restrisiko:** Die Agenten selbst laufen neben deinen Logins. Sie haben dort kein Werkzeug, mit dem sie Dateien des Containers lesen könnten. Das prüft `robos-bridge check` bei jedem Bau des Containers: Ein nachgestelltes Modell verlangt von beiden Programmen eine Datei des Servers und Arbeit in der VM, bei Codex mit jedem Modell. Kennt eine neue Version unbekannte Werkzeuge, bricht der Bau ab. Bietet Claude Code im Betrieb eigene Werkzeuge an, beendet robos die Aufgabe.
 
-**Abos:** Dass ein eigenes Programm Claude Code mit deinem Abo steuert, ist nicht eindeutig geregelt. Falls sich das ändert, lässt sich der Zugang auf einen API-Schlüssel umstellen, mit Kosten je Nutzung.
+**Abos:** Dass ein eigenes Programm Claude Code mit deinem Abo steuert, ist nicht eindeutig geregelt. Falls sich das ändert, lässt sich der Zugang auf die Anthropic Console oder einen API-Schlüssel umstellen, mit Kosten je Nutzung. Deshalb bietet robos keine eigene Claude-Anmeldung an, sondern zeigt die des unveränderten Claude Code.
 
 ## 8. Oberfläche
 
@@ -166,7 +166,7 @@ Links steht ein Baum aus Projekten und Sessions mit Status: arbeitet, wartet, fe
 
 Das Aussehen folgt Editoren wie Zed: flache Flächen, dünne Linien, kleine Schrift, eine Statuszeile unten. Es gibt eine helle und eine dunkle Fassung, wählbar oder nach dem System. Ein Test prüft in beiden die Lesbarkeit der wichtigsten Farben.
 
-Einstellungen (Geräte, Grenzen, Netzregeln, KI-Logins, Verbrauch) sind eine eigene Ansicht. Auf schmalen Bildschirmen wechseln sich Baum und Session ab. Aus Test 2 übernehmen wir:
+Einstellungen sind eine eigene Ansicht mit den Bereichen Allgemein, KIs, Werkzeuge und Zugang. Auf schmalen Bildschirmen wechseln sich Baum und Session ab. Aus Test 2 übernehmen wir:
 
 - Syntaxfarben im Browser nur bis zu einer Größengrenze, sonst hängt die Oberfläche.
 - Schmal immer einspaltig, Kommentar durch Antippen der Zeile.
@@ -296,3 +296,17 @@ Jeder Runner misst alle 5 Sekunden sein Gerät (`sysinfo`) und die laufenden VMs
 beides dem Hub. Der hält 10 Minuten im Speicher, nichts davon kommt in die Datenbank. Oberflächen fragen nur nach neuen
 Messungen und nur, solange jemand sie sieht. Die Werte eines Geräts sieht nur sein Besitzer, die einer VM jeder, der
 ihre Session sehen darf.
+
+## 16. KIs verwalten
+
+**Stand 2026-12-29:** umgesetzt. Alles steht unter „Einstellungen, KIs“, die Konsole braucht es dafür nicht mehr.
+
+- **Claude:** Die Bridge startet `claude auth login` unverändert. robos zeigt die Ausgabe und reicht den Code weiter.
+- **Codex:** Anmeldung über den `app-server`, mit Gerätecode oder API-Schlüssel.
+- **Eigene KIs:** jeder Server mit OpenAI-Schnittstelle und `/v1/responses`. Codex arbeitet damit, also gilt derselbe
+  Schutz: Befehle laufen nur in der VM. `robos-bridge check` prüft das bei jedem Bau.
+- Zwischen Codex und eigenen Servern sitzt ein kleiner Vermittler in der Bridge. Viele Server kennen nur einfache
+  Funktionen und lassen die Werkzeuge des Hubs sonst wortlos weg. Der Schlüssel bleibt so auch aus Codex heraus.
+- Der Schlüssel gehört zur Adresse: Ändert sie sich, muss er neu eingegeben werden.
+- Nur der Besitzer des Servers verwaltet KIs. Anmeldungen, Adressen und Schlüssel verlangen den Passkey erneut.
+- Offen: KIs je Nutzer, sobald es das Teilen gibt.

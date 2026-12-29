@@ -15,7 +15,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{ApiError, Hub, PING, auth::Caller, bad_request, check_model, check_name, live, plugins, preview, turns};
+use crate::{ApiError, Hub, PING, auth::Caller, bad_request, check_name, live, plugins, preview, turns};
 
 /// Changes that come close together are sent as one.
 const GATHER: Duration = Duration::from_millis(100);
@@ -107,6 +107,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::TestConnector { .. }
                                 | Call::LogInConnector { .. }
                                 | Call::AwaitLogin { .. }
+                                | Call::FindModels { .. }
                                 | Call::DeleteSession { .. }
                                 | Call::DeleteProject { .. }
                         ) =>
@@ -182,11 +183,10 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::CreateSession(new) => Reply::Created(hub.create_session(who, &new).await?),
         Call::Send(new) => {
             hub.may_session(who, &new.session, Role::Editor)?;
-            new.model.as_deref().map_or(Ok(()), check_model)?;
             if new.prompt.trim().is_empty() {
                 return Err(bad_request("the message is empty"));
             }
-            let (turn, seq) = hub.db.queue_turn(&new.session, new.agent, new.model.as_deref(), &new.prompt)?;
+            let (turn, seq) = hub.queue(&new)?;
             turns::start(hub, &new.session)?;
             Reply::Started(TurnStarted { turn, seq })
         }
@@ -301,6 +301,28 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.wait_for_login(who, &id).await?;
             Reply::Nothing
         }
+        Call::SaveAi { ai, secret } => Reply::Created(hub.save_ai(who, ai, secret)?),
+        Call::DeleteAi { id } => {
+            hub.delete_ai(who, &id)?;
+            Reply::Nothing
+        }
+        Call::FindModels { ai, secret } => Reply::Models(hub.find_models(who, &ai, secret).await?),
+        Call::LogInAi { id, way } => {
+            hub.log_in_ai(who, &id, way)?;
+            Reply::Nothing
+        }
+        Call::LoginInput { id, text } => {
+            hub.login_input(who, &id, &text)?;
+            Reply::Nothing
+        }
+        Call::CancelLogin { id } => {
+            hub.cancel_login(who, &id)?;
+            Reply::Nothing
+        }
+        Call::LogOutAi { id } => {
+            hub.log_out_ai(who, &id)?;
+            Reply::Nothing
+        }
         _ => return Err(bad_request("this needs an open connection")),
     })
 }
@@ -326,7 +348,7 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
         let max_vms = online.get(&id).map(|link| link.max_vms);
         DeviceInfo { online: max_vms.is_some(), max_vms, id, name }
     };
-    let reports = hub.reports.borrow();
+    let manages_ais = hub.manages_ais(who);
     let mut sessions = hub.db.sessions(&who.user)?;
     {
         let state = hub.state.lock().unwrap();
@@ -340,8 +362,9 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
         devices: hub.db.devices(&who.user)?.into_iter().map(device).collect(),
         agents: hub.bridge.borrow().is_some(),
         max_agents: hub.max_agents,
-        models: reports.models.clone(),
-        limits: reports.limits.clone(),
+        ais: hub.ais(manages_ais)?,
+        manages_ais,
+        limits: hub.reports.borrow().limits.clone(),
     })
 }
 

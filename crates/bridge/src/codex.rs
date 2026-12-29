@@ -11,7 +11,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
-use robos_protocol::{Agent, AgentEvent, ExecInput, ExecOutput, ExecSpec, Limit, REPO_DIR, Turn, Usage};
+use robos_protocol::{
+    Account, Agent, AgentEvent, AiLogin, ExecInput, ExecOutput, ExecSpec, Limit, LoginWay, ModelServer, REPO_DIR, Turn, Usage,
+};
 use serde_bytes::ByteBuf;
 use serde_json::{Value, json};
 use tokio::{
@@ -28,24 +30,28 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::{Events, Settings, TOOL_TIMEOUT, exec, short};
+use crate::{Events, Settings, TOOL_TIMEOUT, exec, models::Models, short};
 
 type Shared<T> = Arc<Mutex<T>>;
 
 pub struct Codex {
     settings: Settings,
+    models: Models,
     server: tokio::sync::Mutex<Option<Arc<Server>>>,
     endpoint: String,
     /// Tokens of turns in progress; only these may open the endpoint.
     tokens: Shared<HashSet<String>>,
 }
 
+/// Version of the hub's tools, and the user's model server.
+type Setup = (Option<String>, Option<ModelServer>);
+
 struct Server {
     to: mpsc::UnboundedSender<Value>,
     next: AtomicU64,
     routes: Shared<Routes>,
-    /// Chats this process already knows, with the version of the hub's tools they were loaded with.
-    loaded: Mutex<HashMap<String, Option<String>>>,
+    /// Chats this process already knows, with what they were loaded with.
+    loaded: Mutex<HashMap<String, Setup>>,
     _child: Child,
 }
 
@@ -54,6 +60,8 @@ struct Routes {
     closed: bool,
     answers: HashMap<u64, oneshot::Sender<Result<Value>>>,
     threads: HashMap<String, mpsc::UnboundedSender<Value>>,
+    /// Who waits for the end of a login.
+    login: Option<mpsc::UnboundedSender<Value>>,
 }
 
 /// Only the VM exists for Codex; without this file it would also offer the server itself.
@@ -131,6 +139,12 @@ impl Server {
                         }
                     } else if is_request {
                         let mut routes = routes.lock().unwrap();
+                        if message["method"] == "account/login/completed"
+                            && let Some(login) = &routes.login
+                        {
+                            login.send(message["params"].take()).ok();
+                            continue;
+                        }
                         let thread = message["params"]["threadId"].as_str().unwrap_or_default();
                         if let Some(tx) = routes.threads.get(thread)
                             && tx.send(message.clone()).is_err()
@@ -218,6 +232,42 @@ fn event(message: &Value) -> Option<AgentEvent> {
     })
 }
 
+/// Name of the user's model server in the settings of Codex.
+const OWN: &str = "robos_own";
+
+fn provider(server: &ModelServer, address: &str) -> Value {
+    json!({"name": server.name, "base_url": address, "wire_api": "responses",
+        // A computer at home may first load the model and read a long chat before it says anything.
+        "stream_idle_timeout_ms": 15 * 60 * 1000, "request_max_retries": 1, "stream_max_retries": 1})
+}
+
+/// Ends a login that nobody waits for any more.
+struct OpenLogin {
+    server: Arc<Server>,
+    id: Option<String>,
+}
+
+impl Drop for OpenLogin {
+    fn drop(&mut self) {
+        if let Some(login) = &self.id {
+            let id = self.server.next.fetch_add(1, Ordering::Relaxed);
+            let params = json!({"loginId": login});
+            self.server.to.send(json!({"id": id, "method": "account/login/cancel", "params": params})).ok();
+        }
+    }
+}
+
+fn account(state: &Value) -> Account {
+    let account = &state["account"];
+    let text = |name: &str| account[name].as_str().unwrap_or_default().to_owned();
+    match account["type"].as_str() {
+        None if state["requiresOpenaiAuth"] == true => Account::LoggedOut,
+        None => Account::Unknown,
+        Some("apiKey") => Account::LoggedIn { name: String::new(), plan: "API".into() },
+        Some(_) => Account::LoggedIn { name: text("email"), plan: text("planType") },
+    }
+}
+
 fn limits(answer: &Value) -> Vec<Limit> {
     let limit = |name: &str| {
         let window = &answer["rateLimits"][name];
@@ -239,12 +289,65 @@ impl Codex {
         Ok(models.iter().filter_map(|model| Some(model["model"].as_str()?.to_owned())).collect())
     }
 
+    pub async fn account(&self) -> Result<Account> {
+        let state = self.server().await?.request("account/read", json!({})).await?;
+        Ok(account(&state))
+    }
+
+    /// Asks for the limits of the subscription, if there is one.
+    pub async fn limits(&self) -> Result<Vec<Limit>> {
+        Ok(limits(&self.server().await?.request("account/rateLimits/read", Value::Null).await?))
+    }
+
+    /// Logs in with a code for the provider's page or with a key. `show` gets the page and the code.
+    pub async fn log_in(&self, way: &LoginWay, show: impl Fn(AiLogin)) -> Result<()> {
+        let params = match way {
+            LoginWay::Subscription => json!({"type": "chatgptDeviceCode"}),
+            LoginWay::Key(key) => json!({"type": "apiKey", "apiKey": key}),
+            LoginWay::Console => bail!("Codex has no such login"),
+        };
+        let server = self.server().await?;
+        let (tx, mut ends) = mpsc::unbounded_channel();
+        server.routes.lock().unwrap().login = Some(tx);
+        let started = server.request("account/login/start", params).await?;
+        if let Some(id) = started["loginId"].as_str() {
+            // Dropping this in the middle cancels the login.
+            let mut open = OpenLogin { server: server.clone(), id: Some(id.into()) };
+            let text = |name: &str| started[name].as_str().map(Into::into);
+            show(AiLogin { link: text("verificationUrl"), code: text("userCode"), ..Default::default() });
+            loop {
+                let end = ends.recv().await.context("Codex has stopped")?;
+                if end["loginId"].as_str() == Some(id) {
+                    open.id = None;
+                    if end["success"] != true {
+                        bail!("{}", end["error"].as_str().unwrap_or("the login was not finished"));
+                    }
+                    break;
+                }
+            }
+        }
+        self.renew().await;
+        Ok(())
+    }
+
+    pub async fn log_out(&self) -> Result<()> {
+        self.server().await?.request("account/logout", Value::Null).await?;
+        self.renew().await;
+        Ok(())
+    }
+
+    /// The next turn gets a new process. Others keep the old one until they end.
+    async fn renew(&self) {
+        *self.server.lock().await = None;
+    }
+
     pub async fn new(settings: Settings) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("ws://{}", listener.local_addr()?);
         let tokens = Shared::<HashSet<String>>::default();
         tokio::spawn(accept(listener, settings.clone(), tokens.clone()));
-        Ok(Self { settings, server: Default::default(), endpoint, tokens })
+        let models = Models::new().await?;
+        Ok(Self { settings, models, server: Default::default(), endpoint, tokens })
     }
 
     async fn server(&self) -> Result<Arc<Server>> {
@@ -259,20 +362,21 @@ impl Codex {
         self.tokens.lock().unwrap().insert(turn.token.clone());
         let _grant = Grant(self.tokens.clone(), turn.token.clone());
         let mut server = self.server().await?;
+        let setup = (turn.tools.clone(), turn.server.clone());
         let outdated = turn
             .thread
             .as_ref()
-            .is_some_and(|thread| server.loaded.lock().unwrap().get(thread).is_some_and(|tools| *tools != turn.tools));
+            .is_some_and(|thread| server.loaded.lock().unwrap().get(thread).is_some_and(|known| *known != setup));
         if outdated {
-            // Codex fixes the tools of a chat when it loads it. Other turns keep the old process until they end.
-            *self.server.lock().await = None;
+            // Codex fixes tools and model server of a chat when it loads it.
+            self.renew().await;
             server = self.server().await?;
         }
         // Without a login Codex would repeat its request for a long time.
-        let state = server.request("account/read", json!({})).await?;
-        if state["account"].is_null() && state["requiresOpenaiAuth"] == true {
+        if turn.server.is_none() && account(&server.request("account/read", json!({})).await?) == Account::LoggedOut {
             // Only a new process knows of a login made meanwhile.
-            *self.server.lock().await = None;
+            self.renew().await;
+            send.send(AgentEvent::Account { agent: turn.agent, account: Account::LoggedOut });
             bail!(crate::no_login(turn.agent));
         }
         // A chat keeps using the connection it knows under an id, so every turn needs a new one.
@@ -293,7 +397,14 @@ impl Codex {
             // The hub asks the user itself.
             let hub = json!({"url": address, "http_headers": {"Authorization": format!("Bearer {key}")},
                 "tool_timeout_sec": TOOL_TIMEOUT.as_secs(), "default_tools_approval_mode": "approve"});
-            start["config"] = json!({"mcp_servers": {"hub": hub}});
+            start["config"]["mcp_servers"] = json!({"hub": hub});
+        }
+        if let Some(own) = &turn.server {
+            start["modelProvider"] = json!(OWN);
+            start["config"]["model_providers"] = json!({OWN: provider(own, &self.models.open(own))});
+            if let Some(context) = own.context {
+                start["config"]["model_context_window"] = json!(context);
+            }
         }
         if let Some(model) = &turn.model {
             start["model"] = json!(model);
@@ -313,7 +424,7 @@ impl Codex {
                 answer["thread"]["id"].as_str().context("Codex gave no chat id")?.to_owned()
             }
         };
-        server.loaded.lock().unwrap().insert(thread.clone(), turn.tools.clone());
+        server.loaded.lock().unwrap().insert(thread.clone(), setup);
         send.send(AgentEvent::Thread { id: thread.clone() });
 
         let (tx, mut messages) = mpsc::unbounded_channel();
@@ -326,7 +437,7 @@ impl Codex {
         let answer = server.request("turn/start", input).await?;
         running.turn = answer["turn"]["id"].as_str().map(Into::into);
 
-        let mut usage = Usage::default();
+        let (mut usage, turn_server) = (Usage::default(), &turn.server);
         while let Some(message) = messages.recv().await {
             if let Some(event) = event(&message) {
                 send.send(event);
@@ -346,7 +457,9 @@ impl Codex {
                         let status = turn["status"].as_str().unwrap_or("failed");
                         bail!("{}", turn["error"]["message"].as_str().unwrap_or(status));
                     }
-                    if let Ok(answer) = server.request("account/rateLimits/read", Value::Null).await {
+                    if turn_server.is_none()
+                        && let Ok(answer) = server.request("account/rateLimits/read", Value::Null).await
+                    {
                         send.send(AgentEvent::Limits { limits: limits(&answer) });
                     }
                     send.send(AgentEvent::Done { usage });

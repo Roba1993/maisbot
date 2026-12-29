@@ -112,7 +112,7 @@ fn plain(code: &str) -> String {
     code.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect()
 }
 
-fn denied(text: &str) -> ApiError {
+pub fn denied(text: &str) -> ApiError {
     ApiError(StatusCode::FORBIDDEN, text.into())
 }
 
@@ -288,7 +288,7 @@ impl Hub {
         while self.db.has_key(key).unwrap_or(false) && changed.changed().await.is_ok() {}
     }
 
-    fn proven(&self, who: &Caller) -> Result<(), ApiError> {
+    pub fn proven(&self, who: &Caller) -> Result<(), ApiError> {
         let fresh = who.kind == AccessKind::Browser && self.db.proven(&who.key, PROOF_LIFE)?;
         if fresh { Ok(()) } else { Err(denied(PROOF_NEEDED)) }
     }

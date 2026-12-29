@@ -1,5 +1,6 @@
 //! The interface of robos, the same for app and browser.
 mod access;
+mod ais;
 mod app;
 mod browser;
 mod changes;

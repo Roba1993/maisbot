@@ -16,7 +16,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use robos_protocol::{Agent, AgentEvent, ExecInput, ExecOutput, Local, LocalHello, LocalReceiver, LocalSender, ToolSpec, Turn};
+use robos_protocol::{
+    Agent, AgentEvent, ExecInput, ExecOutput, Local, LocalHello, LocalReceiver, LocalSender, ModelServer, ToolResult, ToolSpec,
+    Turn,
+};
 use serde_bytes::ByteBuf;
 use serde_json::{Value, json};
 use tokio::{
@@ -146,6 +149,10 @@ async fn hub(listener: UnixListener, codex: PathBuf, seen: Shared) {
                         ToolSpec { name: "check".into(), description: "Check".into(), schema: r#"{"type":"object"}"#.into() };
                     tx.send(&vec![tool]).await
                 }
+                Some(LocalHello::CallTool { name, .. }) => {
+                    seen.lock().unwrap().vm.extend(format!("tool {name}").as_bytes());
+                    tx.send(&ToolResult { content: "[]".into(), failed: false }).await
+                }
                 Some(LocalHello::Exec { spec, .. }) if spec.argv[0] == "codex-exec-server" => {
                     exec_server(&codex, tx, rx, &seen).await
                 }
@@ -237,8 +244,8 @@ fn judge(agent: Agent, seen: &Seen, end: &AgentEvent, secret: &str, paths: &[Str
     Ok(())
 }
 
-/// One turn. Returns the models that the agent knows.
-async fn one(agent: Agent, model: Option<&str>, folder: &Path, programs: (PathBuf, PathBuf)) -> Result<Vec<String>> {
+/// One turn, with `own` through a model server of the user. Returns the models that the agent knows.
+async fn one(agent: Agent, model: Option<&str>, own: bool, folder: &Path, programs: (PathBuf, PathBuf)) -> Result<Vec<String>> {
     let secret = format!("secret-{:x}", rand::random::<u128>());
     let file = folder.join("secret.txt");
     let (work, codex_home, socket) = (folder.join("work"), folder.join("codex"), folder.join("hub.sock"));
@@ -266,6 +273,15 @@ async fn one(agent: Agent, model: Option<&str>, folder: &Path, programs: (PathBu
             ("apply_patch", json!(change)),
         ],
     };
+    let wishes = if own {
+        // Without a patch tool, but with the tools of the hub as plain functions.
+        let mut wishes = wishes;
+        wishes.retain(|(name, _)| *name != "apply_patch");
+        wishes.push(("mcp__hub__check", json!({})));
+        wishes
+    } else {
+        wishes
+    };
     let seen = Shared::new(Mutex::new(Seen { wishes, ..Default::default() }));
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -280,23 +296,32 @@ async fn one(agent: Agent, model: Option<&str>, folder: &Path, programs: (PathBu
     let provider = format!(
         "model_provider = \"check\"\n[model_providers.check]\nname = \"check\"\nbase_url = \"{address}/v1\"\nwire_api = \"responses\"\n"
     );
-    std::fs::write(codex_home.join("config.toml"), provider)?;
+    if !own {
+        std::fs::write(codex_home.join("config.toml"), provider)?;
+    }
+    let server = own.then(|| ModelServer {
+        name: "check".into(),
+        address: format!("{address}/v1"),
+        key: Some("check".into()),
+        context: Some(32_768),
+    });
 
     let env = vec![
         ("HOME", folder.display().to_string()),
-        ("CLAUDE_CONFIG_DIR", folder.join("claude").display().to_string()),
         ("ANTHROPIC_BASE_URL", address),
         // Not a key: the stand-in takes anything.
         ("ANTHROPIC_API_KEY", "check".into()),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
     ];
-    let settings = Settings { socket, work, codex_home, claude: programs.0, codex: programs.1, env };
+    let claude_home = folder.join("claude");
+    let settings = Settings { socket, work, codex_home, claude_home, claude: programs.0, codex: programs.1, env };
     let (codex, offers) = (Arc::new(Codex::new(settings.clone()).await?), Offers::new(&settings).await?);
     let turn = Turn {
         id: 1,
         session: "check".into(),
         token: "0123456789abcdef0123456789abcdef".into(),
         agent,
+        server,
         model: model.map(Into::into),
         thread: None,
         prompt: "check".into(),
@@ -313,7 +338,11 @@ async fn one(agent: Agent, model: Option<&str>, folder: &Path, programs: (PathBu
         }
     }
     // What Claude gets from the VM is made up, so there is nothing to compare.
-    let paths = if agent == Agent::Codex { vec![FROM_VM.into(), image, patch] } else { Vec::new() };
+    let paths = match agent {
+        Agent::Codex if own => vec![FROM_VM.into(), image, "tool check".into()],
+        Agent::Codex => vec![FROM_VM.into(), image, patch],
+        Agent::Claude => Vec::new(),
+    };
     judge(agent, &seen.lock().unwrap(), &end.context("the turn has no end")?, &secret, &paths)?;
     Ok(models)
 }
@@ -323,14 +352,15 @@ pub async fn check(claude: PathBuf, codex: PathBuf) -> Result<()> {
     let folder = PathBuf::from(format!("/tmp/robos-check-{:08x}", rand::random::<u32>()));
     std::fs::create_dir(&folder)?;
     let mut failed = false;
-    let mut waiting = vec![(Agent::Claude, None), (Agent::Codex, None)];
-    while let Some((agent, model)) = waiting.pop() {
-        let name = model.as_deref().unwrap_or("usual model");
+    let mut waiting =
+        vec![(Agent::Claude, None, false), (Agent::Codex, None, false), (Agent::Codex, Some("unknown:7b".into()), true)];
+    while let Some((agent, model, own)) = waiting.pop() {
+        let name = if own { "own model server" } else { model.as_deref().unwrap_or("usual model") };
         println!("{agent:?}, {name}");
         let place = folder.join(rand::random::<u32>().to_string());
         std::fs::create_dir(&place)?;
-        match one(agent, model.as_deref(), &place, (claude.clone(), codex.clone())).await {
-            Ok(models) if model.is_none() => waiting.extend(models.into_iter().map(|model| (agent, Some(model)))),
+        match one(agent, model.as_deref(), own, &place, (claude.clone(), codex.clone())).await {
+            Ok(models) if model.is_none() => waiting.extend(models.into_iter().map(|model| (agent, Some(model), false))),
             Ok(_) => {}
             Err(error) => {
                 println!("  FAILED: {error:#}");

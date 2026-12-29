@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use robos_protocol::{AccessKind, Agent, Call, Entry, NewProject, NewSession, Record, Reply, Role, TurnRequest};
+use robos_protocol::{AccessKind, Call, Entry, NewProject, NewSession, Record, Reply, Role, TurnRequest};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -30,7 +30,7 @@ pub fn tools() -> Vec<OwnTool> {
     let text = |hint: &str| json!({"type": "string", "description": hint});
     let number = |hint: &str| json!({"type": "integer", "description": hint});
     let session = || text("Id of the session");
-    let agent = json!({"type": "string", "enum": ["claude", "codex"]});
+    let agent = text("claude, codex or the id of another AI from the overview");
     let tool = |name, reads, description, required: &[&str], properties: Value| {
         let schema = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
         OwnTool { name, description, schema, reads }
@@ -102,7 +102,7 @@ fn part(text: &str, from: usize) -> String {
 
 fn line(record: &Record) -> String {
     let text = match &record.entry {
-        Entry::User { agent, text } => format!("user to {agent:?}: {text}"),
+        Entry::User { ai, text } => format!("user to {ai}: {text}"),
         Entry::Text { text } => format!("agent: {text}"),
         Entry::Tool { name, detail } => format!("used {name} {detail}"),
         Entry::Waiting { reason } => format!("waiting: {reason}"),
@@ -189,7 +189,9 @@ pub async fn call(
     let view = |id: &str| hub.may_session(who, id, Role::Viewer).map_err(|ApiError(_, reason)| anyhow!(reason));
     let reply = match name {
         "overview" => {
-            let mut all = client::overview(hub, who)?;
+            // Never with accounts and addresses, whoever asks.
+            let who = Caller { kind: AccessKind::Mcp, ..who.clone() };
+            let mut all = client::overview(hub, &who)?;
             all.projects.retain(|project| inside(Some(&project.id)).is_ok());
             all.sessions.retain(|session| inside(Some(&session.project)).is_ok());
             return Ok(serde_json::to_string(&all)?);
@@ -207,9 +209,9 @@ pub async fn call(
             if own == Some(&session) {
                 bail!("this is your own session");
             }
-            let agent: Agent = serde_json::from_value(args["agent"].clone()).context("agent must be claude or codex")?;
+            let ai = text(args, "agent")?;
             let model = args["model"].as_str().map(Into::into);
-            ask(Call::Send(TurnRequest { session, agent, model, prompt: text(args, "text")? })).await?
+            ask(Call::Send(TurnRequest { session, ai, model, prompt: text(args, "text")? })).await?
         }
         "read_history" => {
             let session = session()?;

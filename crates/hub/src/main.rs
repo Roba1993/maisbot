@@ -1,4 +1,5 @@
 //! The central server: connects clients, the agent bridge and runners.
+mod ais;
 mod auth;
 mod backup;
 mod client;
@@ -46,9 +47,9 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt, stream};
 use robos_protocol::{
-    AccessKind, Agent, AgentEvent, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec, FromBridge, FromRunner,
-    Limit, Local, LocalHello, NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo, ToBridge, ToRunner, TurnRequest,
-    TurnStarted, VERSION, decode, encode,
+    AccessKind, Account, Agent, AgentEvent, AiLogin, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec,
+    FromBridge, FromRunner, Limit, Local, LocalHello, NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo, ToBridge,
+    ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
 };
 use serde::Deserialize;
 use tokio::{
@@ -99,6 +100,8 @@ struct Hub {
 struct Reports {
     models: Vec<(Agent, Vec<String>)>,
     limits: Vec<Limit>,
+    accounts: HashMap<Agent, Account>,
+    logins: HashMap<Agent, AiLogin>,
 }
 
 #[derive(Default)]
@@ -147,9 +150,9 @@ fn check_name(name: &str) -> Result<(), ApiError> {
 }
 
 fn check_model(model: &str) -> Result<(), ApiError> {
-    let ok = model.len() <= 80
+    let ok = model.len() <= 200
         && model.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._[]".contains(&b));
+        && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._[]:/@+".contains(&b));
     if ok { Ok(()) } else { Err(bad_request("invalid model name")) }
 }
 
@@ -498,6 +501,21 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                                 reports.limits.sort_by_key(|limit| (limit.agent as u8, limit.minutes));
                             });
                         }
+                        Ok(Some(FromBridge { event: AgentEvent::Account { agent, account }, .. })) => {
+                            hub.reports.send_modify(|reports| {
+                                let old = reports.accounts.insert(agent, account.clone());
+                                if old.is_some_and(|old| old != account) {
+                                    // They belong to the account.
+                                    reports.limits.retain(|limit| limit.agent != agent);
+                                }
+                            });
+                        }
+                        Ok(Some(FromBridge { event: AgentEvent::Login { agent, login }, .. })) => {
+                            hub.reports.send_modify(|reports| match login {
+                                Some(login) => drop(reports.logins.insert(agent, login)),
+                                None => drop(reports.logins.remove(&agent)),
+                            });
+                        }
                         Ok(Some(FromBridge { turn, event })) => {
                             if let Some(turn) = hub.state.lock().unwrap().turns.get(&turn) {
                                 turn.send(event).ok();
@@ -518,6 +536,7 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
             if ours {
                 // Dropping the senders ends all turns in progress.
                 hub.state.lock().unwrap().turns.clear();
+                hub.reports.send_modify(|reports| (reports.accounts, reports.logins) = Default::default());
             }
             tracing::warn!("agent bridge disconnected");
             result
@@ -581,8 +600,7 @@ async fn turn(
     Json(request): Json<TurnRequest>,
 ) -> Result<Json<TurnStarted>, ApiError> {
     hub.may_session(&who, &request.session, Role::Editor)?;
-    request.model.as_deref().map_or(Ok(()), check_model)?;
-    let (turn, seq) = hub.db.queue_turn(&request.session, request.agent, request.model.as_deref(), &request.prompt)?;
+    let (turn, seq) = hub.queue(&request)?;
     turns::start(&hub, &request.session)?;
     Ok(Json(TurnStarted { turn, seq }))
 }
@@ -858,7 +876,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use robos_protocol::{API_VERSION, Agent, Call, ClientMessage, Login, ServerMessage};
+    use robos_protocol::{API_VERSION, Call, ClientMessage, Login, ServerMessage};
 
     use super::*;
 
@@ -942,7 +960,7 @@ mod tests {
         let project = hub.db.create_project(&hub.db.first_user().unwrap(), "p").unwrap();
         let id = hub.db.create_session(&project, "a", None, None).unwrap();
         let a = id.as_str();
-        hub.db.queue_turn(a, robos_protocol::Agent::Claude, None, "x").unwrap();
+        hub.db.queue_turn(a, ("claude", "Claude"), None, "x").unwrap();
         turns::start(&hub, a).unwrap();
         // No device is connected, so the turn waits visibly.
         let entries = async || hub.db.events(a, 0, 10).unwrap().into_iter().map(|r| r.entry).collect::<Vec<_>>();
@@ -976,7 +994,7 @@ mod tests {
         let session = hub.db.create_session(&project, "s", None, None).unwrap();
         for (id, call) in [
             Call::Follow { session: session.clone(), after: 0 },
-            Call::Send(TurnRequest { session: session.clone(), agent: Agent::Codex, model: None, prompt: "hi".into() }),
+            Call::Send(TurnRequest { session: session.clone(), ai: "codex".into(), model: None, prompt: "hi".into() }),
             Call::Stop { session: "unknown".into() },
         ]
         .into_iter()

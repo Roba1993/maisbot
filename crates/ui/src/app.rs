@@ -14,13 +14,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use robos_api::{
-    API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace, Internet,
+    API_VERSION, Ai, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace, Internet,
     LOGIN_NEEDED, Login, NewProject, NewSession, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo,
     TurnRequest,
 };
 
 use crate::{
     access::AccessView,
+    ais::{self, AisView},
     browser::{Browser, key_input},
     changes::{Changes, Range},
     chat::Chat,
@@ -29,7 +30,7 @@ use crate::{
     files::Files,
     folders::{Picker, Plan, last_name},
     look,
-    panels::{Kind, Panel, SPANS, since},
+    panels::{self, Kind, Panel, SPANS, since},
     platform::{self, Connection, Event, Settings},
     speech::Speech,
     text::Language,
@@ -64,20 +65,37 @@ const TABS: [(View, &str); 5] = [
 pub enum Pending {
     OpenProject,
     OpenSession,
-    Diff { session: String },
-    Files { session: String },
-    File { session: String, path: String },
+    Diff {
+        session: String,
+    },
+    Files {
+        session: String,
+    },
+    File {
+        session: String,
+        path: String,
+    },
     Preview,
     Folders,
-    Folder { path: String },
+    Folder {
+        path: String,
+    },
     FolderProject,
-    Apply { session: String },
-    Usage { span: usize },
+    Apply {
+        session: String,
+    },
+    Usage {
+        span: usize,
+    },
     Panel,
     Access,
     AccessChanged,
-    Pair { code: String },
+    Pair {
+        code: String,
+    },
     Connectors(Wanted),
+    /// With the call, to send it again after the passkey was used.
+    Ais(ais::Wanted, Box<Call>),
     Load,
     Nothing,
 }
@@ -101,6 +119,7 @@ pub struct Robos {
     pub state: State,
     pub access: AccessView,
     pub connectors: ConnectorsView,
+    pub ais: AisView,
     pub send: Option<UnboundedSender<String>>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -120,9 +139,10 @@ pub struct Robos {
     writing: bool,
     /// A diff is on its way, and whether the files changed again since.
     loading: Option<bool>,
-    agent: Agent,
-    /// The chosen model of each agent; without one the agent decides.
-    models: HashMap<Agent, String>,
+    /// Id of the chosen AI.
+    ai: Option<String>,
+    /// The chosen model of each AI.
+    models: HashMap<String, String>,
     /// The open view of each session.
     tabs: HashMap<String, View>,
     /// Whether a narrow window shows the side bar.
@@ -147,6 +167,7 @@ impl Robos {
         let name = cx.new(|cx| InputState::new(window, cx));
         let hub = cx.new(|cx| InputState::new(window, cx).default_value(settings.hub.clone()));
         let access = AccessView::new(window, cx);
+        let ais = AisView::new(window, cx);
         let message = cx.new(|cx| {
             let state = TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true);
             state.placeholder(language.get("message_hint"))
@@ -168,6 +189,11 @@ impl Robos {
                     this.submit_code(window, cx);
                 }
             }),
+            cx.subscribe_in(&ais.code, window, move |this, _, event, window, cx| {
+                if enter(event) {
+                    this.send_login_code(window, cx);
+                }
+            }),
         ];
         let look = cx.observe_window_appearance(window, |this, window, cx| look::apply(&this.settings.look, window, cx));
         let subscriptions = subscriptions.into_iter().chain([look]).collect();
@@ -175,6 +201,7 @@ impl Robos {
             state: State::LoggedOut(None),
             access,
             connectors: ConnectorsView::default(),
+            ais,
             changes: Changes::new(cx),
             files: Files::default(),
             browser: Browser::new(window, cx),
@@ -192,7 +219,7 @@ impl Robos {
             project: None,
             chat: None,
             loading: None,
-            agent: Agent::Claude,
+            ai: None,
             models: HashMap::new(),
             tabs: HashMap::new(),
             menu: true,
@@ -406,6 +433,7 @@ impl Robos {
                 }
                 (Some(Pending::Pair { code }), Ok(Reply::Pair(info))) => self.access.found = Some((code, info)),
                 (Some(Pending::Connectors(wanted)), result) => self.connectors_answer(wanted, result, window, cx),
+                (Some(Pending::Ais(wanted, call)), result) => self.ais_answer(wanted, *call, result, window, cx),
                 (Some(Pending::Panel), Ok(_)) => self.panel = None,
                 (Some(Pending::FolderProject), Ok(Reply::Created(id))) => {
                     self.picker = None;
@@ -545,17 +573,27 @@ impl Robos {
 
     pub fn ask(&mut self, prompt: String, cx: &mut Context<Self>) {
         let Some(chat) = &self.chat else { return };
+        let Some(ai) = self.chosen_ai() else { return };
         chat.scroll_to_end();
-        let request = TurnRequest {
-            session: chat.session.clone(),
-            agent: self.agent,
-            model: self.models.get(&self.agent).cloned(),
-            prompt,
-        };
+        let request = TurnRequest { session: chat.session.clone(), ai: ai.id.clone(), model: self.chosen_model(ai), prompt };
         self.error = None;
         self.show_tab(View::Chat);
         self.call(Call::Send(request), Pending::Nothing);
         cx.notify();
+    }
+
+    /// The AI that gets the next message: the chosen one, otherwise the first that can answer.
+    fn chosen_ai(&self) -> Option<&Ai> {
+        let mut ais = self.overview.ais.iter().filter(|ai| ai.enabled);
+        let chosen = ais.clone().find(|ai| Some(&ai.id) == self.ai.as_ref());
+        chosen.or_else(|| ais.clone().find(|ai| ai.is_ready())).or_else(|| ais.next())
+    }
+
+    /// Without a model the hub takes the standard one. Own servers may have none.
+    fn chosen_model(&self, ai: &Ai) -> Option<String> {
+        let mut shown = ai.models.iter().filter(|model| model.shown).map(|model| &model.name);
+        let chosen = self.models.get(&ai.id).filter(|name| shown.clone().any(|model| model == *name));
+        chosen.or_else(|| shown.next().filter(|_| ai.is_own() && ai.standard.is_none())).cloned()
     }
 
     pub fn overview(&self) -> &Overview {
@@ -751,13 +789,9 @@ impl Robos {
             format!("● {online}").into()
         };
         let dark = cx.theme().is_dark();
-        let panel = |id: &'static str, kind: Kind, cx: &mut Context<Self>| {
-            let open = self.panel.as_ref().is_some_and(|panel| panel.kind == kind);
-            let button = Button::new(id).xsmall().ghost().label(text(id)).selected(open);
-            button.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
-        };
-        let (settings, access) = (panel("settings", Kind::Settings, cx), panel("access", Kind::Access, cx));
-        let connectors = panel("connectors", Kind::Connectors, cx);
+        let open = self.panel.as_ref().is_some_and(|panel| panels::TABS.iter().any(|(kind, _)| *kind == panel.kind));
+        let settings = Button::new("settings").xsmall().ghost().label(text("settings")).selected(open);
+        let settings = settings.on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Settings, window, cx)));
         let look = Button::new("look").xsmall().ghost().icon(if dark { IconName::Sun } else { IconName::Moon });
         let look = look.tooltip(text("look_switch")).on_click(cx.listener(move |this, _, window, cx| {
             this.set_look(if dark { "light" } else { "dark" }, window, cx);
@@ -773,7 +807,7 @@ impl Robos {
             .border_t_1()
             .border_color(theme.border)
             .child(div().flex_1().min_w_0().truncate().px_1().text_xs().text_color(theme.muted_foreground).child(state))
-            .children([self.load_button(cx), connectors, access, settings, look])
+            .children([self.load_button(cx), settings, look])
     }
 
     pub fn browse_folders(&mut self, device: String, path: Option<String>, cx: &mut Context<Self>) {
@@ -811,7 +845,7 @@ impl Robos {
 
     pub fn open_panel(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         let (name, internet) = match &kind {
-            Kind::Settings | Kind::Access | Kind::Connectors | Kind::Load => (String::new(), Internet::All),
+            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load => (String::new(), Internet::All),
             Kind::Project(id) => {
                 let project = self.overview.projects.iter().find(|project| project.id == *id);
                 project.map(|project| (project.name.clone(), project.internet.clone())).unwrap_or_default()
@@ -830,6 +864,9 @@ impl Robos {
             (self.access.found, self.access.codes, self.access.key) = (None, None, None);
             self.call(Call::Access, Pending::Access);
         }
+        if kind == Kind::Ais {
+            self.ais.close();
+        }
         if kind == Kind::Connectors {
             self.open_connectors();
         }
@@ -843,7 +880,7 @@ impl Robos {
         let Some(panel) = &mut self.panel else { return };
         let name = panel.name.read(cx).value().trim().to_owned();
         let call = match panel.kind.clone() {
-            Kind::Settings | Kind::Access | Kind::Connectors | Kind::Load => return,
+            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load => return,
             Kind::Project(project) => {
                 let internet = match &panel.internet {
                     Internet::Only(_) => Internet::only(&panel.hosts.read(cx).value()),
@@ -869,7 +906,7 @@ impl Robos {
             return;
         }
         let call = match panel.kind.clone() {
-            Kind::Settings | Kind::Access | Kind::Connectors | Kind::Load => return,
+            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load => return,
             Kind::Project(project) => Call::DeleteProject { project },
             Kind::Session(session) => Call::DeleteSession { session },
         };
@@ -877,26 +914,33 @@ impl Robos {
         self.call(call, Pending::Panel);
     }
 
-    /// Lets the user choose a model of the current agent.
+    /// Lets the user choose a model of the current AI.
     fn model_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let agent = self.agent;
-        let (_, models) = self.overview.models.iter().find(|(known, _)| *known == agent)?;
-        let models = models.clone();
-        let chosen = self.models.get(&agent).cloned();
-        let standard = self.language.get("standard_model");
+        let ai = self.chosen_ai()?;
+        let models: Vec<_> = ai.models.iter().filter(|model| model.shown).map(|model| model.name.clone()).collect();
+        let (chosen, id) = (self.chosen_model(ai), ai.id.clone());
+        let standard = match &ai.standard {
+            Some(name) => SharedString::from(format!("{} ({name})", self.language.get("standard_model"))),
+            None => self.language.get("standard_model"),
+        };
+        // An own server cannot choose by itself.
+        let usual = !ai.is_own() || ai.standard.is_some();
+        if models.is_empty() && !usual {
+            return None;
+        }
         let label = chosen.clone().map_or(standard.clone(), SharedString::from);
         let robos = cx.entity().downgrade();
         let button = Button::new("model").small().ghost().label(label).dropdown_caret(true);
         Some(button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-            let all = std::iter::once(None).chain(models.iter().cloned().map(Some));
+            let all = std::iter::once(None).filter(|_| usual).chain(models.iter().cloned().map(Some));
             all.fold(menu, |menu, model| {
-                let robos = robos.clone();
+                let (robos, id) = (robos.clone(), id.clone());
                 let label = model.clone().map_or(standard.clone(), SharedString::from);
                 menu.item(PopupMenuItem::new(label).checked(model == chosen).on_click(move |_, _, cx| {
                     _ = robos.update(cx, |this, cx| {
                         match &model {
-                            Some(model) => this.models.insert(agent, model.clone()),
-                            None => this.models.remove(&agent),
+                            Some(model) => this.models.insert(id.clone(), model.clone()),
+                            None => this.models.remove(&id),
                         };
                         cx.notify();
                     });
@@ -1081,6 +1125,7 @@ impl Robos {
             _ if self.panel.is_some() => {
                 let render = |panel: &Panel| match panel.kind {
                     Kind::Access => self.render_access(panel.page(self.language, cx), cx).into_any_element(),
+                    Kind::Ais => self.render_ais(panel.page(self.language, cx), cx).into_any_element(),
                     Kind::Connectors => self.render_connectors(panel.page(self.language, cx), cx).into_any_element(),
                     Kind::Load => self.render_loads(panel.page(self.language, cx), cx).into_any_element(),
                     _ => panel.render(&self.overview, self.language, self.error.is_some(), &self.settings.look, cx),
@@ -1134,17 +1179,26 @@ impl Robos {
     fn render_chat(&self, cx: &mut Context<Self>) -> Div {
         let text = |key| self.language.get(key);
         let Some(chat) = &self.chat else {
-            return v_flex().size_full().items_center().justify_center().child(self.hint(text("pick_session"), cx));
+            // Somebody new needs an AI before anything else.
+            let ais = &self.overview.ais;
+            let none = self.overview.manages_ais && self.overview.agents && !ais.iter().any(Ai::is_ready);
+            let missing = none.then(|| self.render_missing_login(None, cx)).flatten();
+            let page = v_flex().size_full().p_4().gap_3().items_center().justify_center();
+            return page.child(self.hint(text("pick_session"), cx)).children(missing);
         };
         let info = self.current();
         let busy = info.is_some_and(|info| info.working || info.waiting > 0);
-        let agent = |id: &'static str, agent: Agent, cx: &mut Context<Self>| {
-            let button = Button::new(id).small().label(format!("{agent:?}")).selected(self.agent == agent);
+        let chosen = self.chosen_ai();
+        let ais = self.overview.ais.iter().filter(|ai| ai.enabled).enumerate().map(|(ix, ai)| {
+            let id = ai.id.clone();
+            let button = Button::new(("ai", ix)).small().label(ai.name.clone()).selected(chosen == Some(ai));
             button.on_click(cx.listener(move |this, _, _, cx| {
-                this.agent = agent;
+                this.ai = Some(id.clone());
                 cx.notify();
             }))
-        };
+        });
+        let ais: Vec<_> = ais.collect();
+        let missing = self.render_missing_login(chosen, cx);
         v_flex().size_full().min_w_0().child(chat.render(self.language, self.may_edit(), self.speech.reading(), cx)).when(
             self.may_edit(),
             |view| {
@@ -1157,11 +1211,12 @@ impl Robos {
                         .border_color(cx.theme().border)
                         .child(Textarea::new(&self.message).aria_label(text("message")).disabled(self.speech.is_hearing()))
                         .children(self.render_speech(cx))
+                        .children(missing)
                         .child(
                             h_flex()
                                 .gap_2()
-                                .child(agent("agent-claude", Agent::Claude, cx))
-                                .child(agent("agent-codex", Agent::Codex, cx))
+                                .flex_wrap()
+                                .children(ais)
                                 .children(self.model_button(cx))
                                 .child(div().flex_1())
                                 .when(busy, |row| {

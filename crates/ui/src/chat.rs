@@ -9,14 +9,14 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use robos_api::{Agent, Entry, Permission, Record};
+use robos_api::{Entry, Permission, Record};
 
 use crate::{app::Robos, panels::short, text::Language};
 
 #[derive(Clone)]
 enum Item {
     User {
-        agent: Agent,
+        ai: SharedString,
         text: Entity<TextViewState>,
     },
     Text {
@@ -78,7 +78,15 @@ impl Chat {
         let mut markdown = |text: &str| cx.new(|cx| TextViewState::markdown(text, cx));
         let line = |key, detail: String, bad| Item::Line { key, detail: detail.into(), bad };
         let item = match record.entry {
-            Entry::User { agent, text } => Item::User { agent, text: markdown(&text) },
+            Entry::User { ai, text } => {
+                // Older messages have the id of the AI instead of its name.
+                let ai = match ai.as_str() {
+                    "claude" => "Claude".into(),
+                    "codex" => "Codex".into(),
+                    _ => ai.into(),
+                };
+                Item::User { ai, text: markdown(&text) }
+            }
             Entry::Text { text } => Item::Text { seq: record.seq, text: markdown(&text), source: text.into() },
             Entry::Tool { name, detail } => {
                 let step = SharedString::from(format!("{name} {detail}"));
@@ -145,7 +153,7 @@ impl Chat {
             let row = div().w_full().px_4().py_1();
             let small = || div().text_sm().text_color(theme.muted_foreground);
             match &items[ix] {
-                Item::User { agent, text } => row
+                Item::User { ai, text } => row
                     .child(
                         v_flex()
                             .w_full()
@@ -155,7 +163,7 @@ impl Chat {
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.muted)
-                            .child(small().child(format!("→ {agent:?}")))
+                            .child(small().child(format!("→ {ai}")))
                             .child(TextView::new(text).selectable(true)),
                     )
                     .into_any_element(),

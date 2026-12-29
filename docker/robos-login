@@ -4,10 +4,10 @@ set -eu
 as_agents() {
   cd /data/agents
   exec setpriv --reuid=7002 --regid=7002 --clear-groups env -i PATH="$PATH" TERM="${TERM:-xterm}" LANG=C.UTF-8 \
-    HOME=/data/agents CODEX_HOME=/data/agents/codex "$@"
+    HOME=/data/agents CODEX_HOME=/data/agents/codex CLAUDE_CONFIG_DIR=/data/agents/claude "$@"
 }
 case "${1:-}" in
-  claude) as_agents claude auth login ;;
+  claude) as_agents sh -c 'mkdir -p "$CLAUDE_CONFIG_DIR" && exec claude auth login' ;;
   codex) as_agents sh -c 'mkdir -p "$CODEX_HOME" && exec codex login --device-auth' ;;
   *) echo "usage: robos-login claude | codex" >&2; exit 1 ;;
 esac

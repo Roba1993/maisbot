@@ -12,7 +12,9 @@ pub enum Agent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRequest {
     pub session: String,
-    pub agent: Agent,
+    /// Id or name of an `Ai`.
+    #[serde(alias = "agent")]
+    pub ai: String,
     pub model: Option<String>,
     pub prompt: String,
 }
@@ -43,11 +45,105 @@ pub struct Limit {
     pub resets: i64,
 }
 
-/// Tokens of one agent in one project.
+/// Whether somebody is logged in at the provider of an AI.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Account {
+    /// Not known yet, or there are no accounts.
+    #[default]
+    Unknown,
+    LoggedOut,
+    LoggedIn {
+        /// Usually the mail address; empty if the account has no name.
+        name: String,
+        plan: String,
+    },
+}
+
+/// How to log in at the provider of an AI.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoginWay {
+    Subscription,
+    /// The provider's page for developers, paid by use. Only for Claude.
+    Console,
+    /// An API key, paid by use. Only for Codex.
+    Key(String),
+}
+
+impl std::fmt::Debug for LoginWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Subscription => "Subscription",
+            Self::Console => "Console",
+            Self::Key(_) => "Key",
+        })
+    }
+}
+
+/// A login that has started. The agent's own program does it; this is what it says.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiLogin {
+    pub text: String,
+    /// Page of the provider that the user has to open.
+    pub link: Option<String>,
+    /// To be typed in on that page.
+    pub code: Option<String>,
+    /// Whether the program waits for a code from that page.
+    pub input: bool,
+    /// It has ended without a login.
+    pub failed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Model {
+    pub name: String,
+    /// Whether it is offered for messages.
+    pub shown: bool,
+    /// Added by the user instead of reported by the agent.
+    pub added: bool,
+}
+
+/// Ids of the AIs that every hub has.
+pub const CLAUDE: &str = "claude";
+pub const CODEX: &str = "codex";
+
+/// An AI that can work in sessions: Claude Code, Codex, or a model server of the user that Codex works with.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ai {
+    /// Empty for a new one.
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// Where the server's OpenAI interface is, only for own servers.
+    pub address: Option<String>,
+    /// Whether the hub has a key for that server. The key itself never leaves the hub.
+    pub secret: bool,
+    /// How many tokens the models of that server can keep in mind.
+    pub context: Option<u32>,
+    pub models: Vec<Model>,
+    /// Used for messages without a model; without one the agent decides.
+    pub standard: Option<String>,
+    pub account: Account,
+    pub login: Option<AiLogin>,
+}
+
+impl Ai {
+    /// Whether it was added by the user.
+    pub fn is_own(&self) -> bool {
+        self.id != CLAUDE && self.id != CODEX
+    }
+
+    /// Whether messages to it can be answered, as far as the hub knows.
+    pub fn is_ready(&self) -> bool {
+        self.enabled && self.account != Account::LoggedOut
+    }
+}
+
+/// Tokens of one AI in one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageRow {
     pub project: String,
-    pub agent: Agent,
+    /// Name of the AI.
+    pub ai: String,
     pub turns: u64,
     pub usage: Usage,
 }
@@ -58,7 +154,9 @@ pub struct UsageRow {
 pub enum Entry {
     /// The user's message, stored before anything else happens.
     User {
-        agent: Agent,
+        /// Name of the AI.
+        #[serde(alias = "agent")]
+        ai: String,
         text: String,
     },
     /// The turn cannot start yet.
@@ -448,12 +546,14 @@ pub struct Overview {
     pub agents: bool,
     /// How many agents may work at the same time.
     pub max_agents: usize,
-    pub models: Vec<(Agent, Vec<String>)>,
+    pub ais: Vec<Ai>,
+    /// Whether the user may change the AIs.
+    pub manages_ais: bool,
     pub limits: Vec<Limit>,
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 6;
+pub const API_VERSION: u32 = 7;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -612,6 +712,35 @@ pub enum Call {
     AwaitLogin {
         id: String,
     },
+    /// Stores settings of an AI. `secret` replaces the stored key; an empty text removes it.
+    SaveAi {
+        ai: Ai,
+        secret: Option<String>,
+    },
+    DeleteAi {
+        id: String,
+    },
+    /// Asks an own server for its models. Like `SaveAi`, but nothing is stored.
+    FindModels {
+        ai: Ai,
+        secret: Option<String>,
+    },
+    /// Starts a login at the provider of an AI; `Ai::login` shows how it goes on.
+    LogInAi {
+        id: String,
+        way: LoginWay,
+    },
+    /// Passes a code on to the program that logs in.
+    LoginInput {
+        id: String,
+        text: String,
+    },
+    CancelLogin {
+        id: String,
+    },
+    LogOutAi {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,6 +877,7 @@ pub enum Reply {
     PluginLog(Vec<LogLine>),
     Connectors(Vec<Connector>),
     Link(String),
+    Models(Vec<String>),
     Tools(Vec<ToolInfo>),
     /// Port of the hub and path that open the preview.
     Preview {

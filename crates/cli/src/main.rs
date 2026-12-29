@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use robos_pair::{Login, pair};
 use robos_protocol::{
-    AccessKind, Agent, Call, Created, Entry, ExecRequest, ExecResult, ExecSpec, FolderPlace, FolderPlan, NewProject, NewSession,
+    AccessKind, Call, Created, Entry, ExecRequest, ExecResult, ExecSpec, FolderPlace, FolderPlan, NewProject, NewSession,
     PairRequest, ProjectInfo, Record, Reply, SessionInfo, TurnRequest, TurnStarted, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -24,7 +24,7 @@ robos project <name> [<device> <folder>]              create a project, if wante
 robos folders <device> [folder]                       list folders that the device allows
 robos scan <device> <folder>                          show what a project from this folder would copy
 robos new <project> <session> [device]                create a session, if wanted on a certain device
-robos turn <session> claude|codex [--model M] <text>  give the agent a task and watch it
+robos turn <session> <AI> [--model M] <text>          give claude, codex or another AI a task and watch it
 robos log <session> [--follow]                        show the stored history
 robos stop <session>                                  stop the current and all waiting tasks
 robos diff <session>                                  show all changes since the start
@@ -136,7 +136,7 @@ fn show(result: ExecResult) -> Result<()> {
 
 fn print(record: &Record) {
     match &record.entry {
-        Entry::User { agent, text } => println!("[{}] to {agent:?}: {text}\n", record.seq),
+        Entry::User { ai, text } => println!("[{}] to {ai}: {text}\n", record.seq),
         Entry::Text { text } => println!("{text}\n"),
         Entry::Tool { name, detail } => println!("  > {name} {detail}"),
         Entry::Waiting { reason } => println!("[waiting] {reason}"),
@@ -178,12 +178,7 @@ fn follow(hub: &Hub, session: &str, mut after: i64, done: impl Fn(&Record) -> bo
     }
 }
 
-fn turn(hub: &Hub, session: &str, agent: &str, rest: &[String]) -> Result<()> {
-    let agent = match agent {
-        "claude" => Agent::Claude,
-        "codex" => Agent::Codex,
-        _ => bail!("the agent is claude or codex"),
-    };
+fn turn(hub: &Hub, session: &str, ai: &str, rest: &[String]) -> Result<()> {
     let (model, words) = match rest {
         [flag, model, words @ ..] if flag == "--model" => (Some(model.clone()), words),
         words => (None, words),
@@ -191,7 +186,7 @@ fn turn(hub: &Hub, session: &str, agent: &str, rest: &[String]) -> Result<()> {
     if words.is_empty() {
         bail!("the task is missing");
     }
-    let request = TurnRequest { session: session.into(), agent, model, prompt: words.join(" ") };
+    let request = TurnRequest { session: session.into(), ai: ai.into(), model, prompt: words.join(" ") };
     let answer = hub.send("/api/turn", Some(("application/json", serde_json::to_vec(&request)?)))?;
     let started: TurnStarted = serde_json::from_reader(answer)?;
     let end = follow(hub, session, started.seq, |record| record.turn == Some(started.turn) && record.entry.is_end())?;
@@ -274,7 +269,7 @@ fn main() -> Result<()> {
         ["stop", session] => {
             hub.send(&format!("/api/stop/{}", hub.session(session)?), Some(("application/json", Vec::new()))).map(drop)
         }
-        ["turn", session, agent, ..] => turn(&hub, &hub.session(session)?, agent, &args[3..]),
+        ["turn", session, ai, ..] => turn(&hub, &hub.session(session)?, ai, &args[3..]),
         ["diff", session] => {
             std::io::copy(&mut hub.send(&format!("/api/diff/{}", hub.session(session)?), None)?, &mut std::io::stdout())?;
             Ok(())

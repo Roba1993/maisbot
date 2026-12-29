@@ -448,7 +448,7 @@ pub fn task_ended(hub: &Arc<Hub>, turn: &TurnRow, end: &Entry) {
             let plugins = hub.db.connectors_for(&turn.session)?;
             let (title, project) = hub.db.names_of(&turn.session)?;
             let event = json!({
-                "session": turn.session, "title": title, "project": project, "agent": turn.agent, "task": turn.prompt,
+                "session": turn.session, "title": title, "project": project, "agent": turn.ai, "task": turn.prompt,
                 "state": state, "error": error, "answer": hub.db.last_answer(turn.id)?,
             });
             let plugins = plugins.iter().filter(|stored| matches!(stored.connector.target, ConnectorTarget::Plugin(_)));
@@ -598,8 +598,7 @@ fn on_time() -> Any | Error { ret robos::log("time"); }
         let session = session.rsplit(' ').next().unwrap();
         hub.db.set_connector(&stored(&who.user, EXAMPLE)).unwrap();
         let clock = tokio::spawn(clock(hub.clone(), Duration::from_millis(5)));
-        let turn =
-            TurnRow { id: 1, session: session.into(), agent: robos_protocol::Agent::Codex, model: None, prompt: "x".into() };
+        let turn = TurnRow { id: 1, session: session.into(), ai: "codex".into(), model: None, prompt: "x".into() };
         task_ended(&hub, &turn, &Entry::Stopped);
         for _ in 0..200 {
             if hub.plugins.lines("p").len() > 1 {

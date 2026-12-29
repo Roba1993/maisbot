@@ -88,10 +88,10 @@ impl Drop for Access<'_> {
 }
 
 /// The project's own rules, from the file for this agent or else from the one for the other.
-async fn rules(hub: &Hub, turn: &TurnRow) -> Result<Option<String>> {
+async fn rules(hub: &Hub, turn: &TurnRow, agent: Agent) -> Result<Option<String>> {
     let Some(live) = hub.db.live(&turn.session)? else { return Ok(None) };
     let place = hub.place(&turn.session)?;
-    let names = match turn.agent {
+    let names = match agent {
         Agent::Claude => ["CLAUDE.md", "AGENTS.md"],
         Agent::Codex => ["AGENTS.md", "CLAUDE.md"],
     };
@@ -106,6 +106,7 @@ async fn rules(hub: &Hub, turn: &TurnRow) -> Result<Option<String>> {
 }
 
 async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
+    let (agent, server) = hub.agent_of(turn)?;
     let record = |entry: Entry| hub.db.append(&turn.session, Some(turn.id), &entry);
     if let Some(reason) = hub.missing_device(&turn.session)? {
         record(Entry::Waiting { reason })?;
@@ -145,14 +146,15 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         id: turn.id,
         session: turn.session.clone(),
         token,
-        agent: turn.agent,
+        agent,
+        server,
         model: turn.model.clone(),
-        thread: hub.db.thread(&turn.session, turn.agent)?,
+        thread: hub.db.thread(&turn.session, &turn.ai)?,
         prompt: turn.prompt.clone(),
-        rules: rules(hub, turn).await?,
+        rules: rules(hub, turn, agent).await?,
         tools,
     };
-    if bridge.send(ToBridge::Turn(message)).is_err() {
+    if bridge.send(ToBridge::Turn(Box::new(message))).is_err() {
         return Ok(Entry::Interrupted);
     }
     let follow = hub.follow_files(&link, &turn.session);
@@ -164,11 +166,11 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         };
         let Some(event) = event else { break };
         match event {
-            AgentEvent::Thread { id } => hub.db.set_thread(&turn.session, turn.agent, Some(&id))?,
-            AgentEvent::ThreadLost => hub.db.set_thread(&turn.session, turn.agent, None)?,
+            AgentEvent::Thread { id } => hub.db.set_thread(&turn.session, &turn.ai, Some(&id))?,
+            AgentEvent::ThreadLost => hub.db.set_thread(&turn.session, &turn.ai, None)?,
             AgentEvent::Text { text } => drop(record(Entry::Text { text })?),
             AgentEvent::Tool { name, detail } => drop(record(Entry::Tool { name, detail })?),
-            AgentEvent::Limits { .. } | AgentEvent::Models { .. } => {}
+            AgentEvent::Limits { .. } | AgentEvent::Models { .. } | AgentEvent::Account { .. } | AgentEvent::Login { .. } => {}
             AgentEvent::Done { usage } => return Ok(Entry::Done { usage }),
             AgentEvent::Failed { error } => return Ok(Entry::Failed { error }),
         }

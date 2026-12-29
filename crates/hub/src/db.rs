@@ -7,13 +7,14 @@ use std::{
 
 use anyhow::{Result, bail};
 use robos_protocol::{
-    Access, AccessKind, Agent, Connector, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, PasskeyInfo, ProjectInfo, Record,
-    Role, SessionInfo, Usage, UsageRow,
+    Access, AccessKind, CLAUDE, CODEX, Connector, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, PasskeyInfo, ProjectInfo,
+    Record, Role, SessionInfo, Usage, UsageRow,
 };
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use tokio::sync::watch;
 
 use crate::{
+    ais::StoredAi,
     auth::{BROWSER_LIFE, Caller},
     connectors::Stored,
 };
@@ -204,8 +205,17 @@ const HOSTS: &str = "ALTER TABLE projects ADD COLUMN hosts TEXT;";
 /// What a login at an MCP server gave.
 const LOGINS: &str = "ALTER TABLE connectors ADD COLUMN login TEXT;";
 
+/// Settings of AIs, as JSON, and keys of the user's own model servers.
+const AIS: &str = "
+CREATE TABLE ais (
+    id TEXT PRIMARY KEY,
+    info TEXT NOT NULL,
+    secret TEXT
+) STRICT;
+";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 5] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS];
+const UPDATES: [&str; 6] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS];
 
 pub struct Db {
     connection: Mutex<Connection>,
@@ -219,7 +229,8 @@ pub struct Db {
 pub struct TurnRow {
     pub id: i64,
     pub session: String,
-    pub agent: Agent,
+    /// Id of the AI.
+    pub ai: String,
     pub model: Option<String>,
     pub prompt: String,
 }
@@ -236,11 +247,10 @@ fn internet(open: bool, hosts: Option<String>) -> Internet {
 fn end_turns(tx: &rusqlite::Connection, filter: &str, values: &[&dyn rusqlite::ToSql]) -> Result<Vec<TurnRow>> {
     let sql = format!("UPDATE turns SET state = 'ended' WHERE {filter} RETURNING id, session, agent, model, prompt");
     let mut statement = tx.prepare(&sql)?;
-    let rows =
-        statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get(3)?, row.get(4)?)))?;
+    let rows = statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
     rows.map(|row| {
-        let (id, session, name, model, prompt) = row?;
-        Ok(TurnRow { id, session, agent: agent(&name)?, model, prompt })
+        let (id, session, ai, model, prompt) = row?;
+        Ok(TurnRow { id, session, ai, model, prompt })
     })
     .collect()
 }
@@ -252,21 +262,6 @@ pub struct Snapshot {
     pub commit: String,
     pub head: String,
     pub branch: String,
-}
-
-fn agent_name(agent: Agent) -> &'static str {
-    match agent {
-        Agent::Claude => "claude",
-        Agent::Codex => "codex",
-    }
-}
-
-fn agent(name: &str) -> Result<Agent> {
-    Ok(match name {
-        "claude" => Agent::Claude,
-        "codex" => Agent::Codex,
-        _ => bail!("unknown agent in the database"),
-    })
 }
 
 fn kind_name(kind: AccessKind) -> &'static str {
@@ -404,14 +399,15 @@ impl Db {
     }
 
     /// Stores the message and queues its turn. Returns the turn and the number of the message.
-    pub fn queue_turn(&self, session: &str, agent: Agent, model: Option<&str>, prompt: &str) -> Result<(i64, i64)> {
+    /// `ai` is the id and the name.
+    pub fn queue_turn(&self, session: &str, ai: (&str, &str), model: Option<&str>, prompt: &str) -> Result<(i64, i64)> {
         self.write(|tx| {
             tx.execute(
                 "INSERT INTO turns (session, agent, model, prompt, state) VALUES (?1, ?2, ?3, ?4, 'queued')",
-                params![session, agent_name(agent), model, prompt],
+                params![session, ai.0, model, prompt],
             )?;
             let turn = tx.last_insert_rowid();
-            Ok((turn, append(tx, session, Some(turn), &Entry::User { agent, text: prompt.into() })?))
+            Ok((turn, append(tx, session, Some(turn), &Entry::User { ai: ai.1.into(), text: prompt.into() })?))
         })
     }
 
@@ -425,16 +421,16 @@ impl Db {
                     [session],
                     |row| {
                         let state: String = row.get(4)?;
-                        Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get(3)?, state))
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, state))
                     },
                 )
                 .optional()?;
-            let Some((id, name, model, prompt, state)) = row else { return Ok(None) };
+            let Some((id, ai, model, prompt, state)) = row else { return Ok(None) };
             if state == "running" {
                 return Ok(None);
             }
             tx.execute("UPDATE turns SET state = 'running' WHERE id = ?1", [id])?;
-            Ok(Some(TurnRow { id, session: session.into(), agent: agent(&name)?, model, prompt }))
+            Ok(Some(TurnRow { id, session: session.into(), ai, model, prompt }))
         })
     }
 
@@ -926,6 +922,44 @@ impl Db {
         })
     }
 
+    fn read_ais(&self, filter: &str, values: &[&dyn ToSql]) -> Result<Vec<StoredAi>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare(&format!("SELECT id, info, secret FROM ais {filter} ORDER BY rowid"))?;
+            let mut rows = statement.query(values)?;
+            let mut found = Vec::new();
+            while let Some(row) = rows.next()? {
+                let settings = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                found.push(StoredAi { id: row.get(0)?, settings, secret: row.get(2)? });
+            }
+            Ok(found)
+        })
+    }
+
+    /// Those that somebody has changed or added.
+    pub fn ais(&self) -> Result<Vec<StoredAi>> {
+        self.read_ais("", &[])
+    }
+
+    pub fn ai(&self, id: &str) -> Result<Option<StoredAi>> {
+        Ok(self.read_ais("WHERE id = ?1", &[&id])?.pop())
+    }
+
+    pub fn set_ai(&self, ai: &StoredAi) -> Result<()> {
+        let info = serde_json::to_string(&ai.settings)?;
+        self.write(|tx| {
+            let sql = "INSERT INTO ais VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET info = ?2, secret = ?3";
+            tx.execute(sql, params![ai.id, info, ai.secret])?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_ai(&self, id: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM ais WHERE id = ?1", [id])?;
+            Ok(())
+        })
+    }
+
     pub fn delete_connector(&self, user: &str, id: &str) -> Result<bool> {
         self.write(|tx| Ok(tx.execute("DELETE FROM connectors WHERE id = ?1 AND user = ?2", [id, user])? == 1))
     }
@@ -1003,19 +1037,24 @@ impl Db {
     pub fn usage(&self, user: &str, since: i64) -> Result<Vec<UsageRow>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT s.project, t.agent, count(*), sum(e.entry ->> '$.usage.input'), sum(e.entry ->> '$.usage.output')
+                "SELECT s.project, coalesce(a.info ->> 'name', ''), t.agent, count(*), sum(e.entry ->> '$.usage.input'), sum(e.entry ->> '$.usage.output')
                  FROM events e JOIN turns t ON t.id = e.turn JOIN sessions s ON s.id = e.session
-                 JOIN members m ON m.project = s.project
+                 JOIN members m ON m.project = s.project LEFT JOIN ais a ON a.id = t.agent
                  WHERE m.user = ?1 AND e.at >= ?2 AND e.entry ->> 'type' = 'done'
-                 GROUP BY s.project, t.agent ORDER BY 4 DESC",
+                 GROUP BY s.project, t.agent ORDER BY 5 DESC",
             )?;
             let mut rows = statement.query(params![user, since])?;
             let mut all = Vec::new();
             while let Some(row) = rows.next()? {
                 let count = |ix| row.get::<_, i64>(ix).map(i64::unsigned_abs);
-                let usage = Usage { input: count(3)?, output: count(4)? };
-                let agent = agent(&row.get::<_, String>(1)?)?;
-                all.push(UsageRow { project: row.get(0)?, agent, turns: count(2)?, usage });
+                let usage = Usage { input: count(4)?, output: count(5)? };
+                let (name, id): (String, String) = (row.get(1)?, row.get(2)?);
+                let ai = match id.as_str() {
+                    CLAUDE => "Claude".into(),
+                    CODEX => "Codex".into(),
+                    _ => name,
+                };
+                all.push(UsageRow { project: row.get(0)?, ai, turns: count(3)?, usage });
             }
             Ok(all)
         })
@@ -1071,18 +1110,18 @@ impl Db {
         })
     }
 
-    pub fn thread(&self, session: &str, agent: Agent) -> Result<Option<String>> {
+    pub fn thread(&self, session: &str, ai: &str) -> Result<Option<String>> {
         self.read(|connection| {
             let mut statement = connection.prepare_cached("SELECT thread FROM threads WHERE session = ?1 AND agent = ?2")?;
-            Ok(statement.query_row([session, agent_name(agent)], |row| row.get(0)).optional()?)
+            Ok(statement.query_row([session, ai], |row| row.get(0)).optional()?)
         })
     }
 
-    pub fn set_thread(&self, session: &str, agent: Agent, thread: Option<&str>) -> Result<()> {
+    pub fn set_thread(&self, session: &str, ai: &str, thread: Option<&str>) -> Result<()> {
         self.write(|tx| {
-            tx.execute("DELETE FROM threads WHERE session = ?1 AND agent = ?2", [session, agent_name(agent)])?;
+            tx.execute("DELETE FROM threads WHERE session = ?1 AND agent = ?2", [session, ai])?;
             if let Some(thread) = thread {
-                tx.execute("INSERT INTO threads VALUES (?1, ?2, ?3)", [session, agent_name(agent), thread])?;
+                tx.execute("INSERT INTO threads VALUES (?1, ?2, ?3)", [session, ai, thread])?;
             }
             Ok(())
         })
@@ -1236,13 +1275,13 @@ mod tests {
     #[test]
     fn turns_run_one_after_the_other() {
         let (db, ..) = fill(Db::memory(), &["a"]);
-        let (first, _) = db.queue_turn("a", Agent::Claude, None, "one").unwrap();
-        let (second, _) = db.queue_turn("a", Agent::Codex, Some("m"), "two").unwrap();
+        let (first, _) = db.queue_turn("a", ("claude", "Claude"), None, "one").unwrap();
+        let (second, _) = db.queue_turn("a", ("codex", "Codex"), Some("m"), "two").unwrap();
         assert_eq!(db.start_next("a").unwrap().unwrap().id, first);
         assert!(db.start_next("a").unwrap().is_none());
         db.end_turn("a", first, &Entry::Done { usage: Usage::default() }).unwrap();
         let next = db.start_next("a").unwrap().unwrap();
-        assert_eq!((next.id, next.agent, next.model.as_deref()), (second, Agent::Codex, Some("m")));
+        assert_eq!((next.id, next.ai.as_str(), next.model.as_deref()), (second, "codex", Some("m")));
     }
 
     #[test]
@@ -1253,17 +1292,17 @@ mod tests {
         let answer = Entry::Text { text: "done with ünicode".into() };
         let (turn, seq) = {
             let (db, ..) = fill(Db::open(&path).unwrap(), &["a"]);
-            let ids = db.queue_turn("a", Agent::Claude, None, "one").unwrap();
+            let ids = db.queue_turn("a", ("claude", "Claude"), None, "one").unwrap();
             db.start_next("a").unwrap();
             db.append("a", Some(ids.0), &answer).unwrap();
-            db.queue_turn("a", Agent::Claude, None, "two").unwrap();
+            db.queue_turn("a", ("claude", "Claude"), None, "two").unwrap();
             ids
         };
         let db = Db::open(&path).unwrap();
         let (cut, waiting) = db.recover().unwrap();
         assert_eq!((cut.len(), waiting), (1, vec!["a".to_owned()]));
         let entries: Vec<_> = db.events("a", seq, 10).unwrap().into_iter().map(|r| r.entry).collect();
-        assert_eq!(entries, [answer, Entry::User { agent: Agent::Claude, text: "two".into() }, Entry::Interrupted]);
+        assert_eq!(entries, [answer, Entry::User { ai: "Claude".into(), text: "two".into() }, Entry::Interrupted]);
         assert_eq!(db.start_next("a").unwrap().unwrap().prompt, "two");
         // A late end of the old turn changes nothing.
         db.end_turn("a", turn, &Entry::Stopped).unwrap();
@@ -1274,9 +1313,9 @@ mod tests {
     #[test]
     fn stopping_ends_waiting_turns_only() {
         let (db, user, _) = fill(Db::memory(), &["a"]);
-        db.queue_turn("a", Agent::Claude, None, "one").unwrap();
+        db.queue_turn("a", ("claude", "Claude"), None, "one").unwrap();
         db.start_next("a").unwrap();
-        db.queue_turn("a", Agent::Claude, None, "two").unwrap();
+        db.queue_turn("a", ("claude", "Claude"), None, "two").unwrap();
         assert_eq!(db.stop_waiting("a").unwrap().len(), 1);
         let info = &db.sessions(&user).unwrap()[0];
         assert_eq!((info.waiting, info.working, info.turns), (0, true, 2));
@@ -1321,7 +1360,7 @@ mod tests {
         db.see_device("d", &user, "alpha").unwrap();
         let project = db.create_project(&user, "p").unwrap();
         let session = db.create_session(&project, "s", Some("d"), None).unwrap();
-        let (turn, _) = db.queue_turn(&session, Agent::Codex, None, "hi").unwrap();
+        let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi").unwrap();
         db.start_next(&session).unwrap();
         db.add_snapshot(&session, Some(turn), &Snapshot::default(), 1).unwrap();
         db.end_turn(&session, turn, &Entry::Done { usage: Usage { input: 5, output: 2 } }).unwrap();

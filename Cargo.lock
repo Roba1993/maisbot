@@ -8260,6 +8260,7 @@ dependencies = [
  "axum",
  "futures-util",
  "rand 0.9.5",
+ "reqwest 0.13.5",
  "robos-protocol",
  "serde",
  "serde_bytes",

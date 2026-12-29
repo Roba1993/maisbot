@@ -18,12 +18,17 @@ pub const SPANS: [i64; 2] = [7, 30];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     Settings,
+    Ais,
     Access,
     Connectors,
     Load,
     Project(String),
     Session(String),
 }
+
+/// The parts of the settings, with their names.
+pub const TABS: [(Kind, &str); 4] =
+    [(Kind::Settings, "general"), (Kind::Ais, "ais"), (Kind::Connectors, "connectors"), (Kind::Access, "access")];
 
 pub struct Panel {
     pub kind: Kind,
@@ -71,13 +76,18 @@ impl Panel {
     pub fn page(&self, language: Language, cx: &mut Context<Robos>) -> Stateful<Div> {
         let text = |key| language.get(key);
         let title = match self.kind {
-            Kind::Settings => text("settings"),
-            Kind::Access => text("access"),
-            Kind::Connectors => text("connectors"),
+            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors => text("settings"),
             Kind::Load => text("load"),
             Kind::Project(_) => text("project"),
             Kind::Session(_) => text("session"),
         };
+        let tabs = TABS.iter().any(|(kind, _)| *kind == self.kind).then(|| {
+            let tabs = TABS.into_iter().map(|(kind, name)| {
+                let button = Button::new(name).small().ghost().selected(kind == self.kind).label(text(name));
+                button.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
+            });
+            h_flex().gap_1().flex_wrap().children(tabs.collect::<Vec<_>>())
+        });
         let close = Button::new("panel-close").small().ghost().label(text("close"));
         let head = h_flex().w_full().gap_2().child(div().flex_1().text_lg().child(title)).child(close.on_click(cx.listener(
             |this, _, _, cx| {
@@ -85,7 +95,7 @@ impl Panel {
                 cx.notify();
             },
         )));
-        v_flex().id("panel").size_full().p_4().gap_4().items_start().overflow_y_scroll().child(head)
+        v_flex().id("panel").size_full().p_4().gap_4().items_start().overflow_y_scroll().child(head).children(tabs)
     }
 
     pub fn render(
@@ -100,7 +110,7 @@ impl Panel {
         let page = self.page(language, cx);
         match &self.kind {
             Kind::Settings => self.render_settings(page, overview, language, look, cx).into_any_element(),
-            Kind::Access | Kind::Connectors | Kind::Load => page.into_any_element(),
+            Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load => page.into_any_element(),
             Kind::Project(id) => {
                 let Some(project) = overview.projects.iter().find(|project| project.id == *id) else {
                     return page.into_any_element();
@@ -191,7 +201,7 @@ impl Panel {
     ) -> Stateful<Div> {
         let text = |key| language.get(key);
         let theme = cx.theme();
-        let (muted, track, fill, warn) = (theme.muted_foreground, theme.muted, theme.primary, theme.danger);
+        let muted = theme.muted_foreground;
         let hint = |text: SharedString| div().text_sm().text_color(muted).child(text);
         let section = |title: &'static str| v_flex().w_full().max_w(px(640.)).gap_2().child(div().child(text(title)));
         let devices = overview.devices.iter().map(|device| {
@@ -201,32 +211,6 @@ impl Panel {
             };
             h_flex().gap_2().child(div().child(device.name.clone())).child(hint(state.into()))
         });
-        let limits = overview.limits.iter().map(|limit| {
-            let left = (limit.resets - platform::now()) / 60_000;
-            let window = length(limit.minutes as i64);
-            let resets =
-                if left > 0 { format!("{} {}", text("resets_in"), length(left)) } else { text("resets_now").to_string() };
-            let part = f32::from(limit.percent.min(100)) / 100.;
-            let color = if limit.percent >= 90 { warn } else { fill };
-            v_flex()
-                .w_full()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().child(format!("{:?} · {window}", limit.agent)))
-                        .child(hint(format!("{} % · {resets}", limit.percent).into())),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(6.))
-                        .rounded_full()
-                        .bg(track)
-                        .child(div().h_full().rounded_full().bg(color).w(relative(part))),
-                )
-        });
-        let limits: Vec<_> = limits.collect();
         let usage = SPANS.iter().zip(&self.usage).map(|(days, rows)| {
             let title = hint(format!("{} {days} {}", text("last_days"), text("days")).into());
             let Some(rows) = rows else { return v_flex().child(title) };
@@ -256,7 +240,8 @@ impl Panel {
                 .children(rows.iter().map(|row| {
                     let project = overview.projects.iter().find(|project| project.id == row.project);
                     let name = project.map_or("?", |project| &project.name);
-                    line(format!("{name} · {:?}", row.agent), row.turns, row.usage)
+                    let ai = if row.ai.is_empty() { text("deleted_ai") } else { row.ai.clone().into() };
+                    line(format!("{name} · {ai}"), row.turns, row.usage)
                 }))
                 .child(line(text("total").to_string(), turns, sum))
         });
@@ -284,11 +269,6 @@ impl Panel {
                 .children(devices)
                 .when(overview.devices.is_empty(), |list| list.child(hint(text("no_device"))))
                 .child(hint(format!("{} {}", overview.max_agents, text("agents_at_once")).into())),
-        )
-        .child(
-            section("subscriptions")
-                .children(limits)
-                .when(overview.limits.is_empty(), |list| list.child(hint(text("no_limits")))),
         )
         .child(section("usage").child(hint(text("usage_hint"))).children(usage))
     }

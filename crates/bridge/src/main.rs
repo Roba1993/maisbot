@@ -3,6 +3,8 @@ mod check;
 mod claude;
 mod codex;
 mod exec;
+mod login;
+mod models;
 mod offers;
 mod tools;
 
@@ -12,6 +14,7 @@ use anyhow::{Context, Result};
 use robos_protocol::{Agent, AgentEvent, FromBridge, Local, LocalHello, ToBridge, Turn, VERSION};
 use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
 
+use login::Logins;
 use offers::Offers;
 
 /// Names that Claude Code resolves to the newest model of each kind.
@@ -26,6 +29,7 @@ pub struct Settings {
     /// Empty folder in which the agents run.
     work: PathBuf,
     codex_home: PathBuf,
+    claude_home: PathBuf,
     claude: PathBuf,
     codex: PathBuf,
     /// Further variables for the agents, only for the check.
@@ -59,8 +63,7 @@ fn is_thread_lost(error: &str) -> bool {
 }
 
 fn no_login(agent: Agent) -> String {
-    let name = format!("{agent:?}");
-    format!("{name} is not logged in on the server; run there: docker compose exec robos robos-login {}", name.to_lowercase())
+    format!("{agent:?} is not logged in; log in under Settings, AIs")
 }
 
 /// First line, at most 160 characters.
@@ -94,19 +97,9 @@ async fn serve(settings: &Settings, codex: &Arc<codex::Codex>, offers: &Offers) 
     let claude = CLAUDE_MODELS.map(Into::into).to_vec();
     to.send(FromBridge { turn: 0, event: AgentEvent::Models { agent: Agent::Claude, models: claude } }).ok();
     let mut running = HashMap::new();
-    // Dropping the set at the end stops all turns.
+    // Dropping these at the end stops all turns and logins.
     let mut tasks = JoinSet::new();
-    tasks.spawn({
-        let (codex, to) = (codex.clone(), to.clone());
-        async move {
-            match codex.models().await {
-                Ok(models) => {
-                    to.send(FromBridge { turn: 0, event: AgentEvent::Models { agent: Agent::Codex, models } }).ok();
-                }
-                Err(error) => tracing::warn!("models of Codex: {error:#}"),
-            }
-        }
-    });
+    let mut logins = Logins::new(settings.clone(), codex.clone(), to.clone());
     loop {
         tokio::select! {
             Some(message) = outgoing.recv() => tx.send(&message).await?,
@@ -114,7 +107,7 @@ async fn serve(settings: &Settings, codex: &Arc<codex::Codex>, offers: &Offers) 
             message = rx.next::<ToBridge>() => match message?.context("the hub closed the connection")? {
                 ToBridge::Turn(turn) => {
                     let (id, events) = (turn.id, Events { turn: turn.id, to: to.clone() });
-                    running.insert(id, tasks.spawn(run(settings.clone(), codex.clone(), offers.clone(), turn, events)));
+                    running.insert(id, tasks.spawn(run(settings.clone(), codex.clone(), offers.clone(), *turn, events)));
                     running.retain(|_, task| !task.is_finished());
                 }
                 ToBridge::Cancel { turn } => {
@@ -122,6 +115,10 @@ async fn serve(settings: &Settings, codex: &Arc<codex::Codex>, offers: &Offers) 
                         task.abort();
                     }
                 }
+                ToBridge::LogIn { agent, way } => logins.start(agent, way),
+                ToBridge::LoginInput { agent, text } => logins.input(agent, text),
+                ToBridge::CancelLogin { agent } => logins.cancel(agent),
+                ToBridge::LogOut { agent } => logins.log_out(agent),
             }
         }
     }
@@ -151,6 +148,7 @@ async fn main() -> Result<()> {
         socket: env::var_os("ROBOS_SOCKET").context("set ROBOS_SOCKET to the hub's local socket")?.into(),
         work: home.join("work"),
         codex_home: home.join("codex"),
+        claude_home: home.join("claude"),
         claude,
         codex,
         env: Vec::new(),

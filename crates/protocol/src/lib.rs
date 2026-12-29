@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -171,6 +171,21 @@ pub enum VmError {
     Other(String),
 }
 
+/// A model server of the user, for turns of Codex.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ModelServer {
+    pub name: String,
+    pub address: String,
+    pub key: Option<String>,
+    pub context: Option<u32>,
+}
+
+impl std::fmt::Debug for ModelServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
 /// One message for an agent. `token` opens commands in this session's VM only, until the turn ends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
@@ -178,6 +193,8 @@ pub struct Turn {
     pub session: String,
     pub token: String,
     pub agent: Agent,
+    /// Instead of the provider of the agent.
+    pub server: Option<ModelServer>,
     pub model: Option<String>,
     /// The agent's own chat id from an earlier turn.
     pub thread: Option<String>,
@@ -230,6 +247,16 @@ pub enum AgentEvent {
         agent: Agent,
         models: Vec<String>,
     },
+    /// Who is logged in at the provider. Belongs to no turn.
+    Account {
+        agent: Agent,
+        account: Account,
+    },
+    /// How a login goes on; nothing if there is none. Belongs to no turn.
+    Login {
+        agent: Agent,
+        login: Option<AiLogin>,
+    },
     Failed {
         error: String,
     },
@@ -276,8 +303,12 @@ pub enum LocalHello {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToBridge {
-    Turn(Turn),
+    Turn(Box<Turn>),
     Cancel { turn: i64 },
+    LogIn { agent: Agent, way: LoginWay },
+    LoginInput { agent: Agent, text: String },
+    CancelLogin { agent: Agent },
+    LogOut { agent: Agent },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

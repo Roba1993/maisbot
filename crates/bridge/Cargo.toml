@@ -13,6 +13,7 @@ anyhow.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 rand.workspace = true
+reqwest.workspace = true
 robos-protocol.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true

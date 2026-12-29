@@ -17,6 +17,9 @@ services:
       ROBOS_MAX_AGENTS: ${ROBOS_MAX_AGENTS:-8}
       ROBOS_PREVIEW_PORT: ${ROBOS_PREVIEW_PORT:-8471}
       ROBOS_VOICE_URL: ${ROBOS_VOICE_URL-https://blob.exolynk.com/voice}
+    # For model servers on the same computer.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - data:/data
     # Only what the start program needs to create the folders and to switch users.

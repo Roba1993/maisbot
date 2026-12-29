@@ -2,7 +2,7 @@
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{Agent, AgentEvent, Limit, REPO_DIR, Turn, Usage};
+use robos_protocol::{Account, Agent, AgentEvent, Limit, REPO_DIR, Turn, Usage};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -77,6 +77,16 @@ fn events(message: &Value) -> Vec<AgentEvent> {
     }
 }
 
+/// Claude Code with its own folder, so that it never shares the login of somebody who also uses it on this machine.
+pub fn command(settings: &Settings) -> Command {
+    let mut command = Command::new(&settings.claude);
+    command
+        .env("CLAUDE_CONFIG_DIR", &settings.claude_home)
+        .env("DISABLE_AUTOUPDATER", "1")
+        .envs(settings.env.iter().map(|(name, value)| (name, value)));
+    command
+}
+
 pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)>, send: &Events) -> Result<()> {
     let mut mcp = json!({"mcpServers": {"vm": {
         "command": std::env::current_exe()?, "args": ["tools"],
@@ -94,7 +104,7 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
          for the files in them; read these before you change files there."
     )];
     hint.extend(turn.rules.clone());
-    let mut command = Command::new(&settings.claude);
+    let mut command = command(settings);
     command
         .args(["-p", "--tools", "", "--allowedTools", "mcp__vm,mcp__hub", "--setting-sources", "", "--strict-mcp-config"])
         .args(["--mcp-config", &mcp.to_string(), "--append-system-prompt", &hint.join("\n\n")])
@@ -102,8 +112,6 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
         .env("ROBOS_SOCKET", &settings.socket)
         .env("ROBOS_EXEC_TOKEN", &turn.token)
         .env("ROBOS_OFFERS_KEY", offered.map_or("", |(_, key)| key))
-        .envs(settings.env.iter().map(|(name, value)| (name, value)))
-        .env("DISABLE_AUTOUPDATER", "1")
         // A tool of the hub may wait for the user's permission.
         .env("MCP_TOOL_TIMEOUT", TOOL_TIMEOUT.as_millis().to_string())
         .env("ENABLE_TOOL_SEARCH", "false")
@@ -148,7 +156,10 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
         for event in events(&message) {
             let last = matches!(event, AgentEvent::Done { .. } | AgentEvent::Failed { .. });
             match event {
-                AgentEvent::Failed { error } if is_no_login(&error) => send.fail(crate::no_login(turn.agent)),
+                AgentEvent::Failed { error } if is_no_login(&error) => {
+                    send.send(AgentEvent::Account { agent: turn.agent, account: Account::LoggedOut });
+                    send.fail(crate::no_login(turn.agent));
+                }
                 AgentEvent::Failed { error } => send.fail(error),
                 event => send.send(event),
             }

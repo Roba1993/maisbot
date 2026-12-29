@@ -180,7 +180,7 @@ impl Robos {
     }
 
     /// Calls that let somebody in need the passkey right before them.
-    fn call_with_passkey(&mut self, call: Call, pending: Pending, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn call_with_passkey(&mut self, call: Call, pending: Pending, window: &mut Window, cx: &mut Context<Self>) {
         self.page("login", Vec::new(), window, cx, |this, _, _, _| this.call(call, pending));
     }
 

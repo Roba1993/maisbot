@@ -50,17 +50,25 @@ If all passkeys and recovery codes are lost, this shows a new code:
 docker compose exec robos robos-reset-login
 ```
 
-Sign in to the agents you want to use:
+### AIs
 
-```bash
-docker compose exec robos robos-login claude
-```
+Sign in to the AIs under *Settings, AIs*. This also shows their limits, and there you choose which models the chat
+offers.
 
-```bash
-docker compose exec robos robos-login codex
-```
+- **Claude:** robos starts the login of the unchanged Claude Code on the server and shows what it says. Open the page,
+  sign in and paste the code. A Claude subscription and the Anthropic Console, which is paid by use, both work.
+- **Codex:** with ChatGPT and a code that you enter on their page, or with an API key.
+- **Your own:** any server with an OpenAI interface that has `/v1/responses`, for example Ollama, LM Studio or
+  llama.cpp. Codex does the work, so its tools also run in the VM.
 
-The volume `data` holds the history, the logins of the agents and the keys of tools. Treat copies of it as secret.
+Only the owner of the server can change AIs, and logins and keys need the passkey again. If a model server runs on the
+same computer as the container, its address is `http://host.docker.internal:11434` instead of `localhost`, and it must
+listen on more than `localhost` itself. Give it a context of at least 32768 tokens; for Ollama this is
+`OLLAMA_CONTEXT_LENGTH=32768`. Small models often fail at using tools.
+
+The same logins without the interface: `docker compose exec robos robos-login claude`, or `codex`.
+
+The volume `data` holds the history, the logins of the AIs and the keys of tools and model servers. Treat copies of it as secret.
 
 | Variable of the container | Meaning | Default |
 |---|---|---|
@@ -71,7 +79,7 @@ The volume `data` holds the history, the logins of the agents and the keys of to
 | `ROBOS_PREVIEW_PORT` | Port under which browsers reach 8471, for previews of web pages in the VMs | 8471 |
 | `ROBOS_VOICE_URL` | Folder with the voice models; empty turns the voice off | `https://blob.exolynk.com/voice` |
 
-A backup contains history, files, passkeys, connected devices, plugins and the keys of tools, but not the logins of the agents. It can run at any time:
+A backup contains history, files, passkeys, connected devices, plugins and the keys of tools and model servers, but not the logins of Claude and Codex. It can run at any time:
 
 ```bash
 docker compose exec -T robos robos-backup > robos.tar
@@ -88,7 +96,7 @@ docker compose run --rm -T robos sh -c 'mkdir -p /data/hub && tar -x -C /data/hu
 Needs [microsandbox](https://github.com/superradcompany/microsandbox) and Rust. So far tested on macOS
 with Apple silicon.
 
-Install the runner and connect it once. It shows a code; enter it in the browser under Access:
+Install the runner and connect it once. It shows a code; enter it in the browser under *Settings, Access*:
 
 ```bash
 cargo install --path crates/runner
@@ -211,7 +219,7 @@ Examples are in [plugins](plugins): a message when a task ends, and a session fo
 
 ### robos as a tool for other programs
 
-Other programs can use the hub as an MCP server at `/mcp`. Create a key for each under Access and send it as
+Other programs can use the hub as an MCP server at `/mcp`. Create a key for each under *Settings, Access* and send it as
 `Authorization: Bearer`. It works in your name, but only for these tools: `overview`, `create_project`,
 `create_session`, `send_message`, `read_history`, `read_changes` and `stop`.
 
