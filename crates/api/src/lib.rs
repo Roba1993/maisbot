@@ -229,7 +229,7 @@ pub enum Role {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Network {
     pub internet: Internet,
-    /// Whether they also reach the private network of their device, and with it the device itself.
+    /// Whether they also reach the private network of their device. The device itself stays out of reach.
     #[serde(default)]
     pub local: bool,
 }

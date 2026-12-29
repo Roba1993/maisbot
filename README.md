@@ -150,6 +150,9 @@ servers with others can be used to get around such a list, so it lowers the risk
 Under Load the interface shows what each device and each running VM uses: processor, memory, disk and network, with
 the last 10 minutes. The bar at the bottom shows the VM of the open session.
 
+You can change the AI or the model in the middle of a session. With your next message the other AI gets what it missed:
+messages, answers and which tools were used, at most about 10,000 tokens of the newest. This also goes to its provider.
+
 Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Hooks, skills and MCP servers from a project never
 run on the server.
 

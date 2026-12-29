@@ -248,6 +248,7 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 **Stand Meilenstein 6 (2026-12-28):** Grenzen, Warteschlange, Verbrauch, Projektregeln, Einstellungen, Löschen und Sicherung sind da. Es fehlt der Praxistest über eine Woche.
 
 - Höchstens 8 KIs gleichzeitig (`ROBOS_MAX_AGENTS`), weitere Aufgaben warten sichtbar. Sind alle VM-Plätze belegt, macht die am längsten ungenutzte VM Platz.
+- Wechselt die KI in einer Session, bekommt die neue mit der nächsten Nachricht den Teil des Verlaufs, den sie verpasst hat, höchstens etwa 10.000 Tokens. Das gilt auch beim Zurückwechseln und nach einem verlorenen Chat.
 - Beide KIs befolgen `CLAUDE.md` oder `AGENTS.md`. robos liest die Datei zu Beginn jeder Aufgabe aus der Kopie im Hub.
 - Je Projekt lässt sich das Internet sperren. Geprüft: Die KI arbeitet weiter, die VM erreicht nichts mehr. Alternativ sind nur bestimmte Seiten erlaubt, zum Beispiel `github.com *.npmjs.org`. Name und Adresse einer Verbindung müssen beide zu einer erlaubten Seite gehören. Zahlen-Adressen lassen sich nicht eintragen, damit das lokale Netz immer gesperrt bleibt.
 

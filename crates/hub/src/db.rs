@@ -220,8 +220,15 @@ ALTER TABLE projects ADD COLUMN local INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE projects ADD COLUMN machine INTEGER NOT NULL DEFAULT 1;
 ";
 
+/// The last turn that the agent's own chat contains.
+const SEEN: &str = "
+ALTER TABLE threads ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
+UPDATE threads SET seen = coalesce((
+    SELECT max(id) FROM turns WHERE session = threads.session AND agent = threads.agent AND state = 'ended'), 0);
+";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 7] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES];
+const UPDATES: [&str; 8] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES, SEEN];
 
 pub struct Db {
     connection: Mutex<Connection>,
@@ -1133,11 +1140,37 @@ impl Db {
 
     pub fn set_thread(&self, session: &str, ai: &str, thread: Option<&str>) -> Result<()> {
         self.write(|tx| {
-            tx.execute("DELETE FROM threads WHERE session = ?1 AND agent = ?2", [session, ai])?;
-            if let Some(thread) = thread {
-                tx.execute("INSERT INTO threads VALUES (?1, ?2, ?3)", [session, ai, thread])?;
-            }
+            match thread {
+                Some(thread) => tx.execute(
+                    "INSERT INTO threads (session, agent, thread) VALUES (?1, ?2, ?3)
+                     ON CONFLICT DO UPDATE SET thread = excluded.thread",
+                    [session, ai, thread],
+                )?,
+                None => tx.execute("DELETE FROM threads WHERE session = ?1 AND agent = ?2", [session, ai])?,
+            };
             Ok(())
+        })
+    }
+
+    /// Remembers that the agent's own chat contains everything up to this turn.
+    pub fn set_seen(&self, turn: &TurnRow) -> Result<()> {
+        self.write(|tx| {
+            let values = params![turn.session, turn.ai, turn.id];
+            tx.execute("UPDATE threads SET seen = ?3 WHERE session = ?1 AND agent = ?2", values)?;
+            Ok(())
+        })
+    }
+
+    /// What happened in the session before this turn that the agent's own chat does not contain.
+    pub fn missed(&self, turn: &TurnRow) -> Result<Vec<Entry>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT entry FROM events WHERE session = ?1 AND turn < ?3
+                     AND turn > coalesce((SELECT seen FROM threads WHERE session = ?1 AND agent = ?2), 0)
+                 ORDER BY turn, seq",
+            )?;
+            let rows = statement.query_map(params![turn.session, turn.ai, turn.id], |row| row.get::<_, String>(0))?;
+            rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
         })
     }
 
@@ -1304,6 +1337,38 @@ mod tests {
         db.end_turn("a", first, &Entry::Done { usage: Usage::default() }).unwrap();
         let next = db.start_next("a").unwrap().unwrap();
         assert_eq!((next.id, next.ai.as_str(), next.model.as_deref()), (second, "codex", Some("m")));
+    }
+
+    #[test]
+    fn an_ai_gets_only_what_it_missed() {
+        let (db, ..) = fill(Db::memory(), &["a", "b"]);
+        // Runs a turn and returns the messages and answers that its AI missed.
+        let run = |ai: &str, prompt: &str, answers: bool| {
+            db.queue_turn("a", (ai, ai), None, prompt).unwrap();
+            let turn = db.start_next("a").unwrap().unwrap();
+            let missed = db.missed(&turn).unwrap().into_iter().filter_map(|entry| match entry {
+                Entry::User { text, .. } | Entry::Text { text } => Some(text),
+                _ => None,
+            });
+            let missed = missed.collect::<Vec<_>>().join(" ");
+            db.set_thread("a", ai, Some(ai)).unwrap();
+            if answers {
+                db.append("a", Some(turn.id), &Entry::Text { text: prompt.to_uppercase() }).unwrap();
+                db.set_seen(&turn).unwrap();
+            }
+            db.end_turn("a", turn.id, &Entry::Done { usage: Usage::default() }).unwrap();
+            missed
+        };
+        assert_eq!(run("claude", "one", true), "");
+        assert_eq!(run("claude", "two", true), "");
+        assert_eq!(run("codex", "three", false), "one ONE two TWO");
+        // It never answered, so nobody knows whether it got that.
+        assert_eq!(run("codex", "four", true), "one ONE two TWO three");
+        assert_eq!(run("codex", "five", true), "");
+        assert_eq!(run("claude", "six", true), "three four FOUR five FIVE");
+        // Its own chat is lost.
+        db.set_thread("a", "claude", None).unwrap();
+        assert!(run("claude", "seven", true).starts_with("one ONE two"));
     }
 
     #[test]

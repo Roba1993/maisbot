@@ -8,6 +8,7 @@ mod db;
 mod delete;
 mod files;
 mod folder;
+mod history;
 mod live;
 mod load;
 mod oauth;

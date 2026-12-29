@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use robos_protocol::{Agent, AgentEvent, Entry, ToBridge, Turn};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{Grant, Hub, connectors::Toolbox, db::TurnRow, plugins, random_code, runner_link::Link};
+use crate::{Grant, Hub, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link};
 
 /// A cancelled command gets 2 s to end; only then the files are final.
 const COMMANDS_END: Duration = Duration::from_secs(3);
@@ -156,7 +156,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         server,
         model: turn.model.clone(),
         thread: hub.db.thread(&turn.session, &turn.ai)?,
-        prompt: turn.prompt.clone(),
+        prompt: with_missed(hub.db.missed(turn)?, &turn.prompt),
         rules: rules(hub, turn, agent).await?,
         tools,
     };
@@ -170,12 +170,18 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         }
     };
     tokio::pin!(follow);
+    let mut answered = false;
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
             () = &mut follow => unreachable!("runs until it is dropped"),
         };
         let Some(event) = event else { break };
+        // Only an answer proves that the message arrived in the agent's chat.
+        if !answered && matches!(event, AgentEvent::Text { .. } | AgentEvent::Tool { .. } | AgentEvent::Done { .. }) {
+            answered = true;
+            hub.db.set_seen(turn)?;
+        }
         match event {
             AgentEvent::Thread { id } => hub.db.set_thread(&turn.session, &turn.ai, Some(&id))?,
             AgentEvent::ThreadLost => hub.db.set_thread(&turn.session, &turn.ai, None)?,
