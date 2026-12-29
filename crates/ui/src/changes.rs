@@ -9,7 +9,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 
-use crate::{app::Maisbot, text::Language};
+use crate::{
+    app::Maisbot,
+    look::{CODE, scaled},
+    text::Language,
+};
 
 /// Beyond this size colors would block the interface, because the browser computes them in the same thread.
 const COLORS_UP_TO: usize = 300_000;
@@ -171,6 +175,8 @@ impl Changes {
             }))
             .child(
                 Diff::new(&self.diff)
+                    // By itself it would make the size of code in the theme larger once more.
+                    .text_size(scaled(CODE))
                     .flex_1()
                     .w_full()
                     .soft_wrap(narrow)

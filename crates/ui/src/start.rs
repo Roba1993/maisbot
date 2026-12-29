@@ -12,6 +12,7 @@ use maisbot_api::{Call, NewSession, title_of};
 
 use crate::{
     app::{Maisbot, Pending},
+    look::scaled,
     panels::Kind,
 };
 
@@ -128,7 +129,7 @@ impl Maisbot {
         let Start::Session(id) = start else {
             let form = v_flex()
                 .w_full()
-                .max_w(px(680.))
+                .max_w(scaled(680.))
                 .gap_3()
                 .child(h_flex().justify_center().child(crate::logo::large(cx)))
                 .child(div().text_xl().text_center().child(text("chat_title")))
@@ -150,13 +151,13 @@ impl Maisbot {
         let input = Input::new(&self.name).aria_label(text("session_name"));
         let form = v_flex()
             .w_full()
-            .max_w(px(680.))
+            .max_w(scaled(680.))
             .gap_5()
             .items_start()
             .child(h_flex().w_full().gap_2().text_lg().child(text("new_session")).child(self.hint(name.into(), cx).truncate()))
             .child(
                 section("name")
-                    .child(div().w(px(320.)).max_w_full().child(input))
+                    .child(div().w(scaled(320.)).max_w_full().child(input))
                     .child(self.hint(text("session_name_hint"), cx)),
             )
             .children(device)

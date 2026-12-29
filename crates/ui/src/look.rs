@@ -1,11 +1,27 @@
 //! Colors of the interface, light and dark.
 use gpui_kit::{
-    App, Window, WindowAppearance,
+    App, Rems, Window, WindowAppearance,
     component::theme::{Theme, ThemeMode, ThemeRegistry},
+    px, rems,
 };
+
+use crate::platform::Settings;
 
 /// What the user has chosen; anything unknown follows the system.
 pub const LOOKS: [&str; 3] = ["system", "light", "dark"];
+
+/// Sizes of the text to choose from, in percent.
+pub const SIZES: [u16; 5] = [90, 100, 115, 130, 150];
+
+/// Height of normal text at 100 percent.
+const TEXT: f32 = 16.;
+/// The same for code.
+pub const CODE: f32 = 13.;
+
+/// A length that is `pixels` at 100 percent and grows with the text.
+pub fn scaled(pixels: f32) -> Rems {
+    rems(pixels / TEXT)
+}
 
 /// The colors of a terminal.
 pub struct Palette {
@@ -47,9 +63,9 @@ pub fn init(cx: &mut App) {
     });
 }
 
-/// Shows the chosen look. Called again when the system changes its own.
-pub fn apply(look: &str, window: &Window, cx: &mut App) {
-    let mode = match (look, window.appearance()) {
+/// Shows the chosen look and size. Called again when the system changes its own look.
+pub fn apply(settings: &Settings, window: &Window, cx: &mut App) {
+    let mode = match (settings.look.as_str(), window.appearance()) {
         ("dark", _) => ThemeMode::Dark,
         ("light", _) => ThemeMode::Light,
         (_, WindowAppearance::Dark | WindowAppearance::VibrantDark) => ThemeMode::Dark,
@@ -60,6 +76,8 @@ pub fn apply(look: &str, window: &Window, cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.font_family = "IBM Plex Sans".into();
         theme.mono_font_family = "JetBrains Mono".into();
+        let share = f32::from(settings.size()) / 100.;
+        (theme.font_size, theme.mono_font_size) = (px(TEXT * share), px(CODE * share));
     });
 }
 

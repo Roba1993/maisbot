@@ -7,12 +7,11 @@ use maisbot_api::ConsoleInput;
 
 use crate::{
     app::Maisbot,
-    look::{Palette, palette},
+    look::{CODE, Palette, palette, scaled},
     text::Language,
     typing::{TYPING, Typed, Typing},
 };
 
-const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 18.;
 const HISTORY: usize = 5000;
 
@@ -137,8 +136,9 @@ impl Console {
     fn cell(window: &Window, cx: &App) -> (Font, Size<Pixels>) {
         let font = font(cx.theme().mono_font_family.clone());
         let id = window.text_system().resolve_font(&font);
-        let width = window.text_system().advance(id, px(FONT_SIZE), 'm').map_or(px(8.), |size| size.width);
-        (font, size(width, px(LINE_HEIGHT)))
+        let width =
+            window.text_system().advance(id, scaled(CODE).to_pixels(window.rem_size()), 'm').map_or(px(8.), |size| size.width);
+        (font, size(width, scaled(LINE_HEIGHT).to_pixels(window.rem_size())))
     }
 
     /// The new size if it differs from the last one.
@@ -214,7 +214,8 @@ impl Console {
                 Typing::listen(&typing, bounds, window, cx);
                 for (row, (text, runs)) in lines.into_iter().enumerate() {
                     let at = bounds.origin + point(px(0.), cell.height * row as f32);
-                    let line = window.text_system().shape_line(text, px(FONT_SIZE), &runs, Some(cell.width));
+                    let line =
+                        window.text_system().shape_line(text, scaled(CODE).to_pixels(window.rem_size()), &runs, Some(cell.width));
                     line.paint_background(at, cell.height, TextAlign::Left, None, window, cx).ok();
                     line.paint(at, cell.height, TextAlign::Left, None, window, cx).ok();
                 }
@@ -247,9 +248,9 @@ impl Console {
                     cx.notify();
                 }),
             )
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                 let console = &mut this.console;
-                console.scrolled += f32::from(event.delta.pixel_delta(px(LINE_HEIGHT)).y) / LINE_HEIGHT;
+                console.scrolled += event.delta.pixel_delta(cell.height).y / cell.height;
                 let lines = console.scrolled.trunc();
                 console.scrolled -= lines;
                 let at = console.screen.screen().scrollback() as f32 + lines;

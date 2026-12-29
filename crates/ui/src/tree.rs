@@ -7,7 +7,7 @@ use gpui_kit::component::{
 use gpui_kit::{assets::IconName, prelude::*, *};
 use maisbot_api::{ProjectInfo, Role, SessionInfo};
 
-use crate::{app::Maisbot, panels::Kind, start::Start};
+use crate::{app::Maisbot, look::scaled, panels::Kind, start::Start};
 
 pub const ROW: f32 = 28.;
 
@@ -35,8 +35,8 @@ impl Row {
         let (active, hover) = (theme.sidebar_accent, theme.accent);
         h_flex()
             .w_full()
-            .h(px(ROW))
-            .pl(px(indent))
+            .h(scaled(ROW))
+            .pl(scaled(indent))
             .pr_1()
             .when(selected, |row| row.bg(active))
             .when(!selected, |row| row.hover(|row| row.bg(hover)))
@@ -97,7 +97,7 @@ impl Maisbot {
         let selected = self.panel.as_ref().is_some_and(|panel| panel.kind == Kind::Project(project.id.clone()))
             || self.starting() == Some(Start::Session(project.id.clone()));
         let row = Row { selected, ..Row::new(None, project.name.clone(), 24.) }.render(button, cx).children(new);
-        div().w_full().relative().child(row).child(div().absolute().left_1().top(px(4.)).child(fold))
+        div().w_full().relative().child(row).child(div().absolute().left_1().top(scaled(4.)).child(fold))
     }
 
     fn session_row(&self, ix: usize, info: &SessionInfo, indent: f32, cx: &mut Context<Self>) -> Div {

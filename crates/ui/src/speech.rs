@@ -14,7 +14,7 @@ use maisbot_voice::{
     client::{Ear, EarEvent, Place, Source, Voice, VoiceError, VoiceEvent},
 };
 
-use crate::{app::Maisbot, platform};
+use crate::{app::Maisbot, look::scaled, platform};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -348,7 +348,7 @@ impl Maisbot {
         let share = self.speech.loaded.map(|share| format!(" {:.0} %", share * 100.));
         let theme = cx.theme();
         let volume = self.speech.hearing.as_ref().filter(|hearing| hearing.stage == Stage::On).map(|hearing| {
-            let bar = div().w(px(64.)).h(px(4.)).rounded_full().bg(theme.border);
+            let bar = div().w(scaled(64.)).h(px(4.)).rounded_full().bg(theme.border);
             bar.child(div().h_full().rounded_full().bg(theme.primary).w(relative(hearing.volume.clamp(0., 1.))))
         });
         let text = format!("{}{}", self.language.get(key), share.unwrap_or_default());

@@ -17,6 +17,7 @@ use zune_jpeg::{
 
 use crate::{
     app::Maisbot,
+    look::scaled,
     text::Language,
     typing::{TYPING, Typed, Typing},
 };
@@ -257,9 +258,9 @@ impl Browser {
         });
         v_flex()
             .absolute()
-            .top(px(44.))
+            .top(scaled(44.))
             .right_2()
-            .w(px(320.))
+            .w(scaled(320.))
             .p_3()
             .gap_2()
             .items_start()

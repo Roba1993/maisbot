@@ -14,6 +14,7 @@ use maisbot_api::{Account, Agent, Ai, AiLogin, CLAUDE, CODEX, Call, Limit, Login
 
 use crate::{
     app::{Maisbot, Pending},
+    look::scaled,
     panels::{Kind, length},
     platform,
 };
@@ -270,7 +271,7 @@ impl Maisbot {
         page.child(
             v_flex()
                 .w_full()
-                .max_w(px(640.))
+                .max_w(scaled(640.))
                 .gap_3()
                 .child(self.hint(text(if manages { "ais_hint" } else { "ais_not_yours" }), cx))
                 .children(cards)
@@ -355,7 +356,7 @@ impl Maisbot {
             .w_full()
             .gap_1()
             .child(self.hint(format!("{} · {} % · {resets}", limit_line(limit), limit.percent).into(), cx))
-            .child(div().w_full().h(px(6.)).rounded_full().bg(theme.muted).child(bar))
+            .child(div().w_full().h(scaled(6.)).rounded_full().bg(theme.muted).child(bar))
     }
 
     /// The ways to log in at the provider of an AI.
@@ -523,7 +524,7 @@ impl Maisbot {
             .when(models.is_empty(), |list| list.child(self.hint(text("no_models"), cx)))
             .child(h_flex().gap_2().flex_wrap().children(models))
             .child(self.hint(text("models_hint"), cx))
-            .child(h_flex().w_full().gap_2().child(div().w(px(280.)).child(input)).child(add))
+            .child(h_flex().w_full().gap_2().child(div().w(scaled(280.)).child(input)).child(add))
             .child(self.hint(text("add_model"), cx));
 
         let chosen = ai.preferred().map(|model| model.name.clone());
@@ -568,7 +569,7 @@ impl Maisbot {
         page.child(
             v_flex()
                 .w_full()
-                .max_w(px(640.))
+                .max_w(scaled(640.))
                 .gap_4()
                 .children(title)
                 .children(fields)

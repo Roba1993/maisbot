@@ -12,6 +12,7 @@ use maisbot_api::{AskWhen, Call, Connector, ConnectorTarget, LogLine, Reply, Rol
 use crate::{
     access::ago,
     app::{Maisbot, Pending},
+    look::scaled,
 };
 
 const ASK: [(AskWhen, &str); 3] =
@@ -289,7 +290,7 @@ impl Maisbot {
         page.child(
             v_flex()
                 .w_full()
-                .max_w(px(640.))
+                .max_w(scaled(640.))
                 .gap_3()
                 .child(self.hint(text("connectors_hint"), cx))
                 .child(web)
@@ -324,7 +325,7 @@ impl Maisbot {
             ConnectorTarget::Plugin(_) => {}
         }
         fields.extend(edit.source.as_ref().map(|source| {
-            let editor = Editor::new(source).aria_label(text("source")).w_full().h(px(420.));
+            let editor = Editor::new(source).aria_label(text("source")).w_full().h(scaled(420.));
             v_flex()
                 .w_full()
                 .gap_1()
@@ -429,7 +430,7 @@ impl Maisbot {
         page.child(
             v_flex()
                 .w_full()
-                .max_w(px(width))
+                .max_w(scaled(width))
                 .gap_4()
                 .children(fields)
                 .children(rows)

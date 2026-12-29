@@ -13,6 +13,7 @@ use maisbot_api::{DeviceInfo, FileState, FolderInfo, FolderList, FolderPlace, Fo
 
 use crate::{
     app::Maisbot,
+    look::scaled,
     network::{Find, NetworkForm},
     text::Language,
 };
@@ -135,11 +136,11 @@ impl Picker {
         let name = Input::new(&self.name).aria_label(text("project_name"));
         let form = v_flex()
             .w_full()
-            .max_w(px(640.))
+            .max_w(scaled(640.))
             .gap_5()
             .items_start()
             .child(div().text_lg().child(text("new_project")))
-            .child(section("name").child(div().w(px(320.)).max_w_full().child(name)))
+            .child(section("name").child(div().w(scaled(320.)).max_w_full().child(name)))
             .child(
                 section("files")
                     .child(h_flex().gap_2().flex_wrap().children(files))
@@ -262,7 +263,7 @@ impl Plan {
                 FileState::Same => ("file_same", muted),
                 FileState::Conflict => ("file_conflict", red),
             };
-            let state = div().w(px(150.)).flex_none().text_sm().text_color(color).child(text(key));
+            let state = div().w(scaled(150.)).flex_none().text_sm().text_color(color).child(text(key));
             h_flex().gap_2().child(state).child(div().min_w_0().child(file.path.clone()))
         });
         let rows: Vec<_> = rows.collect();

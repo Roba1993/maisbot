@@ -11,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::{assets::IconName, prelude::*, *};
 use maisbot_api::{Entry, Permission, Record};
 
-use crate::{app::Maisbot, panels::short, text::Language};
+use crate::{app::Maisbot, look::scaled, panels::short, text::Language};
 
 #[derive(Clone)]
 enum Item {
@@ -128,6 +128,11 @@ impl Chat {
         }
     }
 
+    /// The list keeps the heights of its lines, which are wrong once the text has another size.
+    pub fn remeasure(&self) {
+        self.list.remeasure();
+    }
+
     pub fn scroll_to_end(&self) {
         self.list.scroll_to_end();
     }
@@ -234,7 +239,7 @@ impl Chat {
                             .child(
                                 div()
                                     .id(("ask-detail", ix))
-                                    .max_h(px(if state.is_none() { 240. } else { 48. }))
+                                    .max_h(scaled(if state.is_none() { 240. } else { 48. }))
                                     .overflow_y_scroll()
                                     .text_sm()
                                     .font_family(theme.mono_font_family.clone())

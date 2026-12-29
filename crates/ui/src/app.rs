@@ -31,7 +31,7 @@ use crate::{
     console::Console,
     files::Files,
     folders::{self, Picker, Plan, last_name},
-    look,
+    look::{self, scaled},
     panels::{self, Kind, Panel, SPANS, since},
     platform::{self, Connection, Event, Settings},
     speech::Speech,
@@ -40,8 +40,14 @@ use crate::{
     text::Language,
 };
 
-/// Below this width the side bar and the session take turns.
-const NARROW: f32 = 860.;
+/// Of the side bar; it grows with the text.
+const SIDEBAR: f32 = 240.;
+/// If less than this is left beside the side bar, it and the session take turns.
+const NARROW: f32 = 620.;
+
+fn is_narrow(window: &Window) -> bool {
+    window.viewport_size().width < scaled(SIDEBAR).to_pixels(window.rem_size()) + px(NARROW)
+}
 
 /// Of the tab bar, so that its lower line meets the one of the side bar.
 const TAB_HEIGHT: f32 = 28.;
@@ -218,7 +224,7 @@ impl Maisbot {
                 }
             }),
         ];
-        let look = cx.observe_window_appearance(window, |this, window, cx| look::apply(&this.settings.look, window, cx));
+        let look = cx.observe_window_appearance(window, |this, window, cx| look::apply(&this.settings, window, cx));
         let subscriptions = subscriptions.into_iter().chain([look]).collect();
         let mut this = Self {
             state: State::LoggedOut(None),
@@ -261,7 +267,7 @@ impl Maisbot {
             connection: Task::ready(()),
             _subscriptions: subscriptions,
         };
-        look::apply(&this.settings.look, window, cx);
+        look::apply(&this.settings, window, cx);
         this.begin(window, cx);
         // On macOS an app goes on without its window. Hidden instead of closed, a click on the icon in the Dock
         // brings the window back as it was.
@@ -673,7 +679,7 @@ impl Maisbot {
     /// Whether the field for messages is on the screen.
     pub fn shows_composer(&self, window: &Window) -> bool {
         let covered = self.panel.is_some() || self.picker.is_some();
-        let hidden = self.menu && window.viewport_size().width < px(NARROW);
+        let hidden = self.menu && is_narrow(window);
         !covered && !hidden && (self.starting().is_some() || (self.tab() == View::Chat && self.may_edit()))
     }
 
@@ -700,7 +706,17 @@ impl Maisbot {
     pub fn set_look(&mut self, look: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.look = look.into();
         platform::save(&self.settings);
-        look::apply(look, window, cx);
+        look::apply(&self.settings, window, cx);
+        cx.notify();
+    }
+
+    pub fn set_size(&mut self, size: u16, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.size = size;
+        platform::save(&self.settings);
+        look::apply(&self.settings, window, cx);
+        if let Some(chat) = &self.chat {
+            chat.remeasure();
+        }
         cx.notify();
     }
 
@@ -717,7 +733,7 @@ impl Maisbot {
     /// The line above the side bar and the session.
     pub fn bar(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        h_flex().w_full().h(px(TAB_HEIGHT)).flex_none().bg(theme.tab_bar).border_b_1().border_color(theme.border)
+        h_flex().w_full().h(scaled(TAB_HEIGHT)).flex_none().bg(theme.tab_bar).border_b_1().border_color(theme.border)
     }
 
     /// The line at the bottom: what is connected, and the ways to the settings.
@@ -745,7 +761,7 @@ impl Maisbot {
         let theme = cx.theme();
         h_flex()
             .w_full()
-            .h(px(28.))
+            .h(scaled(28.))
             .flex_none()
             .px_2()
             .gap_1()
@@ -1147,7 +1163,9 @@ impl Maisbot {
         let bar = self
             .bar(cx)
             .children(menu)
-            .when(shows_tabs, |bar| bar.items_start().child(div().h(px(TAB_HEIGHT)).flex_1().min_w_0().child(tabs)))
+            .when(shows_tabs, |bar| {
+                bar.items_start().child(div().h(scaled(TAB_HEIGHT)).flex_1().min_w_0().overflow_hidden().child(tabs))
+            })
             .children(device);
         let view = match open {
             _ if self.panel.is_some() => {
@@ -1160,7 +1178,7 @@ impl Maisbot {
                         &self.overview,
                         self.language,
                         self.error.is_some(),
-                        &self.settings.look,
+                        &self.settings,
                         self.render_move(panel, cx).or_else(|| self.render_project_tools(panel, cx)),
                         cx,
                     ),
@@ -1205,7 +1223,7 @@ impl Maisbot {
                         .text_color(cx.theme().danger)
                         // The report of a compiler points at characters.
                         .when(error.contains('\n'), |text| {
-                            text.text_sm().font_family(cx.theme().mono_font_family.clone()).max_h(px(200.)).overflow_hidden()
+                            text.text_sm().font_family(cx.theme().mono_font_family.clone()).max_h(scaled(200.)).overflow_hidden()
                         })
                         .child(error),
                 )
@@ -1266,7 +1284,7 @@ impl Maisbot {
         let Kind::Project(id) = &panel.kind else { return None };
         let button = self.tools_button(Whose::Project(id.clone()), cx)?;
         let hint = self.hint(self.language.get("tools_project_hint"), cx);
-        Some(v_flex().w_full().items_start().gap_1().child(div().ml(px(-8.)).child(button)).child(hint))
+        Some(v_flex().w_full().items_start().gap_1().child(div().ml(scaled(-8.)).child(button)).child(hint))
     }
 
     fn render_chat(&self, cx: &mut Context<Self>) -> Div {
@@ -1288,7 +1306,7 @@ impl Render for Maisbot {
             return root.child(self.render_login(reason.clone(), cx));
         }
         let proof = self.access.proof.as_ref().map(|proof| self.render_proof(proof, cx));
-        let (narrow, border) = (window.viewport_size().width < px(NARROW), cx.theme().border);
+        let (narrow, border) = (is_narrow(window), cx.theme().border);
         if narrow {
             let view = if self.menu { self.render_sidebar(cx) } else { self.render_session(true, window, cx) };
             // A phone needs its height for the session itself.
@@ -1303,7 +1321,7 @@ impl Render for Maisbot {
                 .min_h_0()
                 .w_full()
                 .items_start()
-                .child(column().w(px(240.)).flex_none().border_r_1().border_color(border).child(self.render_sidebar(cx)))
+                .child(column().w(scaled(SIDEBAR)).flex_none().border_r_1().border_color(border).child(self.render_sidebar(cx)))
                 .child(column().flex_1().child(self.render_session(false, window, cx))),
         )
         .children(proof)

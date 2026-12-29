@@ -9,7 +9,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use maisbot_api::{Internet, Network};
 
-use crate::{app::Maisbot, text::Language};
+use crate::{app::Maisbot, look::scaled, text::Language};
 
 pub struct NetworkForm {
     network: Network,
@@ -64,7 +64,7 @@ impl NetworkForm {
         let section = |key| v_flex().w_full().items_start().gap_1().child(text(key));
         let hosts = matches!(internet, Internet::Only(_)).then(|| {
             let input = Input::new(&self.hosts).disabled(!enabled).aria_label(text("internet_hosts"));
-            v_flex().w_full().gap_1().child(div().w(px(480.)).max_w_full().child(input)).child(hint("internet_hosts_hint"))
+            v_flex().w_full().gap_1().child(div().w(scaled(480.)).max_w_full().child(input)).child(hint("internet_hosts_hint"))
         });
         v_flex()
             .w_full()

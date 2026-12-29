@@ -2,6 +2,8 @@
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde::{Deserialize, Serialize};
 
+use crate::look::SIZES;
+
 pub enum Event {
     Message(String),
     Binary(Vec<u8>),
@@ -35,6 +37,15 @@ pub struct Settings {
     pub language: String,
     /// See `look::LOOKS`.
     pub look: String,
+    /// Of the text, in percent; see `look::SIZES`.
+    pub size: u16,
+}
+
+impl Settings {
+    /// 100 percent for anything that cannot be chosen, also if nothing is stored yet.
+    pub fn size(&self) -> u16 {
+        if SIZES.contains(&self.size) { self.size } else { 100 }
+    }
 }
 
 /// `https://host` becomes `wss://host/client`.
@@ -257,6 +268,12 @@ pub use web::{connect, linked_code, load, page, pair, save};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_sizes_become_normal() {
+        let size = |text: &str| serde_json::from_str::<Settings>(text).unwrap().size();
+        assert_eq!((size("{}"), size(r#"{"size":130}"#), size(r#"{"size":9000}"#)), (100, 130, 100));
+    }
 
     #[test]
     fn addresses_become_socket_addresses() {

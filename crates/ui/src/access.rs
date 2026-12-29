@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::{
     app::{Maisbot, Pending, State},
+    look::scaled,
     panels::{Kind, length},
     platform::{self, Paired, WEB},
     text::Language,
@@ -307,7 +308,7 @@ impl Maisbot {
         let busy = self.access.busy;
         let field =
             |state, label| v_flex().gap_1().child(Input::new(state).aria_label(text(label))).child(self.hint(text(label), cx));
-        let form = v_flex().w(px(340.)).max_w_full().p_4().gap_3();
+        let form = v_flex().w(scaled(340.)).max_w_full().p_4().gap_3();
         let form =
             form.child(v_flex().items_center().gap_1().child(crate::logo::large(cx)).child(div().text_xl().child("Maisbot")));
         let main = |id: &'static str, label| Button::new(id).primary().disabled(busy).label(text(label));
@@ -380,7 +381,7 @@ impl Maisbot {
         let language = self.language;
         let text = |key| language.get(key);
         let Some(access) = &self.access.data else { return page.child(self.hint(text("loading"), cx)) };
-        let section = |title: &'static str| v_flex().w_full().max_w(px(640.)).gap_2().items_start().child(text(title));
+        let section = |title: &'static str| v_flex().w_full().max_w(scaled(640.)).gap_2().items_start().child(text(title));
         let busy = self.access.busy;
         let muted = cx.theme().muted_foreground;
         let line = move |title: String, detail: String| {
@@ -427,7 +428,7 @@ impl Maisbot {
             None => pair.child(
                 h_flex()
                     .gap_2()
-                    .child(div().w(px(200.)).child(Input::new(&self.access.code).small().aria_label(text("code"))))
+                    .child(div().w(scaled(200.)).child(Input::new(&self.access.code).small().aria_label(text("code"))))
                     .child(
                         Button::new("pair-find")
                             .small()
@@ -473,7 +474,7 @@ impl Maisbot {
         }
         let add = h_flex()
             .gap_2()
-            .child(div().w(px(200.)).child(Input::new(&self.access.name).small().aria_label(text("passkey_name"))))
+            .child(div().w(scaled(200.)).child(Input::new(&self.access.name).small().aria_label(text("passkey_name"))))
             .child(Button::new("passkey-add").small().disabled(busy).label(text("add_passkey")).on_click(cx.listener(
                 |this, _, window, cx| {
                     this.page("login", Vec::new(), window, cx, |this, _, window, cx| this.register(None, window, cx));
@@ -493,7 +494,7 @@ impl Maisbot {
             v_flex()
                 .gap_1()
                 .items_start()
-                .child(Input::new(key).aria_label(text("key")).w(px(480.)).max_w_full())
+                .child(Input::new(key).aria_label(text("key")).w(scaled(480.)).max_w_full())
                 .child(Clipboard::new("key-copy").small().label(text("copy")).value(key.read(cx).value()))
                 .child(self.hint(text("key_once"), cx))
         }));
@@ -505,7 +506,7 @@ impl Maisbot {
             }
         }));
         let name = Input::new(&self.access.program).small().aria_label(text("program_name"));
-        let programs = programs.child(h_flex().gap_2().child(div().w(px(200.)).child(name)).child(create));
+        let programs = programs.child(h_flex().gap_2().child(div().w(scaled(200.)).child(name)).child(create));
 
         let events = access.events.iter().map(|event| {
             let what = language.get(&format!("event_{}", event.what));

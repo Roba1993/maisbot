@@ -10,7 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
 
-use crate::{app::Maisbot, changes::fenced, text::Language, tree::Row};
+use crate::{app::Maisbot, changes::fenced, look::scaled, text::Language, tree::Row};
 
 const WIDTH: f32 = 260.;
 const INDENT: f32 = 14.;
@@ -116,7 +116,7 @@ impl Files {
         }
         let empty = self.open.is_none().then(|| hint(language.get("pick_file")).into_any_element());
         let file = empty.unwrap_or_else(|| self.render_file(language, false, cx));
-        let tree = div().w(px(WIDTH)).h_full().flex_none().border_r_1().border_color(cx.theme().border);
+        let tree = div().w(scaled(WIDTH)).h_full().flex_none().border_r_1().border_color(cx.theme().border);
         h_flex()
             .size_full()
             .items_start()

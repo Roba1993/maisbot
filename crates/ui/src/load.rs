@@ -11,6 +11,7 @@ use maisbot_api::{Call, DeviceLoad, Internet, LOAD_SPAN, Load, LoadHistory, Load
 
 use crate::{
     app::{Maisbot, Pending},
+    look::scaled,
     panels::{Kind, length},
 };
 
@@ -147,7 +148,7 @@ impl Maisbot {
         };
         let head = h_flex().gap_2().flex_wrap().children(info.device.clone()).child(self.hint(state, cx));
         let load = vm.map(|load| {
-            let load = v_flex().w_full().max_w(px(900.)).gap_2().child(self.render_load(load, cx));
+            let load = v_flex().w_full().max_w(scaled(900.)).gap_2().child(self.render_load(load, cx));
             load.child(self.hint(text("load_hint"), cx))
         });
         let network = self.projects().iter().find(|project| project.id == info.project).map(|project| {
@@ -158,7 +159,11 @@ impl Maisbot {
             };
             let local = text(if project.network.local { "internet_on" } else { "internet_off" });
             let line = |name, value: SharedString| {
-                h_flex().gap_2().items_start().child(div().flex_none().w(px(150.)).child(self.hint(text(name), cx))).child(value)
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().flex_none().w(scaled(150.)).child(self.hint(text(name), cx)))
+                    .child(value)
             };
             let kind = Kind::Project(project.id.clone());
             let change = Button::new("machine-network").small().label(text("machine_network"));
@@ -185,7 +190,7 @@ impl Maisbot {
         let tile = |name: SharedString, value: String, below: AnyElement| {
             v_flex()
                 .flex_1()
-                .min_w(px(150.))
+                .min_w(scaled(150.))
                 .gap_1()
                 .child(div().text_xs().text_color(muted).child(name))
                 .child(div().text_sm().child(value))
@@ -239,7 +244,8 @@ impl Maisbot {
                 let open = open.label(title.unwrap_or_else(|| "?".into())).on_click(cx.listener(move |this, _, window, cx| {
                     this.open(id.clone(), window, cx);
                 }));
-                let head = h_flex().gap_2().child(div().ml(px(-8.)).child(open)).child(self.hint(since(&load.now).into(), cx));
+                let head =
+                    h_flex().gap_2().child(div().ml(scaled(-8.)).child(open)).child(self.hint(since(&load.now).into(), cx));
                 vms.push(
                     v_flex()
                         .w_full()
@@ -253,7 +259,7 @@ impl Maisbot {
                         .child(self.render_load(load, cx)),
                 );
             }
-            parts.push(v_flex().w_full().max_w(px(900.)).gap_3().items_start().child(head).children(own).children(vms));
+            parts.push(v_flex().w_full().max_w(scaled(900.)).gap_3().items_start().child(head).children(own).children(vms));
         }
         let empty = parts.is_empty().then(|| self.hint(text("no_device"), cx));
         page.child(self.hint(text("load_hint"), cx)).children(parts).children(empty)

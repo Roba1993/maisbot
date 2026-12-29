@@ -11,9 +11,9 @@ use maisbot_api::{Overview, ProjectInfo, Role, Usage, UsageRow};
 
 use crate::{
     app::Maisbot,
-    look::LOOKS,
+    look::{LOOKS, SIZES, scaled},
     network::{Find, NetworkForm},
-    platform,
+    platform::{self, Settings},
     text::Language,
 };
 
@@ -95,7 +95,7 @@ impl Maisbot {
             button.on_click(cx.listener(|this, _, _, cx| this.move_panel(cx)))
         });
         let row = h_flex().gap_2().flex_wrap().child(menu).children(button);
-        let hint = self.hint(text("move_hint"), cx).max_w(px(640.));
+        let hint = self.hint(text("move_hint"), cx).max_w(scaled(640.));
         Some(v_flex().w_full().pt_4().gap_1().items_start().child(text("device")).child(row).child(hint))
     }
 }
@@ -140,7 +140,7 @@ impl Panel {
         overview: &Overview,
         language: Language,
         error: bool,
-        look: &str,
+        settings: &Settings,
         // The device of a session or the tools of a project.
         extra: Option<Div>,
         cx: &mut Context<Maisbot>,
@@ -148,7 +148,7 @@ impl Panel {
         let text = |key| language.get(key);
         let page = self.page(language, cx);
         match &self.kind {
-            Kind::Settings => self.render_settings(page, overview, language, look, cx).into_any_element(),
+            Kind::Settings => self.render_settings(page, overview, language, settings, cx).into_any_element(),
             Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load => page.into_any_element(),
             Kind::Project(id) => {
                 let Some(project) = overview.projects.iter().find(|project| project.id == *id) else {
@@ -175,7 +175,7 @@ impl Panel {
                     self.network.render(owner, find, language, cx)
                 });
                 let muted = cx.theme().muted_foreground;
-                page.child(div().w(px(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("project_name"))))
+                page.child(div().w(scaled(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("project_name"))))
                     .children(
                         project.folder.as_ref().map(|folder| {
                             div().text_sm().text_color(muted).child(format!("{}: {}", text("folder"), folder.path))
@@ -190,7 +190,7 @@ impl Panel {
                     .into_any_element()
             }
             Kind::Session(_) => page
-                .child(div().w(px(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("session_name"))))
+                .child(div().w(scaled(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("session_name"))))
                 .child(self.save(language, cx))
                 .children(extra)
                 .child(self.delete("delete_session_hint", language, error, cx))
@@ -226,14 +226,14 @@ impl Panel {
         page: Stateful<Div>,
         overview: &Overview,
         language: Language,
-        look: &str,
+        settings: &Settings,
         cx: &mut Context<Maisbot>,
     ) -> Stateful<Div> {
         let text = |key| language.get(key);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let hint = |text: SharedString| div().text_sm().text_color(muted).child(text);
-        let section = |title: &'static str| v_flex().w_full().max_w(px(640.)).gap_2().child(div().child(text(title)));
+        let section = |title: &'static str| v_flex().w_full().max_w(scaled(640.)).gap_2().child(div().child(text(title)));
         let devices = overview.devices.iter().map(|device| {
             let state = match device.max_vms {
                 Some(count) => format!("{} · {} {count} VMs", text("online"), text("at_most")),
@@ -278,11 +278,17 @@ impl Panel {
         let usage: Vec<_> = usage.collect();
         let spoken = language.code();
         let looks = LOOKS.iter().enumerate().map(|(ix, name)| {
-            let on = look == *name || (ix == 0 && !LOOKS.contains(&look));
+            let on = settings.look == *name || (ix == 0 && !LOOKS.contains(&settings.look.as_str()));
             let button = Button::new(("look", ix)).small().selected(on).label(text(name));
             button.on_click(cx.listener(move |this, _, window, cx| this.set_look(name, window, cx)))
         });
         let looks: Vec<_> = looks.collect();
+        let sizes = SIZES.iter().map(|&size| {
+            let button = Button::new(("size", usize::from(size))).small().selected(size == settings.size());
+            let button = button.label(format!("{size} %"));
+            button.on_click(cx.listener(move |this, _, window, cx| this.set_size(size, window, cx)))
+        });
+        let sizes: Vec<_> = sizes.collect();
         let languages = Language::codes().enumerate().map(|(ix, code)| {
             let button = Button::new(("speak", ix)).small().selected(code == spoken).label(Language::find(code).get("own_name"));
             button.on_click(cx.listener(move |this, _, window, cx| this.set_language(Language::find(code), window, cx)))
@@ -291,6 +297,8 @@ impl Panel {
         page.child(
             section("appearance")
                 .child(h_flex().gap_2().children(looks))
+                .child(hint(text("text_size")))
+                .child(h_flex().flex_wrap().gap_2().children(sizes))
                 .child(hint(text("language_name")))
                 .child(h_flex().gap_2().children(languages)),
         )
