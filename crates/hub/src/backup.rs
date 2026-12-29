@@ -25,13 +25,13 @@ impl Drop for Copy<'_> {
 }
 
 pub fn write(data: &Path) -> Result<()> {
-    ensure!(!stdout().is_terminal(), "write the backup into a file, for example: robos-hub backup > robos.tar");
+    ensure!(!stdout().is_terminal(), "write the backup into a file, for example: maisbot-hub backup > maisbot.tar");
     let folder = data.join(format!("backup-{}", std::process::id()));
     fs::create_dir(&folder)?;
     let copy = Copy(&folder);
     // The database first: every file that it names is then still in the repositories.
-    let connection = Connection::open(data.join("robos.db"))?;
-    connection.execute("VACUUM INTO ?1", [folder.join("robos.db").to_str().context("the data folder has a strange name")?])?;
+    let connection = Connection::open(crate::db::file(data))?;
+    connection.execute("VACUUM INTO ?1", [folder.join("maisbot.db").to_str().context("the data folder has a strange name")?])?;
     fs::create_dir(folder.join("files"))?;
     for entry in fs::read_dir(data.join("files"))? {
         let entry = entry?;
@@ -42,5 +42,5 @@ pub fn write(data: &Path) -> Result<()> {
             .arg(entry.path())
             .arg(folder.join("files").join(entry.file_name())))?;
     }
-    run(Command::new("tar").arg("-C").arg(copy.0).args(["-cf", "-", "robos.db", "files"]))
+    run(Command::new("tar").arg("-C").arg(copy.0).args(["-cf", "-", "maisbot.db", "files"]))
 }

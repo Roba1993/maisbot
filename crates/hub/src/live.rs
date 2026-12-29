@@ -5,7 +5,7 @@ use std::{collections::VecDeque, sync::Arc};
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::Message;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use robos_protocol::{BrowserInput, CONSOLE, ConsoleInput, ExecInput, ExecOutput, ExecSpec, FRAME, ServerMessage};
+use maisbot_protocol::{BrowserInput, CONSOLE, ConsoleInput, ExecInput, ExecOutput, ExecSpec, FRAME, ServerMessage};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -25,7 +25,7 @@ type Client = mpsc::Sender<Message>;
 
 async fn write(input: &Input, message: &Value) -> Result<()> {
     let line = format!("{message}\n").into_bytes();
-    for part in line.chunks(robos_protocol::CHUNK) {
+    for part in line.chunks(maisbot_protocol::CHUNK) {
         input.send(ExecInput::Data(serde_bytes::ByteBuf::from(part))).await?;
     }
     Ok(())
@@ -217,7 +217,7 @@ async fn shell(
     client: &Client,
 ) -> Result<()> {
     let size = |columns: u16, rows: u16| json!({"size": [columns.clamp(10, 500), rows.clamp(2, 300)]});
-    let mut exec = link.open(session, ExecSpec::new(["robos-console"])).await?;
+    let mut exec = link.open(session, ExecSpec::sh("exec maisbot-console", [""; 0])).await?;
     let to = exec.input();
     write(&to, &size(columns, rows)).await?;
     let mut backlog = VecDeque::new();

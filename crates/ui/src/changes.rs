@@ -9,7 +9,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 
-use crate::{app::Robos, text::Language};
+use crate::{app::Maisbot, text::Language};
 
 /// Beyond this size colors would block the interface, because the browser computes them in the same thread.
 const COLORS_UP_TO: usize = 300_000;
@@ -58,20 +58,20 @@ pub fn fenced(language: &str, code: &str) -> String {
 }
 
 impl Changes {
-    pub fn new(cx: &mut Context<Robos>) -> Self {
+    pub fn new(cx: &mut Context<Maisbot>) -> Self {
         let diff = cx.new(|cx| DiffState::new(Vec::new(), cx));
         // Colors are ready later than the text.
         cx.observe(&diff, |_, _, cx| cx.notify()).detach();
         Self { range: Range::default(), diff, patch: String::new(), draft: None }
     }
 
-    pub fn clear(&mut self, cx: &mut Context<Robos>) {
+    pub fn clear(&mut self, cx: &mut Context<Maisbot>) {
         self.draft = None;
         self.range = Range::default();
         self.set(String::new(), cx);
     }
 
-    pub fn set(&mut self, patch: String, cx: &mut Context<Robos>) {
+    pub fn set(&mut self, patch: String, cx: &mut Context<Maisbot>) {
         if patch == self.patch {
             return;
         }
@@ -88,7 +88,7 @@ impl Changes {
         cx.notify();
     }
 
-    fn start(&mut self, range: DiffLineRange, hint: SharedString, window: &mut Window, cx: &mut Context<Robos>) {
+    fn start(&mut self, range: DiffLineRange, hint: SharedString, window: &mut Window, cx: &mut Context<Maisbot>) {
         let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6).placeholder(hint));
         // The diff takes the focus after a click on a line, so the field gets it one frame later.
         let field = state.clone();
@@ -98,7 +98,7 @@ impl Changes {
     }
 
     /// The finished comment as a message to the agent.
-    fn finish(&mut self, language: Language, cx: &mut Context<Robos>) -> Option<String> {
+    fn finish(&mut self, language: Language, cx: &mut Context<Maisbot>) -> Option<String> {
         let (range, state) = self.draft.take()?;
         cx.notify();
         let body = state.read(cx).value().trim().to_string();
@@ -111,9 +111,9 @@ impl Changes {
         Some(format!("{} `{}`: {body}\n\n{}", language.get("comment_on"), describe(&range), fenced("", &code)))
     }
 
-    fn render_range(&self, language: Language, last: i64, cx: &mut Context<Robos>) -> Div {
+    fn render_range(&self, language: Language, last: i64, cx: &mut Context<Maisbot>) -> Div {
         let range = self.range;
-        let set = |button: Button, new: Range, cx: &mut Context<Robos>| {
+        let set = |button: Button, new: Range, cx: &mut Context<Maisbot>| {
             button.small().ghost().selected(false).disabled(new == range).on_click(cx.listener(move |this, _, _, cx| {
                 this.show_range(new, cx);
             }))
@@ -138,7 +138,7 @@ impl Changes {
             .child(set(Button::new("to-on").label("›"), range.step_to(true, last), cx))
     }
 
-    pub fn render(&self, language: Language, last: i64, narrow: bool, cx: &mut Context<Robos>) -> AnyElement {
+    pub fn render(&self, language: Language, last: i64, narrow: bool, cx: &mut Context<Maisbot>) -> AnyElement {
         let bar = self.render_range(language, last, cx);
         let bar = h_flex().w_full().p_2().gap_2().flex_wrap().border_b_1().border_color(cx.theme().border).child(bar);
         if self.patch.is_empty() {
@@ -155,9 +155,9 @@ impl Changes {
             DiffAnnotation::line("draft", at).full_width()
         };
         let draft = self.draft.as_ref().map(|(_, state)| state.clone());
-        let robos = cx.entity().downgrade();
+        let maisbot = cx.entity().downgrade();
         let hint = language.get("comment_hint");
-        let tap = (robos.clone(), hint.clone());
+        let tap = (maisbot.clone(), hint.clone());
         v_flex()
             .size_full()
             .min_w_0()
@@ -176,7 +176,7 @@ impl Changes {
                     .soft_wrap(narrow)
                     .annotations(self.draft.iter().map(|(range, _)| annotation(range)).collect::<Vec<_>>())
                     .render_annotation(move |_, _, _| {
-                        let (send, cancel) = (robos.clone(), robos.clone());
+                        let (send, cancel) = (maisbot.clone(), maisbot.clone());
                         v_flex()
                             .w_full()
                             .p_2()

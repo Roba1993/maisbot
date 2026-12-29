@@ -4,12 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<title>robos</title>
+<title>Maisbot</title>
+<link data-trunk rel="icon" href="../../assets/logo/maisbot-small.svg">
+<link data-trunk rel="copy-file" href="../../assets/logo/apple-touch-icon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>html,body{margin:0;height:100%;overflow:hidden;background:#fafafa}@media(prefers-color-scheme:dark){html,body{background:#282c33}}canvas{display:block;touch-action:none}</style>
-<link data-trunk rel="rust" data-bin="robos-ui" data-cargo-profile="web" data-wasm-opt="0">
+<link data-trunk rel="rust" data-bin="maisbot-ui" data-cargo-profile="web" data-wasm-opt="0">
 <script>
 // Passkeys only exist here in the page. The interface calls these functions; answers are JSON.
-window.robos = (() => {
+window.maisbot = (() => {
   const encode = data => btoa(String.fromCharCode(...new Uint8Array(data)))
     .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
   const decode = text => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));

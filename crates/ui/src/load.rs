@@ -7,10 +7,10 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Call, DeviceLoad, Internet, LOAD_SPAN, Load, LoadHistory, LoadPoint};
+use maisbot_api::{Call, DeviceLoad, Internet, LOAD_SPAN, Load, LoadHistory, LoadPoint};
 
 use crate::{
-    app::{Pending, Robos},
+    app::{Maisbot, Pending},
     panels::{Kind, length},
 };
 
@@ -106,7 +106,7 @@ fn chart(points: &[LoadPoint], value: fn(&LoadPoint) -> u8, color: Hsla, base: H
     canvas(|_, _, _| (), paint).w_full().h(px(CHART_HEIGHT))
 }
 
-impl Robos {
+impl Maisbot {
     /// Asks again and again while somebody can see the numbers.
     pub fn watch_load(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {

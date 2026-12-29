@@ -1,6 +1,6 @@
 # Origin of the voice
 
-This crate began as the voice of [Exolynk](https://exolynk.com) and was adapted for robos.
+This crate began as the voice of [Exolynk](https://exolynk.com) and was adapted for Maisbot.
 
 ## Models
 
@@ -14,7 +14,7 @@ Each folder of the source contains the license as `LICENSE.txt`.
   by NVIDIA, [OpenMDW-1.1](https://openmdw.ai/license/1-1/), based on the 4 bit version by onnx-community. Changed by
   Exolynk: weights rounded more coarsely, graphs adapted to another engine.
 
-Neither Kyutai nor NVIDIA endorses robos or these changes.
+Neither Kyutai nor NVIDIA endorses Maisbot or these changes.
 
 ## Code
 

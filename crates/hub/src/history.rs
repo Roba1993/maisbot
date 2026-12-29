@@ -1,5 +1,5 @@
 //! What an AI missed in a session while others worked there, or before it started a new chat.
-use robos_protocol::Entry;
+use maisbot_protocol::Entry;
 
 use crate::connectors::cut;
 

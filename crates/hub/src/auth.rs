@@ -25,7 +25,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use robos_protocol::{Access, AccessKind, PROOF_NEEDED, PairAnswer, PairInfo, PairRequest};
+use maisbot_protocol::{Access, AccessKind, PROOF_NEEDED, PairAnswer, PairInfo, PairRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,7 +42,7 @@ use webauthn_rs::prelude::{
 use crate::{ApiError, Hub, bad_request, check_name, db::NewKey, random_code};
 
 /// Also removed from everything that goes to or comes from previews, because cookies ignore ports.
-pub const COOKIE_NAME: &str = "robos_login";
+pub const COOKIE_NAME: &str = "maisbot_login";
 /// A browser that is not used for this long has to log in again.
 pub const BROWSER_LIFE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// How long a login with a passkey counts as fresh.
@@ -141,13 +141,14 @@ pub fn new_setup_code(data: &Path) -> Result<String> {
 
 impl Auth {
     pub fn new(origin: &str, behind_proxy: bool, data: &Path) -> Result<Self> {
-        let url = Url::parse(origin).context("ROBOS_URL is no address")?;
-        let host = url.domain().context("ROBOS_URL needs a name such as robos.example.com; passkeys do not work with numbers")?;
+        let url = Url::parse(origin).context("MAISBOT_URL is no address")?;
+        let host =
+            url.domain().context("MAISBOT_URL needs a name such as maisbot.example.com; passkeys do not work with numbers")?;
         let secure = url.scheme() == "https";
-        ensure!(secure || host == "localhost", "ROBOS_URL must begin with https, because passkeys need it");
-        ensure!(url.path() == "/" && url.query().is_none(), "ROBOS_URL must be an address without a path");
+        ensure!(secure || host == "localhost", "MAISBOT_URL must begin with https, because passkeys need it");
+        ensure!(url.path() == "/" && url.query().is_none(), "MAISBOT_URL must be an address without a path");
         Ok(Self {
-            webauthn: WebauthnBuilder::new(host, &url)?.rp_name("robos").build()?,
+            webauthn: WebauthnBuilder::new(host, &url)?.rp_name("Maisbot").build()?,
             origin: url.origin().ascii_serialization(),
             behind_proxy,
             setup: data.join("setup-code"),
@@ -231,6 +232,10 @@ pub fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
     all.filter_map(|pair| pair.trim().split_once('='))
 }
 
+fn login_key(headers: &HeaderMap) -> Option<&str> {
+    cookies(headers).find(|(name, _)| *name == COOKIE_NAME).map(|(_, key)| key)
+}
+
 /// What a browser calls itself, short enough for a list.
 fn browser_name(headers: &HeaderMap) -> String {
     let agent = headers.get("user-agent").and_then(|value| value.to_str().ok()).unwrap_or_default();
@@ -286,13 +291,13 @@ impl Hub {
 
     /// The login of a browser. Only counts for requests of the hub's own page.
     pub fn browser(&self, headers: &HeaderMap) -> Option<Caller> {
-        let (_, key) = cookies(headers).find(|(name, _)| *name == COOKIE_NAME).filter(|_| self.auth.own_page(headers))?;
+        let key = login_key(headers).filter(|_| self.auth.own_page(headers))?;
         self.caller(key).filter(|caller| caller.kind == AccessKind::Browser)
     }
 
     /// Enough for files that hold no secret. Browsers tell no origin when they load one.
     pub fn logged_in(&self, headers: &HeaderMap) -> bool {
-        let browser = || cookies(headers).find(|(name, _)| *name == COOKIE_NAME).and_then(|(_, key)| self.caller(key));
+        let browser = || login_key(headers).and_then(|key| self.caller(key));
         self.bearer(headers).or_else(browser).is_some_and(|who| matches!(who.kind, AccessKind::App | AccessKind::Browser))
     }
 
@@ -476,8 +481,7 @@ impl Hub {
 
 async fn state(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Result<Response, ApiError> {
     // A page may read this about itself without an `Origin`, so the cookie is looked up directly.
-    let key = cookies(&headers).find(|(name, _)| *name == COOKIE_NAME).map(|(_, key)| key);
-    let key = key.filter(|key| hub.caller(key).is_some());
+    let key = login_key(&headers).filter(|key| hub.caller(key).is_some());
     let answer = Json(json!({"setup": !hub.db.has_passkeys()?, "user": key.is_some(), "url": hub.auth.origin}));
     // A browser that is used stays logged in.
     let renewed = key.map(|key| [(SET_COOKIE, hub.auth.cookie(key, BROWSER_LIFE.as_secs()))]);
@@ -488,7 +492,7 @@ fn check_page(hub: &Hub, headers: &HeaderMap) -> Result<(), ApiError> {
     if hub.auth.own_page(headers) {
         return Ok(());
     }
-    Err(denied(&format!("open robos at {}; passkeys only work there", hub.auth.origin)))
+    Err(denied(&format!("open Maisbot at {}; passkeys only work there", hub.auth.origin)))
 }
 
 async fn register(
@@ -520,7 +524,7 @@ async fn register(
     let known = known.iter().filter_map(|key| serde_json::from_str::<Passkey>(key).ok()).map(|key| key.cred_id().clone());
     let id = Uuid::parse_str(&user).context("user id")?;
     let (options, state) =
-        hub.auth.webauthn.start_passkey_registration(id, "robos", "robos", Some(known.collect())).context("passkey")?;
+        hub.auth.webauthn.start_passkey_registration(id, "Maisbot", "Maisbot", Some(known.collect())).context("passkey")?;
     let mut options = serde_json::to_value(options).context("passkey")?;
     // The passkey itself says who logs in, so nobody can ask the hub for users.
     let selection = &mut options["publicKey"]["authenticatorSelection"];
@@ -705,8 +709,8 @@ pub fn routes() -> Router<Arc<Hub>> {
 mod tests {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
     use futures_util::{SinkExt, StreamExt};
+    use maisbot_protocol::{API_VERSION, Call, LOGIN_NEEDED, Login, ServerMessage};
     use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-    use robos_protocol::{API_VERSION, Call, LOGIN_NEEDED, Login, ServerMessage};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::{
         connect_async,

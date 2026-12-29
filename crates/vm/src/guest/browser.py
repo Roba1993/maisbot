@@ -142,7 +142,7 @@ def start():
 ELEMENTS = """(() => {
   const all = document.querySelectorAll('a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[onclick],[contenteditable=true]');
   const seen = [...all].filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; });
-  window.__robos = seen;
+  window.__maisbot = seen;
   const name = e => (e.getAttribute('aria-label') || e.labels?.[0]?.innerText || e.innerText || e.placeholder || e.name || e.title || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
   const list = seen.slice(0, 200).map((e, i) => {
     const kind = e.tagName.toLowerCase() + (e.type ? ':' + e.type : '');
@@ -153,7 +153,7 @@ ELEMENTS = """(() => {
 })()"""
 
 FIND = """((wanted, focus) => {
-  let e = /^\\d+$/.test(wanted) ? (window.__robos || [])[wanted - 1] : null;
+  let e = /^\\d+$/.test(wanted) ? (window.__maisbot || [])[wanted - 1] : null;
   if (!e && !focus) {
     const text = x => (x.getAttribute('aria-label') || x.innerText || x.value || '').trim().toLowerCase();
     const all = [...document.querySelectorAll('a,button,input,label,summary,[role],[onclick],li,td,span,div')].filter(x => x.getClientRects().length);

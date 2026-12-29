@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{Blob, Change, ExecOutput, ExecSpec, FolderState};
+use maisbot_protocol::{Blob, Change, ExecOutput, ExecSpec, FolderState};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -43,10 +43,10 @@ if [ -n "$1" ] && git cat-file -e "$1^{commit}" 2>/dev/null; then
   if [ "$(git rev-parse "$1^{tree}")" = "$tree" ] && [ "$2" = "$head" ]; then commit=$1; fi
 fi
 if [ -z "$commit" ]; then
-  export GIT_AUTHOR_NAME=robos GIT_AUTHOR_EMAIL=agent@robos.invalid GIT_COMMITTER_NAME=robos GIT_COMMITTER_EMAIL=agent@robos.invalid
-  commit=$(git commit-tree ${head:+-p "$head"} ${last:+-p "$last"} -m 'robos snapshot' "$tree")
+  export GIT_AUTHOR_NAME=maisbot GIT_AUTHOR_EMAIL=agent@maisbot.invalid GIT_COMMITTER_NAME=maisbot GIT_COMMITTER_EMAIL=agent@maisbot.invalid
+  commit=$(git commit-tree ${head:+-p "$head"} ${last:+-p "$last"} -m 'maisbot snapshot' "$tree")
 fi
-git update-ref refs/robos/last "$commit"
+git update-ref refs/maisbot/last "$commit"
 sync
 echo "commit $commit"
 # Repositories inside the project are not part of it for Git.
@@ -74,7 +74,7 @@ echo "$new""#;
 /// in the last step, so a restore is either complete or did not happen.
 const CHECK_OUT: &str = r#"set -e
 git -C "$1" update-ref --stdin
-git -C "$1" update-ref refs/robos/last "$2"
+git -C "$1" update-ref refs/maisbot/last "$2"
 if [ -n "$4" ]; then git -C "$1" symbolic-ref HEAD "refs/heads/$4"; fi
 if [ -z "$4" ] && [ -n "$3" ]; then git -C "$1" update-ref --no-deref HEAD "$3"; fi
 git -C "$1" read-tree --reset -u "$2"
@@ -213,7 +213,7 @@ impl Files {
 
     /// Makes the references under `name` equal to the state, so nothing of it is ever cleaned up.
     async fn point(&self, place: &Place, name: &str, snapshot: &Snapshot, refs: &[(String, String)]) -> Result<()> {
-        let folder = format!("refs/robos/{}/{name}", place.session);
+        let folder = format!("refs/maisbot/{}/{name}", place.session);
         let mut wanted: BTreeMap<String, &str> =
             refs.iter().map(|(id, name)| (format!("{folder}/{}", name.trim_start_matches("refs/")), id.as_str())).collect();
         wanted.insert(format!("{folder}/snapshot"), &snapshot.commit);
@@ -248,7 +248,7 @@ impl Files {
         if !self.folder.join(format!("{}.git", place.project)).exists() {
             return Ok(());
         }
-        let folder = format!("refs/robos/{}/", place.session);
+        let folder = format!("refs/maisbot/{}/", place.session);
         let refs = finish(self.git(place, &["for-each-ref", "--format=delete %(refname)", &folder]), b"").await?;
         finish(self.git(place, &["update-ref", "--stdin"]), &refs).await?;
         finish(self.git(place, &["gc", "-q"]), b"").await?;
@@ -264,7 +264,7 @@ impl Files {
 
     /// The references of a state with the names that they have in the VM.
     async fn refs(&self, place: &Place, name: &str) -> Result<Vec<(String, String)>> {
-        let folder = format!("refs/robos/{}/{name}/", place.session);
+        let folder = format!("refs/maisbot/{}/{name}/", place.session);
         let refs = finish(self.git(place, &["for-each-ref", "--format=%(objectname) %(refname)", &folder]), b"").await?;
         let refs = String::from_utf8_lossy(&refs);
         let split = |line: &str| {
@@ -509,7 +509,7 @@ mod tests {
             String::new(),
             "commit --output=x\n".into(),
             format!("commit {id}\nbranch --x\n"),
-            format!("commit {id}\nref {id} refs/robos/1/snapshot\n"),
+            format!("commit {id}\nref {id} refs/maisbot/1/snapshot\n"),
             format!("commit {id}\nref {id} refs/heads/a b\n"),
             format!("commit {id}\nref --x refs/heads/a\n"),
         ] {
@@ -519,7 +519,7 @@ mod tests {
 
     #[tokio::test]
     async fn files_are_compared_and_read_without_a_checkout() {
-        let folder = std::env::temp_dir().join(format!("robos-files-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("maisbot-files-{}", std::process::id()));
         let files = Files::new(&folder).unwrap();
         let place = Place { project: "p".into(), session: "s".into() };
         let run = async |args: &[&str], input: &[u8]| {

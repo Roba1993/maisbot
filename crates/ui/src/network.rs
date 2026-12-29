@@ -7,9 +7,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Internet, Network};
+use maisbot_api::{Internet, Network};
 
-use crate::{app::Robos, text::Language};
+use crate::{app::Maisbot, text::Language};
 
 pub struct NetworkForm {
     network: Network,
@@ -18,10 +18,10 @@ pub struct NetworkForm {
 }
 
 /// Where a click finds the form again.
-pub type Find = fn(&mut Robos) -> Option<&mut NetworkForm>;
+pub type Find = fn(&mut Maisbot) -> Option<&mut NetworkForm>;
 
 impl NetworkForm {
-    pub fn new(network: Network, window: &mut Window, cx: &mut Context<Robos>) -> Self {
+    pub fn new(network: Network, window: &mut Window, cx: &mut Context<Maisbot>) -> Self {
         let hosts = if let Internet::Only(hosts) = &network.internet { hosts.join(" ") } else { String::new() };
         let hosts = cx.new(|cx| InputState::new(window, cx).placeholder("github.com *.npmjs.org").default_value(hosts));
         Self { network, hosts }
@@ -36,11 +36,11 @@ impl NetworkForm {
         network.internet.is_valid().then_some(network)
     }
 
-    pub fn render(&self, enabled: bool, find: Find, language: Language, cx: &mut Context<Robos>) -> Div {
+    pub fn render(&self, enabled: bool, find: Find, language: Language, cx: &mut Context<Maisbot>) -> Div {
         let text = |key| language.get(key);
         let muted = cx.theme().muted_foreground;
         let hint = |key| div().w_full().text_sm().text_color(muted).child(text(key));
-        let choice = |id: &'static str, key, to: Network, selected: bool, cx: &mut Context<Robos>| {
+        let choice = |id: &'static str, key, to: Network, selected: bool, cx: &mut Context<Maisbot>| {
             let button = Button::new(id).small().selected(selected).label(text(key)).disabled(!enabled);
             button.on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(form) = find(this) {

@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Result;
-use robos_protocol::Load;
+use maisbot_protocol::Load;
 use sysinfo::{Disks, Networks, System};
 
 /// Connections inside of the device or on top of a real one, which would count twice.

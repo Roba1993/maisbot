@@ -12,7 +12,7 @@ mod web;
 use std::{collections::HashMap, env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use robos_protocol::{Agent, AgentEvent, FromBridge, Local, LocalHello, Model, ToBridge, Turn, VERSION};
+use maisbot_protocol::{Agent, AgentEvent, FromBridge, Local, LocalHello, Model, ToBridge, Turn, VERSION};
 use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
 
 use login::Logins;
@@ -143,7 +143,7 @@ async fn main() -> Result<()> {
         // Do not wait for the blocking read of the standard input.
         std::process::exit(result.is_err().into());
     }
-    let (claude, codex) = (path("ROBOS_CLAUDE", "claude"), path("ROBOS_CODEX", "codex"));
+    let (claude, codex) = (path("MAISBOT_CLAUDE", "claude"), path("MAISBOT_CODEX", "codex"));
     if env::args().nth(1).as_deref() == Some("check") {
         return check::check(claude, codex).await;
     }
@@ -151,9 +151,9 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
         .init();
-    let home = PathBuf::from(env::var_os("ROBOS_AGENT_DATA").context("set ROBOS_AGENT_DATA to the agents' data folder")?);
+    let home = PathBuf::from(env::var_os("MAISBOT_AGENT_DATA").context("set MAISBOT_AGENT_DATA to the agents' data folder")?);
     let settings = Settings {
-        socket: env::var_os("ROBOS_SOCKET").context("set ROBOS_SOCKET to the hub's local socket")?.into(),
+        socket: env::var_os("MAISBOT_SOCKET").context("set MAISBOT_SOCKET to the hub's local socket")?.into(),
         work: home.join("work"),
         codex_home: home.join("codex"),
         claude_home: home.join("claude"),

@@ -7,8 +7,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use crossterm::terminal;
 use futures_util::{SinkExt, StreamExt};
-use robos_pair::socket_url;
-use robos_protocol::{
+use maisbot_pair::socket_url;
+use maisbot_protocol::{
     API_VERSION, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, Login, Reply, ServerMessage, special_key,
 };
 use tokio::{
@@ -103,7 +103,7 @@ struct Raw;
 
 impl Raw {
     fn new() -> Result<Self> {
-        terminal::enable_raw_mode().context("the console needs a terminal; for single commands use: robos exec")?;
+        terminal::enable_raw_mode().context("the console needs a terminal; for single commands use: maisbot exec")?;
         Ok(Self)
     }
 }

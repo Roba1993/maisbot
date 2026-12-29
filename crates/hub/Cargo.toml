@@ -1,5 +1,5 @@
 [package]
-name = "robos-hub"
+name = "maisbot-hub"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,7 +21,7 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 rand.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
-robos-protocol.workspace = true
+maisbot-protocol.workspace = true
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde.workspace = true
 serde_bytes.workspace = true

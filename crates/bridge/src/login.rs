@@ -3,7 +3,7 @@
 use std::{collections::HashMap, process::Stdio, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{Account, Agent, AgentEvent, AiLogin, FromBridge, LoginWay};
+use maisbot_protocol::{Account, Agent, AgentEvent, AiLogin, FromBridge, LoginWay};
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

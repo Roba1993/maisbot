@@ -1,6 +1,6 @@
 //! Tools for the agents: MCP servers, plugins and the hub itself.
 use anyhow::{Context, Result, bail};
-use robos_protocol::{AskWhen, Call, Connector, ConnectorTarget, Overview, Reply, Scope, WEB};
+use maisbot_protocol::{AskWhen, Call, Connector, ConnectorTarget, Overview, Reply, Scope, WEB};
 
 use crate::{
     hub::{Hub, find, unexpected},
@@ -66,7 +66,7 @@ pub fn list(hub: &Hub) -> Result<()> {
         let target = match &tool.target {
             ConnectorTarget::Http(address) => format!("http {address}"),
             ConnectorTarget::Command(command) => format!("vm {command}"),
-            ConnectorTarget::Hub => "robos".into(),
+            ConnectorTarget::Hub => "maisbot".into(),
             ConnectorTarget::Plugin(_) => "plugin".into(),
         };
         let place = match &tool.project {
@@ -94,12 +94,12 @@ fn target(kind: &str, value: Option<&str>) -> Result<ConnectorTarget> {
     Ok(match kind {
         "http" => ConnectorTarget::Http(value()?),
         "vm" => ConnectorTarget::Command(value()?),
-        "robos" => ConnectorTarget::Hub,
+        "maisbot" => ConnectorTarget::Hub,
         "plugin" => {
             let file = value()?;
             ConnectorTarget::Plugin(std::fs::read_to_string(&file).with_context(|| format!("cannot read {file}"))?)
         }
-        _ => bail!("a tool is one of: http <address>, vm <command>, plugin <file>, robos"),
+        _ => bail!("a tool is one of: http <address>, vm <command>, plugin <file>, maisbot"),
     })
 }
 

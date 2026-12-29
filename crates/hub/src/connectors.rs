@@ -8,6 +8,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
+use maisbot_protocol::{
+    AccessKind, AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, Permission, ToolInfo, ToolResult,
+    ToolSpec, WEB,
+};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
     RoleClient, ServiceExt,
@@ -16,10 +20,6 @@ use rmcp::{
     transport::{
         StreamableHttpClientTransport, async_rw::AsyncRwTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
-};
-use robos_protocol::{
-    AccessKind, AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, Permission, ToolInfo, ToolResult,
-    ToolSpec, WEB,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -262,7 +262,7 @@ async fn connect_http(hub: &Arc<Hub>, stored: &Stored, address: &str) -> Result<
 }
 
 fn client() -> ClientConfig {
-    ClientConfig::new(ClientCapabilities::default(), Implementation::new("robos", env!("CARGO_PKG_VERSION")))
+    ClientConfig::new(ClientCapabilities::default(), Implementation::new("maisbot", env!("CARGO_PKG_VERSION")))
 }
 
 /// Starts the server in the VM. The command ends with the connection.
@@ -288,7 +288,7 @@ async fn connect_command(link: &Arc<Link>, session: &str, line: &str, secret: Op
         async move {
             let feed = async {
                 let mut reader = reader;
-                let mut buffer = vec![0; robos_protocol::CHUNK];
+                let mut buffer = vec![0; maisbot_protocol::CHUNK];
                 while let Ok(count @ 1..) = tokio::io::AsyncReadExt::read(&mut reader, &mut buffer).await {
                     if input.send(ExecInput::Data(serde_bytes::ByteBuf::from(&buffer[..count]))).await.is_err() {
                         break;
@@ -566,7 +566,7 @@ impl Hub {
     /// Stores a connector. The secret only stays if the target is the same as before.
     pub fn save_connector(&self, who: &Caller, mut new: Connector, secret: Option<String>) -> Result<String, ApiError> {
         if let Some(project) = &new.project {
-            self.may_project(who, project, robos_protocol::Role::Owner)?;
+            self.may_project(who, project, maisbot_protocol::Role::Owner)?;
         }
         let old = match new.id.as_str() {
             "" => None,
@@ -696,7 +696,7 @@ mod tests {
             }
         }
         let offer = |ask| Offer {
-            spec: ToolSpec { name: "robos__read_history".into(), description: String::new(), schema: "{}".into() },
+            spec: ToolSpec { name: "maisbot__read_history".into(), description: String::new(), schema: "{}".into() },
             name: "read_history".into(),
             ask,
             asks: false,

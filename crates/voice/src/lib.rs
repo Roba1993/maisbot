@@ -1,4 +1,4 @@
-//! The voice and ear of robos: speech output and recognition, computed on the device of the user.
+//! The voice and ear of maisbot: speech output and recognition, computed on the device of the user.
 //!
 //! The crate has two halves:
 //!

@@ -9,14 +9,14 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{BrowserInput, special_key};
+use maisbot_api::{BrowserInput, special_key};
 use zune_jpeg::{
     JpegDecoder,
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
 };
 
 use crate::{
-    app::Robos,
+    app::Maisbot,
     text::Language,
     typing::{TYPING, Typed, Typing},
 };
@@ -58,7 +58,7 @@ pub fn key_input(event: &Keystroke) -> Option<BrowserInput> {
 }
 
 impl Browser {
-    pub fn new(window: &mut Window, cx: &mut Context<Robos>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Maisbot>) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("localhost:3000"));
         cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
             match event {
@@ -129,7 +129,7 @@ impl Browser {
         }
     }
 
-    pub fn set_address(&mut self, url: String, window: &mut Window, cx: &mut Context<Robos>) {
+    pub fn set_address(&mut self, url: String, window: &mut Window, cx: &mut Context<Maisbot>) {
         self.address.update(cx, |state, cx| state.set_value(url, window, cx));
     }
 
@@ -139,8 +139,8 @@ impl Browser {
         point(f32::from(at.x) as i32, f32::from(at.y) as i32)
     }
 
-    pub fn render(&self, language: Language, cx: &mut Context<Robos>) -> AnyElement {
-        let button = |id: &'static str, label: &'static str, input: BrowserInput, cx: &mut Context<Robos>| {
+    pub fn render(&self, language: Language, cx: &mut Context<Maisbot>) -> AnyElement {
+        let button = |id: &'static str, label: &'static str, input: BrowserInput, cx: &mut Context<Maisbot>| {
             Button::new(id).small().ghost().label(label).on_click(cx.listener(move |this, _, _, _| this.browse(input.clone())))
         };
         let bar = h_flex()
@@ -154,12 +154,12 @@ impl Browser {
             .child(button("browser-reload", "↻", BrowserInput::Reload, cx))
             .child(div().flex_1().min_w_0().child(Input::new(&self.address).small().aria_label(language.get("address"))))
             .child(self.preview_button(language, cx));
-        let robos = cx.entity().downgrade();
+        let maisbot = cx.entity().downgrade();
         let picture = self.picture.clone();
         let typing = self.typing.clone();
         let page = canvas(
             move |bounds, window, _| {
-                window.on_next_frame(move |_, cx| _ = robos.update(cx, |this, _| this.browser_bounds(bounds)));
+                window.on_next_frame(move |_, cx| _ = maisbot.update(cx, |this, _| this.browser_bounds(bounds)));
             },
             move |bounds, (), window, cx| {
                 Typing::listen(&typing, bounds, window, cx);
@@ -170,7 +170,7 @@ impl Browser {
             },
         );
         let press = |down: bool| {
-            move |this: &mut Robos, at: Point<Pixels>, clicks: usize| {
+            move |this: &mut Maisbot, at: Point<Pixels>, clicks: usize| {
                 let Point { x, y } = this.browser.place(at);
                 this.browse(BrowserInput::Button { x, y, down, clicks: clicks as u32 });
             }
@@ -234,7 +234,7 @@ impl Browser {
     }
 
     /// Filled while a web server runs in the VM.
-    fn preview_button(&self, language: Language, cx: &mut Context<Robos>) -> Button {
+    fn preview_button(&self, language: Language, cx: &mut Context<Maisbot>) -> Button {
         let on = self.ports.as_ref().is_some_and(|ports| !ports.is_empty());
         let hint = language.get(if on { "preview_on" } else { "preview_off" });
         let button = Button::new("preview").small().label(language.get("open_outside")).tooltip(hint);
@@ -243,7 +243,7 @@ impl Browser {
     }
 
     /// The small window for several servers or none.
-    fn render_ask(&self, language: Language, cx: &mut Context<Robos>) -> Div {
+    fn render_ask(&self, language: Language, cx: &mut Context<Maisbot>) -> Div {
         let ports = self.ports.iter().flatten().map(|port| {
             let port = *port;
             let button = Button::new(("port", port as usize)).small().label(format!("Port {port}"));
@@ -251,7 +251,7 @@ impl Browser {
         });
         let ports: Vec<_> = ports.collect();
         let title = language.get(if ports.is_empty() { "ports_none" } else { "ports_several" });
-        let close = cx.listener(|this: &mut Robos, _: &MouseDownEvent, _, cx| {
+        let close = cx.listener(|this: &mut Maisbot, _: &MouseDownEvent, _, cx| {
             this.browser.asks = false;
             cx.notify();
         });

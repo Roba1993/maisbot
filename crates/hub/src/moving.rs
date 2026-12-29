@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use axum::http::StatusCode;
-use robos_protocol::{Entry, Role};
+use maisbot_protocol::{Entry, Role};
 use tokio::{sync::oneshot, time::timeout};
 
 use crate::{ApiError, Hub, RUNNER_BACK, auth::Caller, bad_request, turns};

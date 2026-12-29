@@ -9,12 +9,12 @@ use gpui_kit::component::{
     h_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use robos_voice::{
+use maisbot_voice::{
     Lang, SpeakStats,
     client::{Ear, EarEvent, Place, Source, Voice, VoiceError, VoiceEvent},
 };
 
-use crate::{app::Robos, platform};
+use crate::{app::Maisbot, platform};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -96,7 +96,7 @@ impl Speech {
     }
 }
 
-impl Robos {
+impl Maisbot {
     fn speech_parts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> &Parts {
         let (hub, language) = (self.settings.hub.trim_end_matches('/'), self.language.code());
         let key = (!platform::WEB).then(|| self.settings.key.clone());

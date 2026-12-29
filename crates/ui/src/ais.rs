@@ -10,10 +10,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Account, Agent, Ai, AiLogin, CLAUDE, CODEX, Call, Limit, LoginWay, Model, PROOF_NEEDED, Reply};
+use maisbot_api::{Account, Agent, Ai, AiLogin, CLAUDE, CODEX, Call, Limit, LoginWay, Model, PROOF_NEEDED, Reply};
 
 use crate::{
-    app::{Pending, Robos},
+    app::{Maisbot, Pending},
     panels::{Kind, length},
     platform,
 };
@@ -64,7 +64,7 @@ fn limit_line(limit: &Limit) -> String {
 }
 
 impl AisView {
-    pub fn new(window: &mut Window, cx: &mut Context<Robos>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Maisbot>) -> Self {
         let code = cx.new(|cx| InputState::new(window, cx));
         Self { edit: None, code, key: None, leaving: None, opening: None }
     }
@@ -74,7 +74,7 @@ impl AisView {
     }
 }
 
-impl Robos {
+impl Maisbot {
     /// Changes that need the passkey ask for it and are then sent again.
     fn manage(&mut self, call: Call, wanted: Wanted, cx: &mut Context<Self>) {
         self.error = None;
@@ -539,14 +539,14 @@ impl Robos {
             v_flex().w_full().gap_1().child(text(label)).child(h_flex().gap_2().flex_wrap().children(buttons))
         };
         let standard = (!standard.is_empty()).then(|| {
-            let robos = cx.entity().downgrade();
+            let maisbot = cx.entity().downgrade();
             let button = Button::new("ai-standard").small().label(label).dropdown_caret(true);
             let menu = button.dropdown_menu(move |menu, _, _| {
                 let menu = menu.scrollable(true).max_h(px(320.));
                 standard.iter().fold(menu, |menu, (label, name, stored)| {
-                    let (robos, stored, checked) = (robos.clone(), stored.clone(), Some(name) == chosen.as_ref());
+                    let (maisbot, stored, checked) = (maisbot.clone(), stored.clone(), Some(name) == chosen.as_ref());
                     menu.item(PopupMenuItem::new(label.clone()).checked(checked).on_click(move |_, _, cx| {
-                        _ = robos.update(cx, |this, cx| this.change_ai(|ai| ai.standard = stored.clone(), cx));
+                        _ = maisbot.update(cx, |this, cx| this.change_ai(|ai| ai.standard = stored.clone(), cx));
                     }))
                 })
             });

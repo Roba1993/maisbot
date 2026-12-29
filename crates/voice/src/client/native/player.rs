@@ -36,7 +36,7 @@ impl Player {
         let format = config.sample_format();
         let config = config.config();
         // Lets the app be tested without disturbing anybody.
-        let silent = std::env::var_os("ROBOS_VOICE_SILENT").is_some();
+        let silent = std::env::var_os("MAISBOT_VOICE_SILENT").is_some();
         let queue = Arc::new(Mutex::new(Queue { silent, ..Queue::default() }));
         let sound = Arc::clone(&queue);
         let stream = match format {

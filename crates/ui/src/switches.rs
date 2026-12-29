@@ -6,10 +6,10 @@ use gpui_kit::component::{
     switch::Switch,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Call, ProjectInfo, Role, Scope, Tool, WEB};
+use maisbot_api::{Call, ProjectInfo, Role, Scope, Tool, WEB};
 
 use crate::{
-    app::{Pending, Robos},
+    app::{Maisbot, Pending},
     panels::Kind,
     start::Start,
 };
@@ -23,7 +23,7 @@ pub enum Whose {
     Project(String),
 }
 
-impl Robos {
+impl Maisbot {
     pub fn tool_name(&self, tool: &Tool) -> SharedString {
         if tool.id == WEB { self.language.get("web") } else { tool.name.clone().into() }
     }
@@ -74,21 +74,21 @@ impl Robos {
         });
         let tools: Vec<(String, SharedString, bool, bool)> = tools.collect();
         let manage = self.language.get("tools_manage");
-        let robos = cx.entity().downgrade();
+        let maisbot = cx.entity().downgrade();
         let button = Button::new("tools").small().ghost().label(self.language.get("connectors")).dropdown_caret(true);
         Some(button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
             let menu = tools.iter().fold(menu.scrollable(true).max_h(px(420.)), |menu, (id, name, on, free)| {
-                let (robos, whose, id, on) = (robos.clone(), whose.clone(), id.clone(), *on);
+                let (maisbot, whose, id, on) = (maisbot.clone(), whose.clone(), id.clone(), *on);
                 menu.item(PopupMenuItem::new(name.clone()).checked(on).disabled(!free).on_click(move |_, _, cx| {
-                    _ = robos.update(cx, |this, cx| {
+                    _ = maisbot.update(cx, |this, cx| {
                         this.switch_tool(&whose, id.clone(), !on);
                         cx.notify();
                     });
                 }))
             });
-            let robos = robos.clone();
+            let maisbot = maisbot.clone();
             menu.separator().item(PopupMenuItem::new(manage.clone()).on_click(move |_, window, cx| {
-                _ = robos.update(cx, |this, cx| this.open_panel(Kind::Connectors, window, cx));
+                _ = maisbot.update(cx, |this, cx| this.open_panel(Kind::Connectors, window, cx));
             }))
         }))
     }

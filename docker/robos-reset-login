@@ -1,5 +1,0 @@
-#!/bin/sh
-# Shows a code for a new passkey when all others are lost: docker compose exec robos robos-reset-login
-set -eu
-exec setpriv --reuid=7001 --regid=7001 --clear-groups env -i PATH="$PATH" HOME=/data/hub ROBOS_DATA=/data/hub \
-  ROBOS_URL="${ROBOS_URL:-http://localhost:8470}" robos-hub reset-login

@@ -7,10 +7,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Overview, ProjectInfo, Role, Usage, UsageRow};
+use maisbot_api::{Overview, ProjectInfo, Role, Usage, UsageRow};
 
 use crate::{
-    app::Robos,
+    app::Maisbot,
     look::LOOKS,
     network::{Find, NetworkForm},
     platform,
@@ -72,7 +72,7 @@ pub fn length(minutes: i64) -> String {
     }
 }
 
-impl Robos {
+impl Maisbot {
     /// Which device holds the VM of a session, and the way to another one.
     pub fn render_move(&self, panel: &Panel, cx: &mut Context<Self>) -> Option<Div> {
         let Kind::Session(id) = &panel.kind else { return None };
@@ -101,7 +101,7 @@ impl Robos {
 }
 
 impl Panel {
-    pub fn new(kind: Kind, name: &str, project: Option<&ProjectInfo>, window: &mut Window, cx: &mut Context<Robos>) -> Self {
+    pub fn new(kind: Kind, name: &str, project: Option<&ProjectInfo>, window: &mut Window, cx: &mut Context<Maisbot>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
         let network = project.map(|project| project.network.clone()).unwrap_or_default();
         let network = NetworkForm::new(network, window, cx);
@@ -110,7 +110,7 @@ impl Panel {
     }
 
     /// The empty page with its title.
-    pub fn page(&self, language: Language, cx: &mut Context<Robos>) -> Stateful<Div> {
+    pub fn page(&self, language: Language, cx: &mut Context<Maisbot>) -> Stateful<Div> {
         let text = |key| language.get(key);
         let title = match self.kind {
             Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors => text("settings"),
@@ -143,7 +143,7 @@ impl Panel {
         look: &str,
         // The device of a session or the tools of a project.
         extra: Option<Div>,
-        cx: &mut Context<Robos>,
+        cx: &mut Context<Maisbot>,
     ) -> AnyElement {
         let text = |key| language.get(key);
         let page = self.page(language, cx);
@@ -198,12 +198,12 @@ impl Panel {
         }
     }
 
-    fn save(&self, language: Language, cx: &mut Context<Robos>) -> Button {
+    fn save(&self, language: Language, cx: &mut Context<Maisbot>) -> Button {
         let button = Button::new("panel-save").small().primary().disabled(self.busy).label(language.get("save"));
         button.on_click(cx.listener(|this, _, _, cx| this.save_panel(cx)))
     }
 
-    fn delete(&self, hint: &str, language: Language, error: bool, cx: &mut Context<Robos>) -> Div {
+    fn delete(&self, hint: &str, language: Language, error: bool, cx: &mut Context<Maisbot>) -> Div {
         let busy = self.busy && !error;
         let label = if busy {
             "deleting"
@@ -227,7 +227,7 @@ impl Panel {
         overview: &Overview,
         language: Language,
         look: &str,
-        cx: &mut Context<Robos>,
+        cx: &mut Context<Maisbot>,
     ) -> Stateful<Div> {
         let text = |key| language.get(key);
         let theme = cx.theme();

@@ -3,17 +3,17 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 use anyhow::{Context, Result, bail, ensure};
 
-const NAME: &str = "robos-runner";
-const LABEL: &str = "org.robos.runner";
+const NAME: &str = "maisbot-runner";
+const LABEL: &str = "org.maisbot.runner";
 /// Settings that the started runner keeps.
 const SETTINGS: [&str; 8] = [
     "PATH",
-    "ROBOS_DEVICE",
-    "ROBOS_MAX_VMS",
-    "ROBOS_RUNNER_DATA",
-    "ROBOS_VM_CPUS",
-    "ROBOS_VM_MEMORY",
-    "ROBOS_VM_PREFIX",
+    "MAISBOT_DEVICE",
+    "MAISBOT_MAX_VMS",
+    "MAISBOT_RUNNER_DATA",
+    "MAISBOT_VM_CPUS",
+    "MAISBOT_VM_MEMORY",
+    "MAISBOT_VM_PREFIX",
     "RUST_LOG",
 ];
 
@@ -77,7 +77,7 @@ fn file(system: &System, program: &str, settings: &[(&str, String)], log: &str) 
             // A program path knows no variables, but `$` has to be doubled.
             let program = unit(program).replace('$', "$$");
             format!(
-                "[Unit]\nDescription=robos runner\n\n[Service]\nExecStart={program}\n{all}Restart=on-failure\nRestartSec=30\n\n\
+                "[Unit]\nDescription=Maisbot runner\n\n[Service]\nExecStart={program}\n{all}Restart=on-failure\nRestartSec=30\n\n\
                  [Install]\nWantedBy=default.target\n"
             )
         }
@@ -152,10 +152,12 @@ mod tests {
 
     #[test]
     fn strange_names_stay_names() {
-        let settings = [("ROBOS_DEVICE", "a & \"b\" 100%".to_string())];
+        let settings = [("MAISBOT_DEVICE", "a & \"b\" 100%".to_string())];
         let plist = file(&System::Launchd, "/x <y>/r", &settings, "/l");
         assert!(plist.contains("<string>/x &lt;y&gt;/r</string>") && plist.contains("<string>a &amp; \"b\" 100%</string>"));
         let unit = file(&System::Systemd, "/x $y/r", &settings, "/l");
-        assert!(unit.contains("ExecStart=\"/x $$y/r\"\n") && unit.contains("Environment=\"ROBOS_DEVICE=a & \\\"b\\\" 100%%\"\n"));
+        assert!(
+            unit.contains("ExecStart=\"/x $$y/r\"\n") && unit.contains("Environment=\"MAISBOT_DEVICE=a & \\\"b\\\" 100%%\"\n")
+        );
     }
 }

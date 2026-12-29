@@ -1,12 +1,12 @@
 //! Everything the hub must not forget. The history is only ever appended to.
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, bail};
-use robos_protocol::{
+use maisbot_protocol::{
     Access, AccessKind, CLAUDE, CODEX, Connector, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, Network, NewProject,
     PasskeyInfo, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow, WEB,
 };
@@ -385,9 +385,14 @@ fn role(name: &str) -> Result<Role> {
     })
 }
 
+/// The database in the hub's data folder.
+pub fn file(folder: &Path) -> PathBuf {
+    folder.join("maisbot.db")
+}
+
 impl Db {
-    pub fn open(path: &Path) -> Result<Self> {
-        Self::prepare(Connection::open(path)?)
+    pub fn open(folder: &Path) -> Result<Self> {
+        Self::prepare(Connection::open(file(folder))?)
     }
 
     fn prepare(mut connection: Connection) -> Result<Self> {
@@ -408,7 +413,7 @@ impl Db {
                 tx.pragma_update(None, "user_version", newest as i64)?;
             }
             1..=6 => bail!("the database comes from an early test version; start with an empty data folder"),
-            newer => bail!("the database has version {newer}; it needs a newer robos"),
+            newer => bail!("the database has version {newer}; it needs a newer Maisbot"),
         }
         let latest = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |row| row.get(0))?;
         tx.commit()?;
@@ -1486,19 +1491,18 @@ mod tests {
 
     #[test]
     fn a_restart_keeps_answers_and_waiting_messages() {
-        let folder = std::env::temp_dir().join(format!("robos-db-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("maisbot-db-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("test.db");
         let answer = Entry::Text { text: "done with ünicode".into() };
         let (turn, seq) = {
-            let (db, ..) = fill(Db::open(&path).unwrap(), &["a"]);
+            let (db, ..) = fill(Db::open(&folder).unwrap(), &["a"]);
             let ids = db.queue_turn("a", ("claude", "Claude"), None, "one").unwrap();
             db.start_next("a").unwrap();
             db.append("a", Some(ids.0), &answer).unwrap();
             db.queue_turn("a", ("claude", "Claude"), None, "two").unwrap();
             ids
         };
-        let db = Db::open(&path).unwrap();
+        let db = Db::open(&folder).unwrap();
         let (cut, waiting) = db.recover().unwrap();
         assert_eq!((cut.len(), waiting), (1, vec!["a".to_owned()]));
         let entries: Vec<_> = db.events("a", seq, 10).unwrap().into_iter().map(|r| r.entry).collect();
@@ -1593,8 +1597,8 @@ mod tests {
             id: "c".into(),
             name: "c".into(),
             project: None,
-            target: robos_protocol::ConnectorTarget::Hub,
-            ask: robos_protocol::AskWhen::Never,
+            target: maisbot_protocol::ConnectorTarget::Hub,
+            ask: maisbot_protocol::AskWhen::Never,
             enabled: true,
             secret: false,
             login: false,

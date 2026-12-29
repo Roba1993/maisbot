@@ -19,7 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hyper_util::rt::TokioIo;
-use robos_protocol::{ExecInput, ExecOutput, ExecSpec, Role};
+use maisbot_protocol::{ExecInput, ExecOutput, ExecSpec, Role};
 use serde_bytes::ByteBuf;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -33,12 +33,12 @@ use crate::{
     runner_link::Link,
 };
 
-const COOKIE_NAME: &str = "robos_preview";
+const COOKIE_NAME: &str = "maisbot_preview";
 /// How long a preview stays open after its last request.
 const LIFE: Duration = Duration::from_secs(12 * 3600);
 /// Where the browser of the VM is controlled; nothing to look at.
 const BROWSER: u16 = 9222;
-const START: &str = "/.robos/open/";
+const START: &str = "/.maisbot/open/";
 
 #[derive(Clone)]
 pub struct Target {
@@ -63,6 +63,10 @@ pub fn open(hub: &Hub, who: &Caller, session: &str, port: u16) -> Result<String,
     Ok(format!("{START}{code}"))
 }
 
+fn is_ours(cookie: &str) -> bool {
+    cookie == COOKIE_NAME || cookie == auth::COOKIE_NAME
+}
+
 fn cookie(headers: &HeaderMap) -> Option<&str> {
     cookies(headers).find(|(name, _)| *name == COOKIE_NAME).map(|(_, code)| code)
 }
@@ -84,7 +88,7 @@ pub fn app(hub: Arc<Hub>) -> Router {
 async fn serve(State(hub): State<Arc<Hub>>, request: Request) -> Response {
     if let Some(code) = request.uri().path().strip_prefix(START) {
         if find(&hub, code).is_none() {
-            return (StatusCode::NOT_FOUND, "This preview has ended. Open it again in robos.").into_response();
+            return (StatusCode::NOT_FOUND, "This preview has ended. Open it again in Maisbot.").into_response();
         }
         // The code does not stay in the address, where pages of the preview could see it.
         let cookie = format!("{COOKIE_NAME}={code}; Path=/; HttpOnly; SameSite=Lax{}", hub.auth.secure());
@@ -92,7 +96,7 @@ async fn serve(State(hub): State<Arc<Hub>>, request: Request) -> Response {
         return (StatusCode::SEE_OTHER, headers, [("referrer-policy", "no-referrer")]).into_response();
     }
     let Some(target) = cookie(request.headers()).and_then(|code| find(&hub, code)) else {
-        return (StatusCode::NOT_FOUND, "Open a preview in robos first.").into_response();
+        return (StatusCode::NOT_FOUND, "Open a preview in Maisbot first.").into_response();
     };
     let german = request.headers().get(ACCEPT_LANGUAGE).is_some_and(|languages| languages.as_bytes().starts_with(b"de"));
     match forward(&hub, &target, request).await {
@@ -117,10 +121,10 @@ fn no_answer(port: u16, ports: &[u16], german: bool) -> String {
         }
         (false, true, false) => format!("Nothing runs on port {port} in the VM. Start a server there and load this page again."),
         (false, false, true) => {
-            format!("Auf Port {port} läuft in der VM nichts. Server gibt es auf: {others}. Öffne die Vorschau in robos neu.")
+            format!("Auf Port {port} läuft in der VM nichts. Server gibt es auf: {others}. Öffne die Vorschau in Maisbot neu.")
         }
         (false, false, false) => {
-            format!("Nothing runs on port {port} in the VM. There are servers on: {others}. Open the preview in robos again.")
+            format!("Nothing runs on port {port} in the VM. There are servers on: {others}. Open the preview in Maisbot again.")
         }
     }
 }
@@ -198,7 +202,7 @@ async fn connect(hub: &Hub, target: &Target) -> Result<DuplexStream> {
     let input = exec.input();
     tokio::spawn(async move {
         let send = async {
-            let mut buffer = vec![0; robos_protocol::CHUNK];
+            let mut buffer = vec![0; maisbot_protocol::CHUNK];
             while let Ok(n @ 1..) = from_hub.read(&mut buffer).await {
                 if input.send(ExecInput::Data(ByteBuf::from(&buffer[..n]))).await.is_err() {
                     return;
@@ -259,7 +263,7 @@ fn keep_own_cookies(headers: &mut HeaderMap) {
     headers.remove(SET_COOKIE);
     for value in theirs {
         let name = value.as_bytes().split(|b| *b == b'=').next().unwrap_or_default().trim_ascii();
-        if ![COOKIE_NAME, auth::COOKIE_NAME].iter().any(|own| own.as_bytes() == name) {
+        if std::str::from_utf8(name).is_ok_and(|name| !is_ours(name)) {
             headers.append(SET_COOKIE, value);
         }
     }
@@ -273,9 +277,7 @@ fn clean(headers: &mut HeaderMap, upgrade: Option<&HeaderValue>, port: u16) -> R
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .map(|pair| pair.trim().to_owned())
-        .filter(|pair| {
-            !pair.is_empty() && ![COOKIE_NAME, auth::COOKIE_NAME].contains(&pair.split('=').next().unwrap_or_default().trim())
-        })
+        .filter(|pair| !pair.is_empty() && !is_ours(pair.split('=').next().unwrap_or_default().trim()))
         .collect();
     headers.remove(COOKIE);
     if !cookies.is_empty() {
@@ -323,7 +325,7 @@ mod tests {
     #[test]
     fn the_vm_never_sees_the_code() {
         let mut headers = HeaderMap::new();
-        headers.insert(COOKIE, HeaderValue::from_static("a=1; robos_preview=secret; robos_login=key; b=2"));
+        headers.insert(COOKIE, HeaderValue::from_static("a=1; maisbot_preview=secret; maisbot_login=key; b=2"));
         headers.insert("origin", HeaderValue::from_static("https://hub"));
         assert_eq!(cookie(&headers), Some("secret"));
         clean(&mut headers, None, 3000).unwrap();
@@ -331,7 +333,7 @@ mod tests {
         assert_eq!(headers[HOST], "localhost:3000");
         assert_eq!(headers["origin"], "http://localhost:3000");
         let mut answer = HeaderMap::new();
-        for value in ["robos_login=x; Path=/", " robos_preview=y", "own=1"] {
+        for value in ["maisbot_login=x; Path=/", " maisbot_preview=y", "own=1"] {
             answer.append(SET_COOKIE, HeaderValue::from_static(value));
         }
         keep_own_cookies(&mut answer);

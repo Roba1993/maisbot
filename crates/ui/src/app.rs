@@ -16,7 +16,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{
+use maisbot_api::{
     API_VERSION, Account, Ai, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace,
     LOGIN_NEEDED, Login, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo, TurnRequest, preview_url,
 };
@@ -126,7 +126,7 @@ pub enum State {
     Connected,
 }
 
-pub struct Robos {
+pub struct Maisbot {
     pub settings: Settings,
     pub language: Language,
     pub state: State,
@@ -183,7 +183,7 @@ pub struct Robos {
     _subscriptions: Vec<Subscription>,
 }
 
-impl Robos {
+impl Maisbot {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = platform::load();
         let language = Language::find(&settings.language);
@@ -267,9 +267,9 @@ impl Robos {
         // brings the window back as it was.
         #[cfg(target_os = "macos")]
         {
-            let robos = cx.weak_entity();
+            let maisbot = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| {
-                robos.update(cx, |this, cx| this.hush(window, cx)).ok();
+                maisbot.update(cx, |this, cx| this.hush(window, cx)).ok();
                 cx.hide();
                 false
             });
@@ -893,16 +893,16 @@ impl Robos {
         }
         let shown = current.models.iter().find(|model| Some(&model.name) == used.as_ref());
         let label = shown.map_or(current.name.clone(), |model| format!("{} · {}", current.name, model.label));
-        let robos = cx.entity().downgrade();
+        let maisbot = cx.entity().downgrade();
         let button = Button::new("model").small().ghost().label(label).dropdown_caret(true);
         Some(button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
             let menu = menu.scrollable(true).max_h(px(420.));
             groups.iter().enumerate().fold(menu, |menu, (ix, (ai, name, models))| {
                 let menu = if ix > 0 { menu.separator() } else { menu };
                 models.iter().fold(menu.label(name.clone()), |menu, (model, label, checked)| {
-                    let (robos, ai, model) = (robos.clone(), ai.clone(), model.clone());
+                    let (maisbot, ai, model) = (maisbot.clone(), ai.clone(), model.clone());
                     menu.item(PopupMenuItem::new(label.clone()).checked(*checked).on_click(move |_, _, cx| {
-                        _ = robos.update(cx, |this, cx| {
+                        _ = maisbot.update(cx, |this, cx| {
                             this.ai = Some(ai.clone());
                             match &model {
                                 Some(model) => this.models.insert(ai.clone(), model.clone()),
@@ -1281,7 +1281,7 @@ impl Robos {
     }
 }
 
-impl Render for Robos {
+impl Render for Maisbot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = v_flex().size_full().bg(cx.theme().background).text_color(cx.theme().foreground);
         if let State::LoggedOut(reason) = &self.state {

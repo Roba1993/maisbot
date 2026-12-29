@@ -7,8 +7,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use robos_pair::{Login, pair};
-use robos_protocol::{
+use maisbot_pair::{Login, pair};
+use maisbot_protocol::{
     AccessKind, Call, DeviceLoad, Entry, ExecResult, ExecSpec, FolderPlace, FolderPlan, Internet, Load, NewProject, NewSession,
     Overview, PairRequest, Permission, ProjectInfo, Record, Reply, TurnRequest, TurnStarted, preview_url, title_of,
 };
@@ -25,87 +25,87 @@ mod live;
 mod tools;
 mod words;
 
-const HELP: &str = "robos login <address>                             connect this program to a hub
-robos logout                                      give the key back
-robos status                                      devices, AIs, limits and what is going on
-robos load                                        what devices and VMs use
-robos usage [days]                                tokens by project and AI, usually of 30 days
+const HELP: &str = "maisbot login <address>                             connect this program to a hub
+maisbot logout                                      give the key back
+maisbot status                                      devices, AIs, limits and what is going on
+maisbot load                                        what devices and VMs use
+maisbot usage [days]                                tokens by project and AI, usually of 30 days
 
 Projects
-robos projects                                    list them
-robos project new <name> [<device> <folder>]      create one, if wanted from a folder of a device
-robos project new <name> --chat                   create one without files and VMs, which needs no device
-robos project rename <project> <name>
-robos project internet <project> all|none|<names> where its new VMs may connect to, such as example.com
-robos project local <project> on|off              whether its new VMs reach the network of their device
-robos project files <project> on|off              whether its sessions have files and a VM, or are only chats
-robos project delete <project>                    with all its sessions
-robos folders <device> [folder]                   list folders that the device allows
-robos scan <device> <folder>                      show what a project from this folder would copy
+maisbot projects                                    list them
+maisbot project new <name> [<device> <folder>]      create one, if wanted from a folder of a device
+maisbot project new <name> --chat                   create one without files and VMs, which needs no device
+maisbot project rename <project> <name>
+maisbot project internet <project> all|none|<names> where its new VMs may connect to, such as example.com
+maisbot project local <project> on|off              whether its new VMs reach the network of their device
+maisbot project files <project> on|off              whether its sessions have files and a VM, or are only chats
+maisbot project delete <project>                    with all its sessions
+maisbot folders <device> [folder]                   list folders that the device allows
+maisbot scan <device> <folder>                      show what a project from this folder would copy
 
 Sessions
-robos sessions                                    list them
-robos new <project> <session> [device]            create one, if wanted on a certain device
-robos chat <AI> [--model M] <text>                start a chat that belongs to no project
-robos rename <session> <name>
-robos move <session> <device>                     give it a VM on another device. Its files come along, except for
+maisbot sessions                                    list them
+maisbot new <project> <session> [device]            create one, if wanted on a certain device
+maisbot chat <AI> [--model M] <text>                start a chat that belongs to no project
+maisbot rename <session> <name>
+maisbot move <session> <device>                     give it a VM on another device. Its files come along, except for
                                                   ignored ones
-robos delete <session>                            delete its history, files and VM for good
-robos turn <session> <AI> [--model M] <text>      give an AI a task and watch it
-robos log <session> [--follow]                    show the history, and what else happens
-robos answer <session> once|session|no            answer the agent's question whether it may use a tool
-robos stop <session>                              stop the current and all waiting tasks
-robos diff <session> [from] [to]                  show changes, if wanted between two numbered states
-robos files <session>                             list the files
-robos file <session> <path>                       show a file
-robos apply <session> [--write]                   show what would change in the project's folder, or change it
-robos undo <session>                              take back the last change of the folder
+maisbot delete <session>                            delete its history, files and VM for good
+maisbot turn <session> <AI> [--model M] <text>      give an AI a task and watch it
+maisbot log <session> [--follow]                    show the history, and what else happens
+maisbot answer <session> once|session|no            answer the agent's question whether it may use a tool
+maisbot stop <session>                              stop the current and all waiting tasks
+maisbot diff <session> [from] [to]                  show changes, if wanted between two numbered states
+maisbot files <session>                             list the files
+maisbot file <session> <path>                       show a file
+maisbot apply <session> [--write]                   show what would change in the project's folder, or change it
+maisbot undo <session>                              take back the last change of the folder
 
 VM of a session
-robos console <session>                           open a shell
-robos exec <session> <command> [arguments]        run a single command
-robos preview <session> [<port>]                  open the web server of the VM through the hub; a port if there are several
-robos ports <session>                             ports of the VM with a web server
-robos browser <session> [steps]                   use its browser. Steps: open <address>, back, forward, reload,
+maisbot console <session>                           open a shell
+maisbot exec <session> <command> [arguments]        run a single command
+maisbot preview <session> [<port>]                  open the web server of the VM through the hub; a port if there are several
+maisbot ports <session>                             ports of the VM with a web server
+maisbot browser <session> [steps]                   use its browser. Steps: open <address>, back, forward, reload,
                                                   click <x> <y>, type <text>, key <name>, scroll <pixels>,
                                                   picture <file>; the page has 1280 x 800 pixels
-robos latency <session>                           measure hub to VM and back
+maisbot latency <session>                           measure hub to VM and back
 
 AIs
-robos ais                                         list them with logins, limits and models
-robos ai login <AI> [--console|--key]             log in with a subscription, or to pay by use
-robos ai logout|cancel <AI>                       log out, or give up a login that has started
-robos ai add <name> <address> [--context N] [--key]
+maisbot ais                                         list them with logins, limits and models
+maisbot ai login <AI> [--console|--key]             log in with a subscription, or to pay by use
+maisbot ai logout|cancel <AI>                       log out, or give up a login that has started
+maisbot ai add <name> <address> [--context N] [--key]
                                                   add a server with an OpenAI interface, such as Ollama
-robos ai change <AI> [--name N] [--address A] [--context N] [--key|--no-key]
-robos ai models <AI>                              ask an own server for its models again
-robos ai show|hide <AI> <model>                   whether a model is offered for tasks
-robos ai standard <AI> [model]                    the model for tasks without one
-robos ai on|off|delete <AI>
+maisbot ai change <AI> [--name N] [--address A] [--context N] [--key|--no-key]
+maisbot ai models <AI>                              ask an own server for its models again
+maisbot ai show|hide <AI> <model>                   whether a model is offered for tasks
+maisbot ai standard <AI> [model]                    the model for tasks without one
+maisbot ai on|off|delete <AI>
 
 Tools for the agents
-robos tools [<session>]                           list them, or what the agents of a session may use
-robos tool add <name> http <address>|vm <command>|plugin <file>|robos [options]
-robos tool change <tool> [http <address>|vm <command>|plugin <file>] [options]
+maisbot tools [<session>]                           list them, or what the agents of a session may use
+maisbot tool add <name> http <address>|vm <command>|plugin <file>|maisbot [options]
+maisbot tool change <tool> [http <address>|vm <command>|plugin <file>] [options]
                                                   options: --name N, --project P|all, --ask always|changes|never,
                                                   --key, --no-key
-robos tool login <tool>                           log in at an MCP server
-robos tool on|off|usual <tool>|web [--project P|--session S]
+maisbot tool login <tool>                           log in at an MCP server
+maisbot tool on|off|usual <tool>|web [--project P|--session S]
                                                   switch it everywhere, or only there; usual: no difference there
-robos tool test|log|source|delete <tool>
+maisbot tool test|log|source|delete <tool>
 
 Access
-robos access                                      who is logged in, passkeys and last events
-robos allow <code>                                connect the device or program that shows this code
-robos block <login>                               take the key of a device, browser or program away
-robos new-key <name>                              create a key for a program that uses robos as a tool
-robos remove-passkey <passkey>
-robos new-recovery                                replace the recovery codes
+maisbot access                                      who is logged in, passkeys and last events
+maisbot allow <code>                                connect the device or program that shows this code
+maisbot block <login>                               take the key of a device, browser or program away
+maisbot new-key <name>                              create a key for a program that uses Maisbot as a tool
+maisbot remove-passkey <passkey>
+maisbot new-recovery                                replace the recovery codes
 
 Things are named by their id or name, sessions also as project/session. A task goes on if this program ends.
 --yes answers questions before something is deleted. --key asks for a key, or reads it from the input.
 Changes that need your passkey show a page to open in a browser. The key of this program is kept in
-~/.robos/cli.json; ROBOS_LOGIN names another file.";
+~/.maisbot/cli.json; MAISBOT_LOGIN names another file.";
 
 fn show_plan(plan: &FolderPlan) {
     for file in &plan.files {
@@ -173,7 +173,7 @@ fn permission(word: &str) -> Result<Permission> {
 /// Lets the user answer right here, if there is one.
 fn answer(hub: &Hub, session: &str, id: &str) -> Result<()> {
     if !stdin().is_terminal() {
-        println!("Answer with: robos answer {session} once|session|no");
+        println!("Answer with: maisbot answer {session} once|session|no");
         return Ok(());
     }
     let permission = loop {
@@ -213,7 +213,7 @@ fn follow(hub: &Hub, session: &str, mut after: i64, done: impl Fn(&Record) -> bo
         }
         failures += 1;
         if failures > 30 {
-            bail!("the hub is gone; the task may still run, see: robos log {session}");
+            bail!("the hub is gone; the task may still run, see: maisbot log {session}");
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -417,18 +417,18 @@ fn main() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let file = match env::var_os("ROBOS_LOGIN") {
+    let file = match maisbot_pair::setting("LOGIN") {
         Some(file) => file.into(),
-        None => env::home_dir().context("no home folder; set ROBOS_LOGIN to a file")?.join(".robos/cli.json"),
+        None => maisbot_pair::data_folder()?.join("cli.json"),
     };
     if let ["login", hub] = words[..] {
-        let name = format!("robos, {}", gethostname::gethostname().to_string_lossy());
+        let name = format!("Maisbot, {}", gethostname::gethostname().to_string_lossy());
         let request = PairRequest { kind: AccessKind::App, name, device: None };
-        pair(hub, &request, robos_pair::show)?.save(&file)?;
+        pair(hub, &request, maisbot_pair::show)?.save(&file)?;
         println!("Connected");
         return Ok(());
     }
-    let Login { hub: url, key } = Login::load(&file).context("not connected yet; run: robos login <address>")?;
+    let Login { hub: url, key } = Login::load(&file).context("not connected yet; run: maisbot login <address>")?;
     let hub = Hub { url, key };
     let known = match words[..] {
         ["logout"] => {
@@ -456,7 +456,7 @@ fn main() -> Result<()> {
         _ => general(&hub, &words)? || session(&hub, &words, yes)?,
     };
     if !known {
-        bail!("unknown command, or something is missing or too much; see: robos help");
+        bail!("unknown command, or something is missing or too much; see: maisbot help");
     }
     Ok(())
 }

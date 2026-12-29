@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
-use robos_protocol::Role;
+use maisbot_protocol::Role;
 use tokio::time::sleep;
 
 use crate::{ApiError, Hub, auth::Caller, turns};

@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use robos_protocol::{Local, LocalHello, ToolResult, ToolSpec, Turn};
+use maisbot_protocol::{Local, LocalHello, ToolResult, ToolSpec, Turn};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, UnixStream};
 
@@ -125,7 +125,7 @@ async fn answer(State(offers): State<Offers>, headers: HeaderMap, Json(message):
     let params = &message["params"];
     let result = match message["method"].as_str().unwrap_or_default() {
         "initialize" => Some(json!({"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
-            "serverInfo": {"name": "robos", "version": env!("CARGO_PKG_VERSION")}})),
+            "serverInfo": {"name": "maisbot", "version": env!("CARGO_PKG_VERSION")}})),
         "ping" => Some(json!({})),
         "tools/list" => Some(tools(&offers.socket, turn).await.unwrap_or(json!({"tools": []}))),
         // Every failure goes back to the model, so it can react.

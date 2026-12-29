@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FolderCall, FromRunner, Network, ToRunner, VmError};
+use maisbot_protocol::{CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FolderCall, FromRunner, Network, ToRunner, VmError};
 use serde_bytes::ByteBuf;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},

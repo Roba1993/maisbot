@@ -9,9 +9,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use robos_api::{Entry, Permission, Record};
+use maisbot_api::{Entry, Permission, Record};
 
-use crate::{app::Robos, panels::short, text::Language};
+use crate::{app::Maisbot, panels::short, text::Language};
 
 #[derive(Clone)]
 enum Item {
@@ -67,7 +67,7 @@ impl Chat {
         Self { session, last: 0, items: Vec::new(), list: ListState::new(0, ListAlignment::Bottom, px(400.)) }
     }
 
-    pub fn add(&mut self, record: Record, cx: &mut Context<Robos>) {
+    pub fn add(&mut self, record: Record, cx: &mut Context<Maisbot>) {
         if record.seq <= self.last {
             return;
         }
@@ -144,10 +144,10 @@ impl Chat {
         language: Language,
         may_answer: bool,
         reading: Option<(i64, bool)>,
-        cx: &mut Context<Robos>,
+        cx: &mut Context<Maisbot>,
     ) -> impl IntoElement + use<> {
         let items = Rc::new(self.items.clone());
-        let robos = cx.entity().downgrade();
+        let maisbot = cx.entity().downgrade();
         list(self.list.clone(), move |ix, _, cx| {
             let theme = cx.theme();
             let row = div().w_full().px_4().py_1();
@@ -168,13 +168,13 @@ impl Chat {
                     )
                     .into_any_element(),
                 Item::Text { seq, source, text } => {
-                    let (seq, source, robos) = (*seq, source.clone(), robos.clone());
+                    let (seq, source, maisbot) = (*seq, source.clone(), maisbot.clone());
                     let state = reading.filter(|(entry, _)| *entry == seq);
                     let (icon, hint) =
                         if state.is_some() { (IconName::Square, "read_stop") } else { (IconName::Volume2, "read_aloud") };
                     let read = Button::new(("read", ix)).xsmall().ghost().icon(Icon::new(icon)).tooltip(language.get(hint));
                     let read = read.selected(state.is_some_and(|(_, heard)| heard)).on_click(move |_, window, cx| {
-                        _ = robos.update(cx, |this, cx| this.read_aloud(seq, source.clone(), window, cx));
+                        _ = maisbot.update(cx, |this, cx| this.read_aloud(seq, source.clone(), window, cx));
                     });
                     row.child(
                         h_flex()
@@ -187,12 +187,12 @@ impl Chat {
                     .into_any_element()
                 }
                 Item::Tools { steps, open } => {
-                    let robos = robos.clone();
+                    let maisbot = maisbot.clone();
                     let tools = if steps.len() == 1 { "tools_one" } else { "tools" };
                     let label = format!("{} {} {}", if *open { "▾" } else { "▸" }, steps.len(), language.get(tools));
                     row.child(h_flex().child(Button::new(("tools", ix)).small().ghost().label(label).on_click(
                         move |_, _, cx| {
-                            _ = robos.update(cx, |this, cx| {
+                            _ = maisbot.update(cx, |this, cx| {
                                 if let Some(chat) = &mut this.chat {
                                     chat.toggle(ix);
                                 }
@@ -211,9 +211,9 @@ impl Chat {
                 }
                 Item::Ask { id, tool, detail, answer } => {
                     let button = |name: &'static str, permission: Permission| {
-                        let (robos, id) = (robos.clone(), id.clone());
+                        let (maisbot, id) = (maisbot.clone(), id.clone());
                         Button::new((name, ix)).small().label(language.get(name)).on_click(move |_, _, cx| {
-                            _ = robos.update(cx, |this, _| this.permit(id.clone(), permission));
+                            _ = maisbot.update(cx, |this, _| this.permit(id.clone(), permission));
                         })
                     };
                     let state = match answer {

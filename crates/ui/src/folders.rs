@@ -9,10 +9,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{DeviceInfo, FileState, FolderInfo, FolderList, FolderPlace, FolderPlan, Network, NewProject};
+use maisbot_api::{DeviceInfo, FileState, FolderInfo, FolderList, FolderPlace, FolderPlan, Network, NewProject};
 
 use crate::{
-    app::Robos,
+    app::Maisbot,
     network::{Find, NetworkForm},
     text::Language,
 };
@@ -66,7 +66,7 @@ fn page() -> Stateful<Div> {
 }
 
 impl Picker {
-    pub fn new(files: Files, window: &mut Window, cx: &mut Context<Robos>) -> Self {
+    pub fn new(files: Files, window: &mut Window, cx: &mut Context<Maisbot>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx));
         name.update(cx, |state, cx| state.focus(window, cx));
         let network = NetworkForm::new(Network::default(), window, cx);
@@ -91,7 +91,7 @@ impl Picker {
         Ok(NewProject { folder, network, ..NewProject::named(name) })
     }
 
-    pub fn render(&self, devices: &[DeviceInfo], hub: &str, language: Language, cx: &mut Context<Robos>) -> AnyElement {
+    pub fn render(&self, devices: &[DeviceInfo], hub: &str, language: Language, cx: &mut Context<Maisbot>) -> AnyElement {
         let text = |key| language.get(key);
         let muted = cx.theme().muted_foreground;
         let hint = |text: SharedString| div().w_full().text_sm().text_color(muted).child(text);
@@ -109,7 +109,7 @@ impl Picker {
         let online = devices.iter().any(|device| device.online);
         let missing = self.files != Files::Chat && !online;
         let missing = missing.then(|| {
-            let command = format!("robos-runner connect {hub}");
+            let command = format!("maisbot-runner connect {hub}");
             let copy = Clipboard::new("runner-copy").small().value(command.clone()).tooltip(text("copy"));
             let line = Label::new(command).text_sm().font_family(cx.theme().mono_font_family.clone()).selectable(true);
             v_flex()
@@ -153,7 +153,7 @@ impl Picker {
     }
 
     /// The chosen folder, or the way to it.
-    fn render_folder(&self, devices: &[DeviceInfo], language: Language, cx: &mut Context<Robos>) -> Div {
+    fn render_folder(&self, devices: &[DeviceInfo], language: Language, cx: &mut Context<Maisbot>) -> Div {
         let text = |key| language.get(key);
         let muted = cx.theme().muted_foreground;
         let hint = |text: SharedString| div().text_sm().text_color(muted).child(text);
@@ -200,14 +200,14 @@ impl Picker {
         self.render_list(view, language, cx)
     }
 
-    fn render_list(&self, view: Div, language: Language, cx: &mut Context<Robos>) -> Div {
+    fn render_list(&self, view: Div, language: Language, cx: &mut Context<Maisbot>) -> Div {
         let text = |key| language.get(key);
         let muted = cx.theme().muted_foreground;
         let hint = |text: SharedString| div().text_sm().text_color(muted).child(text);
         let (Some(list), Some(device)) = (&self.list, &self.device) else {
             return view.child(hint(text("loading")));
         };
-        let go = |button: Button, path: Option<String>, cx: &mut Context<Robos>| {
+        let go = |button: Button, path: Option<String>, cx: &mut Context<Maisbot>| {
             let device = device.clone();
             button.on_click(cx.listener(move |this, _, _, cx| this.browse_folders(device.clone(), path.clone(), cx)))
         };
@@ -239,7 +239,7 @@ impl Picker {
 }
 
 impl Plan {
-    pub fn render(&self, language: Language, busy: bool, cx: &mut Context<Robos>) -> AnyElement {
+    pub fn render(&self, language: Language, busy: bool, cx: &mut Context<Maisbot>) -> AnyElement {
         let text = |key| language.get(key);
         let files = &self.plan.files;
         let is = |state: FileState| files.iter().any(|file| file.state == state);

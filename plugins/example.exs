@@ -18,12 +18,12 @@ fn main() -> Object {
 }
 
 fn remember(input: Object) -> Any | Error {
-    let texts = robos::load("texts", [])?;
+    let texts = maisbot::load("texts", [])?;
     texts.push(input.text);
-    robos::store("texts", texts)?;
+    maisbot::store("texts", texts)?;
     ret "remembered";
 }
 
 fn recall(input: Object) -> Any | Error {
-    ret robos::load("texts", []);
+    ret maisbot::load("texts", []);
 }

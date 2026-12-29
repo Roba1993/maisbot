@@ -1,7 +1,7 @@
 //! Projects that come from a folder of a device, and the way back into it.
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
-use robos_protocol::{
+use maisbot_protocol::{
     Entry, FileState, FolderCall, FolderInfo, FolderList, FolderPlace, FolderPlan, FolderState, LastState, NewProject,
     NewSession, Role,
 };

@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use robos_protocol::{Agent, AgentEvent, Turn};
+use maisbot_protocol::{Agent, AgentEvent, Turn};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -142,7 +142,7 @@ impl Web {
             .no_proxy()
             .redirect(redirects)
             .timeout(REQUEST)
-            .user_agent(concat!("Mozilla/5.0 (compatible; robos/", env!("CARGO_PKG_VERSION"), ")"))
+            .user_agent(concat!("Mozilla/5.0 (compatible; maisbot/", env!("CARGO_PKG_VERSION"), ")"))
             .build()?;
         Ok(Self { http, settings, codex })
     }

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-pub use robos_api::*;
+pub use maisbot_api::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_bytes::ByteBuf;
 use tokio::net::UnixStream;

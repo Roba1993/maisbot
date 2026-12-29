@@ -1,5 +1,5 @@
 #!/bin/sh
-# Signs in to the user's own subscription: robos-login claude | codex
+# Signs in to the user's own subscription: maisbot-login claude | codex
 set -eu
 as_agents() {
   cd /data/agents
@@ -9,5 +9,5 @@ as_agents() {
 case "${1:-}" in
   claude) as_agents sh -c 'mkdir -p "$CLAUDE_CONFIG_DIR" && exec claude auth login' ;;
   codex) as_agents sh -c 'mkdir -p "$CODEX_HOME" && exec codex login --device-auth' ;;
-  *) echo "usage: robos-login claude | codex" >&2; exit 1 ;;
+  *) echo "usage: maisbot-login claude | codex" >&2; exit 1 ;;
 esac

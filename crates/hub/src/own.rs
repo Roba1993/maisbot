@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use robos_protocol::{AccessKind, Call, Entry, NewProject, NewSession, Record, Reply, Role, TurnRequest};
+use maisbot_protocol::{AccessKind, Call, Entry, NewProject, NewSession, Record, Reply, Role, TurnRequest};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -252,7 +252,7 @@ pub async fn serve(State(hub): State<Arc<Hub>>, headers: HeaderMap, Json(message
     let params = &message["params"];
     let result = match message["method"].as_str().unwrap_or_default() {
         "initialize" => json!({"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
-            "serverInfo": {"name": "robos", "version": env!("CARGO_PKG_VERSION")}}),
+            "serverInfo": {"name": "maisbot", "version": env!("CARGO_PKG_VERSION")}}),
         "ping" => json!({}),
         "tools/list" => {
             let tool = |tool: OwnTool| {

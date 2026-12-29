@@ -10,7 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
 
-use crate::{app::Robos, changes::fenced, text::Language, tree::Row};
+use crate::{app::Maisbot, changes::fenced, text::Language, tree::Row};
 
 const WIDTH: f32 = 260.;
 const INDENT: f32 = 14.;
@@ -96,14 +96,14 @@ impl Files {
         self.open = None;
     }
 
-    pub fn show(&mut self, path: String, text: Option<String>, cx: &mut Context<Robos>) {
+    pub fn show(&mut self, path: String, text: Option<String>, cx: &mut Context<Maisbot>) {
         let language = path.rsplit_once('.').map_or("", |(_, end)| end);
         let state = text.map(|text| cx.new(|cx| TextViewState::markdown(&fenced(language, text.trim_end()), cx)));
         self.open = Some((path, state));
     }
 
     /// The tree beside the open file. In a narrow window they take turns.
-    pub fn render(&self, language: Language, narrow: bool, cx: &mut Context<Robos>) -> AnyElement {
+    pub fn render(&self, language: Language, narrow: bool, cx: &mut Context<Maisbot>) -> AnyElement {
         let hint = |text: SharedString| {
             let text = div().text_color(cx.theme().muted_foreground).child(text);
             v_flex().size_full().items_center().justify_center().child(text)
@@ -125,7 +125,7 @@ impl Files {
             .into_any_element()
     }
 
-    fn render_file(&self, language: Language, back: bool, cx: &mut Context<Robos>) -> AnyElement {
+    fn render_file(&self, language: Language, back: bool, cx: &mut Context<Maisbot>) -> AnyElement {
         let Some((path, text)) = &self.open else { return div().into_any_element() };
         let back = back.then(|| {
             Button::new("files-back").small().ghost().label("‹").on_click(cx.listener(|this, _, _, cx| {
@@ -143,11 +143,11 @@ impl Files {
         v_flex().size_full().child(title).child(body).into_any_element()
     }
 
-    fn render_tree(&self, cx: &mut Context<Robos>) -> AnyElement {
-        let (lines, robos, open) = (self.lines.clone(), cx.entity().downgrade(), self.path().map(str::to_owned));
+    fn render_tree(&self, cx: &mut Context<Maisbot>) -> AnyElement {
+        let (lines, maisbot, open) = (self.lines.clone(), cx.entity().downgrade(), self.path().map(str::to_owned));
         uniform_list("files", lines.len(), move |range, _, cx| {
             let row = |ix: usize| {
-                let (line, robos) = (lines[ix].clone(), robos.clone());
+                let (line, maisbot) = (lines[ix].clone(), maisbot.clone());
                 let icon = match line.folder {
                     Some(true) => IconName::FolderOpen,
                     Some(false) => IconName::Folder,
@@ -157,7 +157,7 @@ impl Files {
                 let selected = line.folder.is_none() && open.as_ref() == Some(&line.path);
                 let look = Row { selected, ..Row::new(Some(icon), name, 8. + INDENT * line.depth as f32) };
                 let button = Button::new(("file", ix)).on_click(move |_, _, cx| {
-                    _ = robos.update(cx, |this, cx| {
+                    _ = maisbot.update(cx, |this, cx| {
                         match line.folder {
                             Some(_) => this.files.fold(&line.path),
                             None => this.open_file(line.path.clone(), cx),

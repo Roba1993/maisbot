@@ -32,9 +32,9 @@ install -m 755 "/tmp/$uv/uv" "/tmp/$uv/uvx" /usr/local/bin/
 rm -rf /tmp/node.tar.xz /tmp/uv.tar.gz "/tmp/$uv"
 useradd -m -s /bin/bash agent
 install -d -o agent -g agent /work /work/repo
-su agent -c 'git config --global user.name "robos agent" && git config --global user.email agent@robos.invalid && git config --global init.defaultBranch main'
+su agent -c 'git config --global user.name "Maisbot agent" && git config --global user.email agent@maisbot.invalid && git config --global init.defaultBranch main'
 cat > /usr/local/bin/browser <<'END_OF_FILE'
 @browser@END_OF_FILE
-cat > /usr/local/bin/robos-console <<'END_OF_FILE'
+cat > /usr/local/bin/maisbot-console <<'END_OF_FILE'
 @console@END_OF_FILE
-chmod 755 /usr/local/bin/browser /usr/local/bin/robos-console
+chmod 755 /usr/local/bin/browser /usr/local/bin/maisbot-console

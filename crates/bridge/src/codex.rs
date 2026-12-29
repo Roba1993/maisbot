@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
-use robos_protocol::{
+use maisbot_protocol::{
     Account, Agent, AgentEvent, AiLogin, ExecInput, ExecOutput, ExecSpec, Limit, LoginWay, Model, ModelServer, REPO_DIR, Turn,
     Usage,
 };
@@ -166,7 +166,7 @@ impl Server {
             }
         });
         let server = Self { to, next: AtomicU64::new(1), routes, loaded: Default::default(), _child: child };
-        let client = json!({"name": "robos", "title": "robos", "version": env!("CARGO_PKG_VERSION")});
+        let client = json!({"name": "maisbot", "title": "maisbot", "version": env!("CARGO_PKG_VERSION")});
         server.request("initialize", json!({"clientInfo": client, "capabilities": {"experimentalApi": true}})).await?;
         server.to.send(json!({"method": "initialized", "params": {}})).ok();
         Ok(Arc::new(server))
@@ -240,7 +240,7 @@ fn event(message: &Value) -> Option<AgentEvent> {
 }
 
 /// Name of the user's model server in the settings of Codex.
-const OWN: &str = "robos_own";
+const OWN: &str = "maisbot_own";
 
 fn provider(server: &ModelServer, address: &str) -> Value {
     json!({"name": server.name, "base_url": address, "wire_api": "responses",
@@ -541,7 +541,7 @@ async fn connect(stream: TcpStream, settings: &Settings, tokens: Shared<HashSet<
                 _ => continue,
             };
             line.push(b'\n');
-            for chunk in line.chunks(robos_protocol::CHUNK) {
+            for chunk in line.chunks(maisbot_protocol::CHUNK) {
                 tx.send(&ExecInput::Data(ByteBuf::from(chunk))).await?;
             }
         }

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Shows a code for a new passkey when all others are lost: docker compose exec maisbot maisbot-reset-login
+set -eu
+exec setpriv --reuid=7001 --regid=7001 --clear-groups env -i PATH="$PATH" HOME=/data/hub MAISBOT_DATA=/data/hub \
+  MAISBOT_URL="${MAISBOT_URL:-http://localhost:8470}" maisbot-hub reset-login

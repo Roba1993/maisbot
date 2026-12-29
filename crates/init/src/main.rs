@@ -19,7 +19,7 @@ use tokio::{
 const HUB: u32 = 7001;
 const AGENTS: u32 = 7002;
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
-const SOCKET: &str = "/run/robos/hub.sock";
+const SOCKET: &str = "/run/maisbot/hub.sock";
 
 /// Creates a folder that belongs to one user only, or changes an existing one.
 fn folder(path: &str, user: u32, group: u32, mode: u32) -> Result<()> {
@@ -31,18 +31,18 @@ fn folder(path: &str, user: u32, group: u32, mode: u32) -> Result<()> {
 }
 
 fn hub() -> Command {
-    let mut command = Command::new("/usr/local/bin/robos-hub");
+    let mut command = Command::new("/usr/local/bin/maisbot-hub");
     command.uid(HUB).gid(HUB).env_clear().envs([
         ("PATH", PATH),
         ("HOME", "/data/hub"),
-        ("ROBOS_DATA", "/data/hub"),
-        ("ROBOS_SOCKET", SOCKET),
-        ("ROBOS_LISTEN", "0.0.0.0:8470"),
-        ("ROBOS_PREVIEW_LISTEN", "0.0.0.0:8471"),
-        ("ROBOS_WEB", "/usr/local/share/robos/web"),
+        ("MAISBOT_DATA", "/data/hub"),
+        ("MAISBOT_SOCKET", SOCKET),
+        ("MAISBOT_LISTEN", "0.0.0.0:8470"),
+        ("MAISBOT_PREVIEW_LISTEN", "0.0.0.0:8471"),
+        ("MAISBOT_WEB", "/usr/local/share/maisbot/web"),
     ]);
     // What the owner of the container may change.
-    for name in ["ROBOS_URL", "ROBOS_BEHIND_PROXY", "ROBOS_PREVIEW_PORT", "ROBOS_MAX_AGENTS"] {
+    for name in ["MAISBOT_URL", "MAISBOT_BEHIND_PROXY", "MAISBOT_PREVIEW_PORT", "MAISBOT_MAX_AGENTS"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
@@ -51,13 +51,13 @@ fn hub() -> Command {
 }
 
 fn agents() -> Command {
-    let mut command = Command::new("/usr/local/bin/robos-bridge");
+    let mut command = Command::new("/usr/local/bin/maisbot-bridge");
     command.uid(AGENTS).gid(AGENTS).env_clear().envs([
         ("PATH", PATH),
         ("HOME", "/data/agents"),
         ("LANG", "C.UTF-8"),
-        ("ROBOS_AGENT_DATA", "/data/agents"),
-        ("ROBOS_SOCKET", SOCKET),
+        ("MAISBOT_AGENT_DATA", "/data/agents"),
+        ("MAISBOT_SOCKET", SOCKET),
     ]);
     command
 }
@@ -90,9 +90,9 @@ async fn supervise(name: &str, command: fn() -> Command, mut stop: watch::Receiv
         }
         wait = if started.elapsed() > Duration::from_secs(60) { 1 } else { (wait * 2).min(30) };
         match result {
-            Ok(status) => eprintln!("robos: {name} ended ({status}), restart in {wait} s"),
+            Ok(status) => eprintln!("maisbot: {name} ended ({status}), restart in {wait} s"),
             Err(error) => {
-                eprintln!("robos: {name} could not run ({error:#}), next attempt in {wait} s")
+                eprintln!("maisbot: {name} could not run ({error:#}), next attempt in {wait} s")
             }
         }
         tokio::select! { () = sleep(Duration::from_secs(wait)) => {}, _ = stop.changed() => {} }
@@ -104,7 +104,7 @@ async fn main() -> Result<()> {
     folder("/data/hub", HUB, HUB, 0o700)?;
     folder("/data/agents", AGENTS, AGENTS, 0o700)?;
     // Files in this folder get its group, so the agents may open the hub's socket.
-    folder("/run/robos", HUB, AGENTS, 0o2750)?;
+    folder("/run/maisbot", HUB, AGENTS, 0o2750)?;
     let (stop, stopped) = watch::channel(false);
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;

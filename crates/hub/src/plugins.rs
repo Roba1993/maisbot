@@ -1,5 +1,5 @@
 //! Plugins: ExS scripts in a WebAssembly sandbox. They offer tools to agents, react when a task ends, or run regularly.
-//! A plugin only reaches the hosts that it names, its own key and values, and what `robos.exs` offers.
+//! A plugin only reaches the hosts that it names, its own key and values, and what `maisbot.exs` offers.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     pin::Pin,
@@ -13,7 +13,7 @@ use exs::{
     Sources,
     libs::http::{HttpRequest, HttpResponse, HttpTransport, TransportFuture},
 };
-use robos_protocol::{AccessKind, ConnectorTarget, Entry, ExecSpec, LogLine, ToolResult};
+use maisbot_protocol::{AccessKind, ConnectorTarget, Entry, ExecSpec, LogLine, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -182,7 +182,7 @@ fn compile(source: &str) -> Result<Vec<u8>> {
     ensure!(source.len() <= SOURCE, "the plugin is too large");
     let mut sources = Sources::new();
     exs::libs::add_to(&mut sources);
-    sources.add_library("robos", include_str!("robos.exs"));
+    sources.add_library("maisbot", include_str!("maisbot.exs"));
     let options = CompileOptions::default().resolver(&sources);
     exs::compile(Source::new("plugin.exs", source), options)
         .map(|module| module.wasm)
@@ -217,7 +217,7 @@ fn check_manifest(manifest: &Manifest, source: &str) -> Result<()> {
 }
 
 fn host_error(error: impl std::fmt::Display) -> ExsError {
-    ExsError::recoverable("RobosError", error.to_string())
+    ExsError::recoverable("MaisbotError", error.to_string())
 }
 
 #[derive(Deserialize)]
@@ -247,12 +247,12 @@ fn register(registry: &mut Registry, hosts: &[String], place: Option<(&Arc<Hub>,
     let id = stored.connector.id.clone();
 
     let key = stored.secret.clone();
-    registry.fn_sync("robos.key", move |(): ()| Ok(key.clone()))?;
-    registry.fn_sync("robos.load", {
+    registry.fn_sync("maisbot.key", move |(): ()| Ok(key.clone()))?;
+    registry.fn_sync("maisbot.load", {
         let (hub, id) = (hub.clone(), id.clone());
         move |name: String| hub.db.plugin_value(&id, &name).map_err(host_error)
     })?;
-    registry.fn_sync("robos.store", {
+    registry.fn_sync("maisbot.store", {
         let (hub, id) = (hub.clone(), id.clone());
         move |StoreRequest { name, value }| {
             let value = (!value.is_null()).then(|| value.to_string());
@@ -262,14 +262,14 @@ fn register(registry: &mut Registry, hosts: &[String], place: Option<(&Arc<Hub>,
             hub.db.set_plugin_value(&id, &name, value.as_deref(), VALUES).map_err(host_error)
         }
     })?;
-    registry.fn_sync("robos.log", {
+    registry.fn_sync("maisbot.log", {
         let (hub, id) = (hub.clone(), id.clone());
         move |value: Value| {
             hub.plugins.log(&id, &value.as_str().map_or_else(|| value.to_string(), Into::into));
             Ok(())
         }
     })?;
-    registry.fn_async("robos.run", {
+    registry.fn_async("maisbot.run", {
         let (hub, session) = (hub.clone(), session.map(str::to_owned));
         move |command: String| {
             let (hub, session) = (hub.clone(), session.clone());
@@ -285,7 +285,7 @@ fn register(registry: &mut Registry, hosts: &[String], place: Option<(&Arc<Hub>,
             }
         }
     })?;
-    registry.fn_async("robos.call", {
+    registry.fn_async("maisbot.call", {
         let (hub, session, id) = (hub.clone(), session.map(str::to_owned), id);
         let who = Caller { key: String::new(), user: stored.user.clone(), kind: AccessKind::Mcp, device: None };
         let who = Arc::new(who);
@@ -507,7 +507,7 @@ pub async fn clock(hub: Arc<Hub>, pause: Duration) {
 
 #[cfg(test)]
 mod tests {
-    use robos_protocol::{AskWhen, Connector};
+    use maisbot_protocol::{AskWhen, Connector};
 
     use super::*;
     use crate::tests::{login, start};
@@ -527,20 +527,20 @@ fn main() -> Object {
         every: 5,
     };
 }
-fn add(input: Object) -> Object { ret { sum: input.a + 1, key: robos::key() }; }
+fn add(input: Object) -> Object { ret { sum: input.a + 1, key: maisbot::key() }; }
 fn count(input: Object) -> Int | Error {
-    let last = robos::load("count", 0)?;
-    robos::store("count", last + 1)?;
+    let last = maisbot::load("count", 0)?;
+    maisbot::store("count", last + 1)?;
     ret last + 1;
 }
 fn steal(input: Object) -> Any | Error { ret http::get("https://example.org/")?.text(); }
 fn spin(input: Object) { while true {} }
 fn many(input: Object) -> Any | Error {
-    for i in 0..40 { robos::call("create_project", { name: "p" })?; }
+    for i in 0..40 { maisbot::call("create_project", { name: "p" })?; }
     ret "all";
 }
-fn on_done(event: Object) -> Any | Error { ret robos::log(event.state + " " + event.title); }
-fn on_time() -> Any | Error { ret robos::log("time"); }
+fn on_done(event: Object) -> Any | Error { ret maisbot::log(event.state + " " + event.title); }
+fn on_time() -> Any | Error { ret maisbot::log("time"); }
 "#;
 
     fn stored(user: &str, source: &str) -> Stored {
@@ -684,7 +684,7 @@ fn on_time() -> Any | Error { ret robos::log("time"); }
             ("fn main() { ret { tols: [] }; }", "tols"),
             ("fn main() { ret { done: true }; }", "no function on_done"),
             (r#"fn main() { ret { tools: [{ name: "a b", description: "" }] }; }"#, "no name"),
-            (r#"fn main() { ret robos::load("x", 1)?; }"#, "main"),
+            (r#"fn main() { ret maisbot::load("x", 1)?; }"#, "main"),
         ] {
             let error = plugins.load(&stored("u", source)).await.err().expect(source);
             assert!(format!("{error:#}").contains(part), "{error:#}");

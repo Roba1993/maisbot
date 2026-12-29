@@ -10,11 +10,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Access, AccessKind, Call, PairInfo, Reply};
+use maisbot_api::{Access, AccessKind, Call, PairInfo, Reply};
 use serde_json::Value;
 
 use crate::{
-    app::{Pending, Robos, State},
+    app::{Maisbot, Pending, State},
     panels::{Kind, length},
     platform::{self, Paired, WEB},
     text::Language,
@@ -70,7 +70,7 @@ pub struct AccessView {
 }
 
 impl AccessView {
-    pub fn new(window: &mut Window, cx: &mut Context<Robos>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Maisbot>) -> Self {
         let code = cx.new(|cx| InputState::new(window, cx));
         let name = cx.new(|cx| InputState::new(window, cx).default_value("Passkey"));
         let program = cx.new(|cx| InputState::new(window, cx));
@@ -104,7 +104,7 @@ fn codes(answer: &Value) -> Option<Vec<String>> {
     serde_json::from_value(answer["recovery"].clone()).ok()
 }
 
-impl Robos {
+impl Maisbot {
     /// Does something of the page, such as using a passkey, and goes on with its answer.
     fn page(
         &mut self,
@@ -307,7 +307,9 @@ impl Robos {
         let busy = self.access.busy;
         let field =
             |state, label| v_flex().gap_1().child(Input::new(state).aria_label(text(label))).child(self.hint(text(label), cx));
-        let form = v_flex().w(px(340.)).max_w_full().p_4().gap_3().child(div().text_xl().child("robos"));
+        let form = v_flex().w(px(340.)).max_w_full().p_4().gap_3();
+        let form =
+            form.child(v_flex().items_center().gap_1().child(crate::logo::large(cx)).child(div().text_xl().child("Maisbot")));
         let main = |id: &'static str, label| Button::new(id).primary().disabled(busy).label(text(label));
         let form = match &self.access.step {
             Step::Ask if WEB => {

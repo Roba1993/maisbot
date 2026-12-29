@@ -11,9 +11,9 @@ use super::{scope, text_of};
 
 /// The storage of the voices. Raise the number when a model file changes, older storages are
 /// deleted.
-pub(crate) const VOICE: &str = "robos-voice-1";
+pub(crate) const VOICE: &str = "maisbot-voice-1";
 /// The storage of the recognition. The number works in the same way.
-pub(crate) const HEARING: &str = "robos-hearing-1";
+pub(crate) const HEARING: &str = "maisbot-hearing-1";
 /// Bytes per entry. Some browsers refuse entries from about 256 MB.
 const PART: usize = 128 << 20;
 

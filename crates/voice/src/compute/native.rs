@@ -122,8 +122,8 @@ pub(super) async fn bytes(file: &File) -> Result<Vec<u8>, String> {
 
 /// The folder where models stay, so that they are downloaded only once.
 fn folder() -> Result<PathBuf, String> {
-    let folder = env::var_os("ROBOS_VOICE_DATA").map(PathBuf::from);
-    folder.or_else(|| Some(env::home_dir()?.join(".robos/voice"))).ok_or_else(|| "there is no home folder".into())
+    let folder = env::var_os("MAISBOT_VOICE_DATA").map(PathBuf::from);
+    folder.or_else(|| Some(env::home_dir()?.join(".maisbot/voice"))).ok_or_else(|| "there is no home folder".into())
 }
 
 /// Loads files from the disk or from the hub.

@@ -53,7 +53,7 @@ mod native {
     use std::{env, fs, path::PathBuf, time::Duration};
 
     use futures_util::{SinkExt, StreamExt};
-    use robos_api::{AccessKind, PairRequest};
+    use maisbot_api::{AccessKind, PairRequest};
     use tokio_tungstenite::{connect_async, tungstenite::Message};
 
     use super::*;
@@ -93,13 +93,13 @@ mod native {
 
     pub fn pair(hub: &str) -> UnboundedReceiver<Paired> {
         let (send, steps) = unbounded();
-        let (hub, name) = (hub.to_owned(), format!("robos, {}", gethostname::gethostname().to_string_lossy()));
+        let (hub, name) = (hub.to_owned(), format!("Maisbot, {}", gethostname::gethostname().to_string_lossy()));
         std::thread::spawn(move || {
             let request = PairRequest { kind: AccessKind::App, name, device: None };
             let show = |code: &str, link: &str| {
                 drop(send.unbounded_send(Paired::Code { code: code.into(), link: link.into() }));
             };
-            let result = robos_pair::pair(&hub, &request, show);
+            let result = maisbot_pair::pair(&hub, &request, show);
             let result = result.map_or_else(|error| Paired::Failed(format!("{error:#}")), |login| Paired::Key(login.key));
             send.unbounded_send(result).ok();
         });
@@ -111,7 +111,7 @@ mod native {
     }
 
     fn path() -> Option<PathBuf> {
-        let folder = env::var_os("ROBOS_UI_DATA").map(PathBuf::from).or_else(|| Some(env::home_dir()?.join(".robos")))?;
+        let folder = maisbot_pair::setting("UI_DATA").map(PathBuf::from).or_else(|| maisbot_pair::data_folder().ok())?;
         Some(folder.join("ui.json"))
     }
 
@@ -130,7 +130,7 @@ mod native {
     pub fn save(settings: &Settings) {
         let Some(path) = path() else { return };
         let data = serde_json::to_vec(settings).expect("settings serialize");
-        if let Err(error) = robos_pair::save_private(&path, &data) {
+        if let Err(error) = maisbot_pair::save_private(&path, &data) {
             eprintln!("settings not saved: {error:#}");
         }
     }
@@ -146,7 +146,7 @@ mod web {
 
     use super::*;
 
-    const KEY: &str = "robos";
+    const KEY: &str = "maisbot";
 
     pub fn connect(url: String) -> Connection {
         let (send, mut outgoing) = unbounded::<String>();
@@ -198,7 +198,7 @@ mod web {
     /// Runs a function of the page, which speaks JSON; see `index.html`.
     pub async fn page(action: &str, values: Vec<Option<String>>) -> Result<serde_json::Value, String> {
         let run = async || {
-            let functions = js_sys::Reflect::get(&window().expect("runs in a page"), &"robos".into())?;
+            let functions = js_sys::Reflect::get(&window().expect("runs in a page"), &"maisbot".into())?;
             let function: js_sys::Function = js_sys::Reflect::get(&functions, &action.into())?.dyn_into()?;
             let values: js_sys::Array = values.into_iter().map(|value| value.map_or(JsValue::NULL, Into::into)).collect();
             let promise: js_sys::Promise = function.apply(&JsValue::NULL, &values)?.dyn_into()?;
@@ -222,7 +222,8 @@ mod web {
 
     pub fn load() -> Settings {
         let window = window().expect("runs in a page");
-        let stored = window.local_storage().ok().flatten().and_then(|storage| storage.get_item(KEY).ok().flatten());
+        let storage = window.local_storage().ok().flatten();
+        let stored = storage.and_then(|storage| storage.get_item(KEY).ok().flatten());
         let mut settings: Settings = stored.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         // The page always talks to the hub that it came from.
         settings.hub = window.location().origin().unwrap_or_default();

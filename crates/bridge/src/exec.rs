@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecSpec, Local, LocalHello, LocalReceiver, LocalSender};
+use maisbot_protocol::{CHUNK, ExecInput, ExecOutput, ExecSpec, Local, LocalHello, LocalReceiver, LocalSender};
 use serde_bytes::ByteBuf;
 use tokio::net::UnixStream;
 

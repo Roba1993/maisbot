@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use robos_protocol::{
+use maisbot_protocol::{
     API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, Entry, LOGIN_NEEDED, Login, Overview,
     Reply, Role, Scope, ServerMessage, Tool, TurnStarted, WEB,
 };

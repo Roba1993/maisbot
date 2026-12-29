@@ -5692,6 +5692,205 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
+name = "maisbot"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossterm",
+ "futures-util",
+ "gethostname",
+ "maisbot-pair",
+ "maisbot-protocol",
+ "rpassword",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "ureq",
+]
+
+[[package]]
+name = "maisbot-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "maisbot-bridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "encoding_rs",
+ "futures-util",
+ "htmd",
+ "maisbot-protocol",
+ "rand 0.9.5",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "maisbot-hub"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "exs",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "maisbot-protocol",
+ "p256",
+ "rand 0.9.5",
+ "reqwest 0.13.5",
+ "rmcp",
+ "rusqlite",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "webauthn-rs",
+]
+
+[[package]]
+name = "maisbot-init"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tokio",
+]
+
+[[package]]
+name = "maisbot-pair"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "maisbot-api",
+ "serde",
+ "serde_json",
+ "tungstenite 0.28.0",
+]
+
+[[package]]
+name = "maisbot-protocol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures-util",
+ "maisbot-api",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "maisbot-runner"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "gethostname",
+ "maisbot-pair",
+ "maisbot-protocol",
+ "maisbot-vm",
+ "rand 0.9.5",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sysinfo 0.40.5",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "maisbot-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "console_error_panic_hook",
+ "futures-channel",
+ "futures-util",
+ "gethostname",
+ "gpui-kit",
+ "image",
+ "js-sys",
+ "maisbot-api",
+ "maisbot-pair",
+ "maisbot-voice",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "vt100",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "maisbot-vm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "maisbot-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "maisbot-voice"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "fancy-regex 0.17.0",
+ "futures",
+ "getrandom 0.3.4",
+ "gloo-timers",
+ "js-sys",
+ "ptts",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tract-gpu",
+ "tract-onnx",
+ "tract-wgpu",
+ "unicode-normalization",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "xn",
+]
+
+[[package]]
 name = "maplit"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8304,205 +8503,6 @@ checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
 dependencies = [
  "rmp",
  "serde",
-]
-
-[[package]]
-name = "robos"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "crossterm",
- "futures-util",
- "gethostname",
- "robos-pair",
- "robos-protocol",
- "rpassword",
- "serde",
- "serde_bytes",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.28.0",
- "ureq",
-]
-
-[[package]]
-name = "robos-api"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "robos-bridge"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "encoding_rs",
- "futures-util",
- "htmd",
- "rand 0.9.5",
- "reqwest 0.13.5",
- "robos-protocol",
- "serde",
- "serde_bytes",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.28.0",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "robos-hub"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.23.1",
- "bytes",
- "exs",
- "futures-util",
- "hyper",
- "hyper-util",
- "p256",
- "rand 0.9.5",
- "reqwest 0.13.5",
- "rmcp",
- "robos-protocol",
- "rusqlite",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2 0.11.3",
- "subtle",
- "tokio",
- "tokio-tungstenite 0.28.0",
- "tower",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "webauthn-rs",
-]
-
-[[package]]
-name = "robos-init"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "tokio",
-]
-
-[[package]]
-name = "robos-pair"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "robos-api",
- "serde",
- "serde_json",
- "tungstenite 0.28.0",
-]
-
-[[package]]
-name = "robos-protocol"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "futures-util",
- "rmp-serde",
- "robos-api",
- "serde",
- "serde_bytes",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "robos-runner"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "gethostname",
- "rand 0.9.5",
- "robos-pair",
- "robos-protocol",
- "robos-vm",
- "serde",
- "serde_bytes",
- "serde_json",
- "sysinfo 0.40.5",
- "tokio",
- "tokio-tungstenite 0.28.0",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "robos-ui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "console_error_panic_hook",
- "futures-channel",
- "futures-util",
- "gethostname",
- "gpui-kit",
- "image",
- "js-sys",
- "robos-api",
- "robos-pair",
- "robos-voice",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.28.0",
- "vt100",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "zune-jpeg",
-]
-
-[[package]]
-name = "robos-vm"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "robos-protocol",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "robos-voice"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "fancy-regex 0.17.0",
- "futures",
- "getrandom 0.3.4",
- "gloo-timers",
- "js-sys",
- "ptts",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "thiserror 2.0.27",
- "tract-gpu",
- "tract-onnx",
- "tract-wgpu",
- "unicode-normalization",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "xn",
 ]
 
 [[package]]

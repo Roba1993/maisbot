@@ -1,13 +1,13 @@
-# robos: Bauplan für Version 1
+# maisbot: Bauplan für Version 1
 
 Stand: 28.12.2026. Grundlage sind unsere Absprachen sowie zwei Vorversuche (Test 1: Agenten außerhalb der VM, Test 2: GPUI im Browser; beide bestanden, Code nur noch im Git-Verlauf).
 Mit **Vorschlag** markierte Punkte haben wir noch nicht besprochen.
 
 ## 1. Ziel
 
-robos ist ein eigenständiges Open-Source-Projekt. Es besteht aus einem Server, beliebig vielen Geräten und einer Oberfläche und setzt keine bestimmte Hardware voraus.
+Maisbot ist ein eigenständiges Open-Source-Projekt. Es besteht aus einem Server, beliebig vielen Geräten und einer Oberfläche und setzt keine bestimmte Hardware voraus.
 
-Du öffnest robos als App oder im Browser, legst aus einem Ordner ein Projekt an und startest darin eine oder mehrere Sessions mit Claude Code oder Codex. Jede Session arbeitet in ihrer eigenen VM. Du siehst die Änderungen, kommentierst einzelne Zeilen und übernimmst das Ergebnis per Klick in deinen Ordner. Der gesamte Verlauf liegt auf dem Server.
+Du öffnest Maisbot als App oder im Browser, legst aus einem Ordner ein Projekt an und startest darin eine oder mehrere Sessions mit Claude Code oder Codex. Jede Session arbeitet in ihrer eigenen VM. Du siehst die Änderungen, kommentierst einzelne Zeilen und übernimmst das Ergebnis per Klick in deinen Ordner. Der gesamte Verlauf liegt auf dem Server.
 
 **Version 1 ist fertig, wenn das alles im Alltag klappt:**
 
@@ -66,14 +66,14 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen o
 2. Der Runner startet die VM der Session oder weckt sie auf.
 3. Der Hub gibt die Nachricht an den Bereich "agents". Codex oder Claude denkt dort und schickt jeden Werkzeugaufruf über Brücke, Hub und Runner in genau diese VM.
 4. Text, Werkzeugaufrufe und Status laufen live in alle offenen Fenster.
-5. Nach jeder Antwort hält robos den Stand der Dateien in der VM als Git-Stand fest, auch wenn die KI nichts committet hat.
+5. Nach jeder Antwort hält Maisbot den Stand der Dateien in der VM als Git-Stand fest, auch wenn die KI nichts committet hat.
 6. Du siehst den Diff. Zeilenkommentare gehen gesammelt oder einzeln als nächste Nachricht an die KI.
 
 ### Anbindung der Agenten
 
 - **Codex:** ein dauerhafter `codex app-server` für alle Sessions. Der Hub meldet jede VM mit `environment/add` an, Chats laufen über `thread/start` und `thread/resume`. In der VM läuft `codex exec-server`. Der lokale Ausführungsort bleibt abgeschaltet.
 - **Claude Code:** ein Prozess je aktiver Session, eigene Werkzeuge aus. Ersatz sind die MCP-Werkzeuge der Brücke: Befehl ausführen, Lesen, Schreiben, Ändern, dazu neu Suchen und Hintergrundbefehle. Fortsetzen über `--resume`.
-- **Projektregeln:** Codex liest `AGENTS.md` aus der VM, soweit Meilenstein 6 das bestätigt. Bei Claude liest robos `CLAUDE.md` aus der VM und gibt sie als Text mit. Hooks, Skills und MCP-Server aus dem Repo werden in Version 1 **nicht** ausgeführt, weil sie sonst neben deinen Logins laufen würden.
+- **Projektregeln:** Codex liest `AGENTS.md` aus der VM, soweit Meilenstein 6 das bestätigt. Bei Claude liest Maisbot `CLAUDE.md` aus der VM und gibt sie als Text mit. Hooks, Skills und MCP-Server aus dem Repo werden in Version 1 **nicht** ausgeführt, weil sie sonst neben deinen Logins laufen würden.
 
 ## 4. Daten
 
@@ -99,8 +99,8 @@ Folgen: Ist ein Gerät aus oder eine VM gelöscht, bleibt der letzte abgeglichen
 ## 5. Ordner und Git
 
 **Einlesen**
-- Ist der Ordner ein Git-Repo, übernimmt robos die Historie in die VM. Noch nicht committete Änderungen kommen als eigener Stand dazu.
-- Sonst legt robos in der VM ein Git-Repo an. In deinem Ordner entsteht nichts.
+- Ist der Ordner ein Git-Repo, übernimmt Maisbot die Historie in die VM. Noch nicht committete Änderungen kommen als eigener Stand dazu.
+- Sonst legt Maisbot in der VM ein Git-Repo an. In deinem Ordner entsteht nichts.
 - `.gitignore` gilt. Dateien, die nach Geheimnissen aussehen (`.env`, Schlüssel), bleiben draußen und werden dir gezeigt.
 - Du siehst Anzahl und Größe, bevor etwas übertragen wird.
 
@@ -110,7 +110,7 @@ Folgen: Ist ein Gerät aus oder eine VM gelöscht, bleibt der letzte abgeglichen
 3. Der Runner sichert die betroffenen Dateien und schreibt erst dann. Die letzte Übernahme lässt sich rückgängig machen.
 4. Pfade außerhalb des Ordners und Verknüpfungen nach außen werden abgelehnt.
 
-robos committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar nicht.
+Maisbot committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar nicht.
 
 ## 6. VMs
 
@@ -120,7 +120,7 @@ robos committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar nic
 - Verliert der Runner den Hub länger als 5 Minuten (**Vorschlag**), hält er seine VMs an.
 - **Internet:** in den VMs offen, pro Projekt abschaltbar oder auf bestimmte Adressen begrenzbar. Das lokale Netz ist gesperrt und lässt sich pro Projekt freigeben. Das Gerät selbst und andere VMs sind immer gesperrt. Folge: Bösartiger Code in einem Projekt könnte dessen Dateien ins Internet schicken. Deine Logins und Ordner erreicht er nicht. Bevor später fremde Git-Issues Läufe starten, wird der Zugang für diese Läufe wieder enger.
 - **Browser:** Jede VM hat einen eigenen Browser. Die KI bedient ihn über Werkzeuge, du siehst ihn in der Oberfläche und kannst selbst klicken und tippen.
-- **Port-Vorschau:** Ein Webserver in der VM ist über den Hub erreichbar. robos findet den Port selbst; der Knopf zeigt, ob ein Webserver läuft. Sein Inhalt gilt als fremd und läuft deshalb unter einem anderen Ursprung als die Oberfläche, ohne Zugriff auf deren Anmeldung.
+- **Port-Vorschau:** Ein Webserver in der VM ist über den Hub erreichbar. Maisbot findet den Port selbst; der Knopf zeigt, ob ein Webserver läuft. Sein Inhalt gilt als fremd und läuft deshalb unter einem anderen Ursprung als die Oberfläche, ohne Zugriff auf deren Anmeldung.
 - microsandbox steckt hinter einer eigenen Schnittstelle und bleibt austauschbar.
 
 ## 7. Sicherheit
@@ -133,7 +133,7 @@ robos committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar nic
 
 ### Öffentlicher Zugang
 
-robos ist über deine eigene Adresse aus dem Internet erreichbar, mit öffentlichem Zertifikat an einem vorgeschalteten Reverse Proxy. Wer hineinkommt, steuert KIs und sieht deinen Code. Deshalb gilt:
+Maisbot ist über deine eigene Adresse aus dem Internet erreichbar, mit öffentlichem Zertifikat an einem vorgeschalteten Reverse Proxy. Wer hineinkommt, steuert KIs und sieht deinen Code. Deshalb gilt:
 
 - **Anmeldung nur mit Passkey**, also Touch ID, Face ID oder Sicherheitsschlüssel. Es gibt kein Passwort, das man erraten oder abfischen kann. Grundlage ist die fertige Bibliothek `webauthn-rs`.
 - **Ersteinrichtung** nur mit einem Einmalcode aus dem Container-Protokoll. Danach ist die Registrierung geschlossen. Weitere Passkeys fügst du angemeldet hinzu.
@@ -144,13 +144,13 @@ robos ist über deine eigene Adresse aus dem Internet erreichbar, mit öffentlic
 - **Bremse und Protokoll:** Fehlversuche werden gebremst. Jede Anmeldung steht mit Zeit, Gerät und Adresse im Protokoll.
 - **Prüfung vor der Freigabe:** Erst nach bestandenem Meilenstein 7 wird die Adresse öffentlich.
 
-**Einstellungen am Reverse Proxy:** WebSocket-Header einschalten, HTTP auf HTTPS umleiten und HSTS aktivieren. robos hält die Verbindungen mit Lebenszeichen offen und vertraut Adressangaben nur vom Proxy. Der Container-Port selbst wird nicht im Router freigegeben.
+**Einstellungen am Reverse Proxy:** WebSocket-Header einschalten, HTTP auf HTTPS umleiten und HSTS aktivieren. Maisbot hält die Verbindungen mit Lebenszeichen offen und vertraut Adressangaben nur vom Proxy. Der Container-Port selbst wird nicht im Router freigegeben.
 
-Passkeys hängen fest an der Adresse. Wähle sie deshalb vor der Einrichtung endgültig, zum Beispiel `robos.deine-domain.de`. Auch zu Hause öffnest du robos über diese Adresse.
+Passkeys hängen fest an der Adresse. Wähle sie deshalb vor der Einrichtung endgültig, zum Beispiel `maisbot.deine-domain.de`. Auch zu Hause öffnest du Maisbot über diese Adresse.
 
-**Restrisiko:** Die Agenten selbst laufen neben deinen Logins. Sie haben dort kein Werkzeug, mit dem sie Dateien des Containers lesen könnten. Das prüft `robos-bridge check` bei jedem Bau des Containers: Ein nachgestelltes Modell verlangt von beiden Programmen eine Datei des Servers und Arbeit in der VM, bei Codex mit jedem Modell. Kennt eine neue Version unbekannte Werkzeuge, bricht der Bau ab. Bietet Claude Code im Betrieb eigene Werkzeuge an, beendet robos die Aufgabe.
+**Restrisiko:** Die Agenten selbst laufen neben deinen Logins. Sie haben dort kein Werkzeug, mit dem sie Dateien des Containers lesen könnten. Das prüft `maisbot-bridge check` bei jedem Bau des Containers: Ein nachgestelltes Modell verlangt von beiden Programmen eine Datei des Servers und Arbeit in der VM, bei Codex mit jedem Modell. Kennt eine neue Version unbekannte Werkzeuge, bricht der Bau ab. Bietet Claude Code im Betrieb eigene Werkzeuge an, beendet Maisbot die Aufgabe.
 
-**Abos:** Dass ein eigenes Programm Claude Code mit deinem Abo steuert, ist nicht eindeutig geregelt. Falls sich das ändert, lässt sich der Zugang auf die Anthropic Console oder einen API-Schlüssel umstellen, mit Kosten je Nutzung. Deshalb bietet robos keine eigene Claude-Anmeldung an, sondern zeigt die des unveränderten Claude Code.
+**Abos:** Dass ein eigenes Programm Claude Code mit deinem Abo steuert, ist nicht eindeutig geregelt. Falls sich das ändert, lässt sich der Zugang auf die Anthropic Console oder einen API-Schlüssel umstellen, mit Kosten je Nutzung. Deshalb bietet Maisbot keine eigene Claude-Anmeldung an, sondern zeigt die des unveränderten Claude Code.
 
 ## 8. Oberfläche
 
@@ -176,7 +176,7 @@ Einstellungen sind eine eigene Ansicht mit den Bereichen Allgemein, KIs, Werkzeu
 ## 9. Code und Technik
 
 ```text
-robos/
+maisbot/
 ├── crates/
 │   ├── protocol/   Nachrichten zwischen App, Hub, Runner und Brücke
 │   ├── hub/        Server mit Datenbank und Verteilung (axum, SQLite)
@@ -190,7 +190,7 @@ robos/
 - Durchgehend Rust. `protocol` hängt von keinem anderen Teil ab und hat eine Versionsnummer, damit alte Runner sauber abgewiesen werden.
 - **Bau im Container:** `docker compose up --build` übersetzt alles im Container und braucht nur Docker. Das Dockerfile gilt für x86-64 und ARM64.
 - Versionen von microsandbox, Codex, Claude Code und GPUI Kit sind fest eingetragen. Aktualisiert wird bewusst und mit Tests.
-- **Lizenz: GPL-3.0.** Damit dürfen wir Code aus Zed und OxideTerm übernehmen, mit Nennung der Herkunft. Den Quellcode offenlegen müssen wir erst, wenn wir robos an andere weitergeben.
+- **Lizenz: GPL-3.0.** Damit dürfen wir Code aus Zed und OxideTerm übernehmen, mit Nennung der Herkunft. Den Quellcode offenlegen müssen wir erst, wenn wir Maisbot an andere weitergeben.
 
 ## 10. Meilensteine
 
@@ -207,13 +207,13 @@ Jeder Meilenstein endet mit etwas, das du selbst ausprobieren kannst. Die Reihen
 | **6. Alltag** | Grenzen, Warteschlange, Verbrauch, Fehlermeldungen, Sicherung, Autostart, Projektregeln | Du arbeitest eine Woche damit im lokalen Netz an einem echten Projekt. |
 | **7. Schutz** | Passkey, Kopplung, Reverse Proxy, Netzregeln, Sitzungsschlüssel | Tests belegen: Ohne Anmeldung ist nur die Anmeldeseite erreichbar. Ein Agent liest keine Logins. Eine VM erreicht weder andere VMs noch ohne Freigabe das lokale Netz. |
 
-Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein 7 fertig ist, läuft robos nur im lokalen Netz und mit einem einfachen Gerätecode als Übergangsschutz. Bis Meilenstein 6 nur mit Testprojekten.
+Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein 7 fertig ist, läuft Maisbot nur im lokalen Netz und mit einem einfachen Gerätecode als Übergangsschutz. Bis Meilenstein 6 nur mit Testprojekten.
 
 **Stand Meilenstein 1 (2026-12-28):** Die ganze Kette läuft, auch mit dem fertigen Container. Offen: beide Logins im Container und die Verzögerung über ein echtes Netz. Anleitung: `README.md`.
 
 - Beide KIs haben die Aufgabe aus Test 1 gelöst, die versteckten Tests bestehen 8 von 8. Rückfragen im selben Chat funktionieren.
 - Ein kleinster Aufruf vom Hub in die VM und zurück dauert im Mittel 18 bis 20 ms, ohne echtes Netz dazwischen.
-- Codex bekommt standardmäßig die verbundenen Apps des ChatGPT-Kontos. robos schaltet sie, Plugins und Browser ab; die Websuche ist nur an, wenn der Nutzer sie erlaubt. Bei jedem Codex-Update die Werkzeugliste neu prüfen.
+- Codex bekommt standardmäßig die verbundenen Apps des ChatGPT-Kontos. Maisbot schaltet sie, Plugins und Browser ab; die Websuche ist nur an, wenn der Nutzer sie erlaubt. Bei jedem Codex-Update die Werkzeugliste neu prüfen.
 - Codex behält eine VM-Verbindung unter ihrer Kennung. Deshalb bekommt jede Runde eine neue Kennung.
 
 **Stand Meilenstein 2 (2026-12-28):** Verlauf und Sessions liegen dauerhaft im Hub. Dateien gehen während der Arbeit etwa alle 2 Sekunden an den Hub, bei großen Projekten seltener.
@@ -222,12 +222,12 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Mit beiden KIs geprüft: Hub, Agenten, Runner und VM mitten in der Arbeit beendet, Aufgabe gestoppt. Abgeschlossene Antworten, Chat und Dateien blieben erhalten.
 - Wird der Hub oder der Agentenbereich beendet, gilt die laufende Aufgabe als unterbrochen und wird nicht von selbst wiederholt. Wartende Nachrichten starten danach von selbst.
 - Fällt nur der Runner oder die VM kurz aus, arbeitet die KI nach bis zu 60 Sekunden Wartezeit weiter. Der gerade laufende Befehl schlägt fehl.
-- Nach jeder Aufgabe hält robos den Stand in der VM fest. Nicht darin enthalten sind Dateien aus `.gitignore` und Git-Repos innerhalb des Projekts, Letztere werden im Verlauf genannt.
+- Nach jeder Aufgabe hält Maisbot den Stand in der VM fest. Nicht darin enthalten sind Dateien aus `.gitignore` und Git-Repos innerhalb des Projekts, Letztere werden im Verlauf genannt.
 - Stände nach jeder Aufgabe bleiben, solange es die Session gibt. Die Zwischenstände der laufenden Synchronisierung räumt Git von selbst weg.
 
 **Stand Meilenstein 5 (2026-12-28):** Projekte entstehen aus freigegebenen Ordnern, Änderungen gehen auf Klick zurück.
 
-- Die Freigabe passiert nur auf dem Gerät selbst: `robos-runner allow <Ordner>`. Alles andere lehnt der Runner ab.
+- Die Freigabe passiert nur auf dem Gerät selbst: `maisbot-runner allow <Ordner>`. Alles andere lehnt der Runner ab.
 - Mit einem echten Ablauf geprüft, mit und ohne Git: eigene Änderung an anderer Stelle wird zusammengeführt, an derselben Stelle als Konflikt gezeigt, Rückgängig stellt den Ordner wieder her.
 - Neue Sessions lesen den Ordner frisch ein.
 
@@ -236,20 +236,20 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Runner, App und Kommandozeile zeigen einen Link, den du im Browser mit deinem Passkey bestätigst. Alternativ trägst du dort unter „Zugang“ den kurzen Code ein. Danach hat jedes Gerät seinen eigenen Schlüssel, der sich einzeln sperren lässt. Den gemeinsamen Gerätecode gibt es nicht mehr.
 - Geräte zulassen, Passkeys ändern und neue Wiederherstellungscodes brauchen den Passkey erneut. Fehlversuche werden gebremst, Anmeldungen protokolliert.
 - Der Schlüssel eines Runners öffnet nur die Verbindung des Runners, sonst nichts.
-- `robos-runner autostart` startet den Runner mit der Anmeldung am Gerät.
+- `maisbot-runner autostart` startet den Runner mit der Anmeldung am Gerät.
 - Nicht umgesetzt: Benutzer einladen und Projekte teilen. Datenbank und Prüfungen sind darauf vorbereitet.
 
 **Stand Kommandozeile und App (2026-12-29):** Browser, App und Kommandozeile können dasselbe.
 
-- `robos` läuft auf jedem Gerät, das den Hub erreicht. Es deckt Projekte, Sessions, Rückfragen, Konsole, Browser der VM, KIs, Werkzeuge, Zugang, Auslastung und Verbrauch ab. Ausnahme ist die Sprache.
+- `maisbot` läuft auf jedem Gerät, das den Hub erreicht. Es deckt Projekte, Sessions, Rückfragen, Konsole, Browser der VM, KIs, Werkzeuge, Zugang, Auslastung und Verbrauch ab. Ausnahme ist die Sprache.
 - Heikle Aktionen aus App und Kommandozeile bestätigst du im Browser mit dem Passkey: Beide zeigen einen Link und einen Code zum Vergleichen. Die Bestätigung gilt fünf Minuten und nur für dieses Programm. Schlüssel von Agenten bekommen nie eine.
 - Neue Passkeys entstehen weiterhin nur im Browser.
 
 **Stand Meilenstein 6 (2026-12-28):** Grenzen, Warteschlange, Verbrauch, Projektregeln, Einstellungen, Löschen und Sicherung sind da. Es fehlt der Praxistest über eine Woche.
 
-- Höchstens 8 KIs gleichzeitig (`ROBOS_MAX_AGENTS`), weitere Aufgaben warten sichtbar. Sind alle VM-Plätze belegt, macht die am längsten ungenutzte VM Platz.
+- Höchstens 8 KIs gleichzeitig (`MAISBOT_MAX_AGENTS`), weitere Aufgaben warten sichtbar. Sind alle VM-Plätze belegt, macht die am längsten ungenutzte VM Platz.
 - Wechselt die KI in einer Session, bekommt die neue mit der nächsten Nachricht den Teil des Verlaufs, den sie verpasst hat, höchstens etwa 10.000 Tokens. Das gilt auch beim Zurückwechseln und nach einem verlorenen Chat.
-- Beide KIs befolgen `CLAUDE.md` oder `AGENTS.md`. robos liest die Datei zu Beginn jeder Aufgabe aus der Kopie im Hub.
+- Beide KIs befolgen `CLAUDE.md` oder `AGENTS.md`. Maisbot liest die Datei zu Beginn jeder Aufgabe aus der Kopie im Hub.
 - Je Projekt lässt sich das Internet sperren. Geprüft: Die KI arbeitet weiter, die VM erreicht nichts mehr. Alternativ sind nur bestimmte Seiten erlaubt, zum Beispiel `github.com *.npmjs.org`. Name und Adresse einer Verbindung müssen beide zu einer erlaubten Seite gehören. Zahlen-Adressen lassen sich nicht eintragen, damit das lokale Netz immer gesperrt bleibt.
 
 ## 11. Größte Risiken
@@ -258,7 +258,7 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 |---|---|---|
 | Netzwerk zwischen Server und Gerät macht Agenten langsam | Meilenstein 1 | Aufrufe bündeln, notfalls Agenten auf dem Gerät ausführen |
 | Ältere Server-CPU oder alter Kernel reichen für Claude Code oder Codex nicht | ohne AVX in Emulation bestanden, alter Kernel ungetestet | Mindestanforderungen nennen; der Bau startet beide zur Probe |
-| Lücke in robos ist aus dem Internet angreifbar | Meilenstein 7, dann laufend | Wenig Fläche vor der Anmeldung, Updates, notfalls Zugang wieder auf VPN beschränken |
+| Lücke in Maisbot ist aus dem Internet angreifbar | Meilenstein 7, dann laufend | Wenig Fläche vor der Anmeldung, Updates, notfalls Zugang wieder auf VPN beschränken |
 | microsandbox ist noch Beta | laufend | Austausch hinter der Schnittstelle `vm` |
 | Codex-Schnittstelle für VMs ist als experimentell markiert | bei jedem Update | Version festhalten, eigene Werkzeuge wie bei Claude |
 | Lange Claude-Sessions sind mit ersetzten Werkzeugen schlechter | Meilenstein 6 | Claude in der VM ausführen, mit eigenem Schutz für den Login |
@@ -280,7 +280,7 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - MCP-Server mit Befehl starten in der VM der Session, nicht auf dem Server. Damit bleibt fremder Code dort, wo er hingehört.
 - Vor Werkzeugen, die etwas ändern, fragt die KI im Chat: erlauben, für diese Session erlauben, ablehnen. Ob ein Werkzeug nur liest, sagt sein Server selbst. Wer dem nicht traut, stellt „Immer fragen“ ein.
 - Plugins sind ExS-Skripte in einer WebAssembly-Umgebung, mit Grenzen für Zeit, Speicher und erreichbare Adressen. Sie bieten Werkzeuge an, reagieren auf das Ende einer Aufgabe oder laufen regelmäßig.
-- robos ist selbst ein MCP-Server, für die eigenen KIs und mit einem eigenen Schlüssel für andere Programme.
+- Maisbot ist selbst ein MCP-Server, für die eigenen KIs und mit einem eigenen Schlüssel für andere Programme.
 - Verlangt ein MCP-Server eine Anmeldung statt eines Schlüssels, läuft sie im Browser des Nutzers (OAuth mit PKCE). Der Hub behält und erneuert den Zugang. Er gilt nur für die Adresse, für die er geholt wurde.
 - Websuche ist eine feste Funktion, kein Plugin: Claude und Codex suchen bei ihrem Anbieter. Eigene Modelle haben über Codex keine Suche (am 29.12.2026 geprüft), deshalb sucht für sie Claude oder Codex in einer eigenen kleinen Aufgabe. Seiten liest der Server selbst und erreicht dabei nur öffentliche Adressen; Namen und Weiterleitungen werden geprüft.
 - Jedes Werkzeug hat einen Schalter: Standard, davon abweichend das Projekt, davon abweichend die Session. Ist das Internet eines Projekts eingeschränkt, bleibt die Websuche dort aus.
@@ -309,10 +309,10 @@ ihre Session sehen darf.
 
 **Stand 2026-12-29:** umgesetzt. Alles steht unter „Einstellungen, KIs“, die Konsole braucht es dafür nicht mehr.
 
-- **Claude:** Die Bridge startet `claude auth login` unverändert. robos zeigt die Ausgabe und reicht den Code weiter.
+- **Claude:** Die Bridge startet `claude auth login` unverändert. Maisbot zeigt die Ausgabe und reicht den Code weiter.
 - **Codex:** Anmeldung über den `app-server`, mit Gerätecode oder API-Schlüssel.
 - **Eigene KIs:** jeder Server mit OpenAI-Schnittstelle und `/v1/responses`. Codex arbeitet damit, also gilt derselbe
-  Schutz: Befehle laufen nur in der VM. `robos-bridge check` prüft das bei jedem Bau.
+  Schutz: Befehle laufen nur in der VM. `maisbot-bridge check` prüft das bei jedem Bau.
 - Zwischen Codex und eigenen Servern sitzt ein kleiner Vermittler in der Bridge. Viele Server kennen nur einfache
   Funktionen und lassen die Werkzeuge des Hubs sonst wortlos weg. Der Schlüssel bleibt so auch aus Codex heraus.
 - Der Schlüssel gehört zur Adresse: Ändert sie sich, muss er neu eingegeben werden.

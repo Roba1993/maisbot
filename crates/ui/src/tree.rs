@@ -5,9 +5,9 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use robos_api::{ProjectInfo, Role, SessionInfo};
+use maisbot_api::{ProjectInfo, Role, SessionInfo};
 
-use crate::{app::Robos, panels::Kind, start::Start};
+use crate::{app::Maisbot, panels::Kind, start::Start};
 
 pub const ROW: f32 = 28.;
 
@@ -58,7 +58,7 @@ fn sign(info: &SessionInfo) -> &'static str {
     }
 }
 
-impl Robos {
+impl Maisbot {
     fn fold(&mut self, project: &str, cx: &mut Context<Self>) {
         if !self.unfolded.remove(project) {
             self.unfolded.insert(project.into());
@@ -140,7 +140,7 @@ impl Robos {
         // The newest are the ones that somebody looks for.
         let talks = self.overview().sessions.iter().enumerate().rev().filter(|(_, info)| chatty(info));
         let talks: Vec<_> = talks.map(|(ix, info)| self.session_row(ix, info, 8., cx)).collect();
-        let head = self.bar(cx).px_3().child(self.hint("robos".into(), cx));
+        let head = self.bar(cx).px_3().gap_2().child(crate::logo::small(cx)).child(self.hint("Maisbot".into(), cx));
         v_flex().size_full().bg(cx.theme().sidebar).child(head).child(
             v_flex()
                 .id("projects")

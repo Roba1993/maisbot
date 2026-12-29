@@ -16,11 +16,11 @@ done
 build() {
   # The worker computes sound in real time, so it is built for speed even in debug builds.
   RUSTFLAGS="-C target-feature=$2" CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_STRIP=none cargo rustc --quiet --release --locked \
-    --package robos-voice --lib --crate-type cdylib --features compute \
+    --package maisbot-voice --lib --crate-type cdylib --features compute \
     --target wasm32-unknown-unknown --target-dir "target/voice-$1"
   "$bindgen" --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$output/$1" \
-    "target/voice-$1/wasm32-unknown-unknown/release/robos_voice.wasm"
-  echo "import init from './robos_voice.js';await init();" > "$output/$1/loader.js"
+    "target/voice-$1/wasm32-unknown-unknown/release/maisbot_voice.wasm"
+  echo "import init from './maisbot_voice.js';await init();" > "$output/$1/loader.js"
 }
 build relaxed-simd +simd128,+relaxed-simd &
 first=$!

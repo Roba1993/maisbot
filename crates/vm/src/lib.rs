@@ -2,7 +2,7 @@
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{ExecSpec, Internet, Load, Network};
+use maisbot_protocol::{ExecSpec, Internet, Load, Network};
 use serde::Deserialize;
 use tokio::process::Command;
 
@@ -15,9 +15,9 @@ pub trait VmRuntime: Send + Sync {
     /// Deletes the VM with its files. Fine if there is none.
     async fn remove(&self, name: &str) -> Result<()>;
     async fn stop(&self, name: &str) -> Result<()>;
-    /// Names of the running VMs that belong to robos.
+    /// Names of the running VMs that belong to Maisbot.
     async fn running(&self) -> Result<Vec<String>>;
-    /// What the running VMs of robos use. `received` and `sent` count from the start of each VM.
+    /// What the running VMs of Maisbot use. `received` and `sent` count from the start of each VM.
     async fn load(&self) -> Result<Vec<(String, Load)>>;
     /// A command that runs `spec` in the VM. Killing it also ends the process in the VM.
     fn command(&self, name: &str, spec: &ExecSpec) -> Command;
@@ -36,9 +36,9 @@ pub struct Microsandbox {
 
 const IMAGE: &str = "debian:13-slim";
 /// Change the number whenever base.sh or a file in guest/ changes.
-const BASE: &str = "robos-base-3";
+const BASE: &str = "maisbot-base-1";
 /// What the names of the VMs begin with, unless the runner has a setting for it.
-pub const PREFIX: &str = "robos-s-";
+pub const PREFIX: &str = "maisbot-s-";
 
 /// The setup of the base VM with the programs that it installs.
 fn base_script() -> String {
@@ -259,14 +259,14 @@ mod tests {
                 "upper_free_bytes":4,"net_rx_bytes":1,"net_tx_bytes":2,"uptime_secs":9.5,"more":null}}"#
             )
         };
-        let found = parse_metrics(PREFIX, &format!("[{},{}]", vm("robos-s-a"), vm("other"))).unwrap();
+        let found = parse_metrics(PREFIX, &format!("[{},{}]", vm("maisbot-s-a"), vm("other"))).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].0.as_str(), found[0].1.cpu, found[0].1.disk_total, found[0].1.uptime), ("a", 49, 7, 9));
     }
 
     #[test]
     fn list_reads_name_and_state() {
-        let table = "NAME   IMAGE   STATUS   CREATED\nrobos-s-a  debian:13-slim  running  2026-12-28 19:47:03\nrobos-s-b  debian:13-slim  stopped  2026-12-28 19:47:03\n";
-        assert_eq!(parse_list(table), [("robos-s-a".into(), true), ("robos-s-b".into(), false)]);
+        let table = "NAME   IMAGE   STATUS   CREATED\nmaisbot-s-a  debian:13-slim  running  2026-12-28 19:47:03\nmaisbot-s-b  debian:13-slim  stopped  2026-12-28 19:47:03\n";
+        assert_eq!(parse_list(table), [("maisbot-s-a".into(), true), ("maisbot-s-b".into(), false)]);
     }
 }

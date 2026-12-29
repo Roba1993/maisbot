@@ -7,11 +7,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{AskWhen, Call, Connector, ConnectorTarget, LogLine, Reply, Role, ToolInfo, WEB};
+use maisbot_api::{AskWhen, Call, Connector, ConnectorTarget, LogLine, Reply, Role, ToolInfo, WEB};
 
 use crate::{
     access::ago,
-    app::{Pending, Robos},
+    app::{Maisbot, Pending},
 };
 
 const ASK: [(AskWhen, &str); 3] =
@@ -51,7 +51,7 @@ pub enum Wanted {
     Login(String),
 }
 
-impl Robos {
+impl Maisbot {
     pub fn load_connectors(&mut self) {
         self.call(Call::Connectors, Pending::Connectors(Wanted::List));
     }
@@ -239,7 +239,7 @@ impl Robos {
             let kind = match connector.target {
                 ConnectorTarget::Http(_) => "MCP",
                 ConnectorTarget::Command(_) => "MCP · VM",
-                ConnectorTarget::Hub => "robos",
+                ConnectorTarget::Hub => "Maisbot",
                 ConnectorTarget::Plugin(_) => "Plugin",
             };
             let edit = Button::new(("connector", ix)).small().label(text("edit"));
@@ -267,7 +267,7 @@ impl Robos {
         let add = |id: &'static str, target: ConnectorTarget, cx: &mut Context<Self>| {
             let new = Connector {
                 id: String::new(),
-                name: if target == ConnectorTarget::Hub { "robos".into() } else { String::new() },
+                name: if target == ConnectorTarget::Hub { "Maisbot".into() } else { String::new() },
                 project: None,
                 target,
                 ask: AskWhen::Changes,

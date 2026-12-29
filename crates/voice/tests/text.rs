@@ -2,8 +2,8 @@
 //! replaced, except where tables, brackets and technical terms are read better by now.
 #![cfg(feature = "engine")]
 
-use robos_voice::Lang;
-use robos_voice::text::{Piece, pieces, plain, spoken};
+use maisbot_voice::Lang;
+use maisbot_voice::text::{Piece, pieces, plain, spoken};
 use serde::Deserialize;
 
 /// A text and what is expected of it.

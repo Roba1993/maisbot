@@ -1,8 +1,15 @@
 //! How a program gets its own key for a hub, and where it keeps it.
-use std::{fs, io::Write, path::Path, time::Duration};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
-use robos_api::{PairAnswer, PairRequest};
+use maisbot_api::{PairAnswer, PairRequest};
 use serde::{Deserialize, Serialize};
 use tungstenite::{Message, stream::MaybeTlsStream};
 
@@ -26,6 +33,16 @@ impl Login {
     pub fn save(&self, path: &Path) -> Result<()> {
         save_private(path, &serde_json::to_vec(self)?)
     }
+}
+
+/// The variable `MAISBOT_…`.
+pub fn setting(name: &str) -> Option<OsString> {
+    env::var_os(format!("MAISBOT_{name}"))
+}
+
+/// Where programs keep their data in the user's home folder.
+pub fn data_folder() -> Result<PathBuf> {
+    Ok(env::home_dir().context("no home folder")?.join(".maisbot"))
 }
 
 /// Replaces a file as a whole, so that it is never half written or readable for others.
@@ -57,7 +74,7 @@ pub fn socket_url(hub: &str, path: &str) -> String {
 
 /// Tells the user in a terminal how to go on.
 pub fn show(code: &str, link: &str) {
-    println!("Open this page where you are logged in to robos and allow it there:\n\n  {link}\n");
+    println!("Open this page where you are logged in to Maisbot and allow it there:\n\n  {link}\n");
     println!("Or go to Settings, Access and enter the code {code}");
 }
 
@@ -104,7 +121,7 @@ mod tests {
     #[test]
     fn a_key_is_stored_for_the_user_only() {
         use std::os::unix::fs::PermissionsExt;
-        let path = std::env::temp_dir().join(format!("robos-pair-{}/login.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("maisbot-pair-{}/login.json", std::process::id()));
         for key in ["a", "b"] {
             Login { hub: "h".into(), key: key.into() }.save(&path).unwrap();
         }

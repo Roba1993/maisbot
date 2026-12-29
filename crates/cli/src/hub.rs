@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use robos_protocol::{
+use maisbot_protocol::{
     Call, ExecRequest, ExecResult, ExecSpec, Overview, PROOF_NEEDED, ProjectInfo, Reply, SessionInfo, decode, encode,
 };
 use serde::de::DeserializeOwned;
@@ -48,7 +48,7 @@ impl Hub {
         let mut text = String::new();
         reader.read_to_string(&mut text).ok();
         Ok(Err(match (status.as_u16(), text.trim()) {
-            (401, _) => "the hub no longer knows this program; run: robos login <address>".into(),
+            (401, _) => "the hub no longer knows this program; run: maisbot login <address>".into(),
             (_, "") => status.to_string(),
             (_, text) => text.into(),
         }))

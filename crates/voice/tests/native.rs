@@ -1,12 +1,12 @@
 //! Speaks a sentence and listens to it, in the way of the native app.
 //!
-//! Needs the models: `ROBOS_VOICE_URL=http://host/folder cargo test -p robos-voice --all-features --test native -- --ignored`
+//! Needs the models: `MAISBOT_VOICE_URL=http://host/folder cargo test -p maisbot-voice --all-features --test native -- --ignored`
 #![cfg(all(feature = "client", feature = "compute", not(target_arch = "wasm32")))]
 
 use std::{cell::Cell, env, fs, path::PathBuf, rc::Rc};
 
 use futures::{executor::LocalPool, task::LocalSpawnExt};
-use robos_voice::{
+use maisbot_voice::{
     Lang,
     client::{Ear, EarEvent, Place, Source, Voice, VoiceEvent},
     hearing::Resampler,
@@ -20,7 +20,7 @@ fn place(pool: &LocalPool) -> Place {
     let spawner = pool.spawner();
     Place {
         worker_url: String::new(),
-        models_url: env::var("ROBOS_VOICE_URL").expect("set ROBOS_VOICE_URL"),
+        models_url: env::var("MAISBOT_VOICE_URL").expect("set MAISBOT_VOICE_URL"),
         key: None,
         lang: Lang::De,
         spawn: Rc::new(move |task| spawner.spawn_local(task).expect("the pool runs")),
@@ -29,8 +29,8 @@ fn place(pool: &LocalPool) -> Place {
 
 /// The samples of a text at 24 kHz, with the time needed per second of sound.
 fn say(folder: &str) -> (Vec<f32>, f64) {
-    let data = env::var_os("ROBOS_VOICE_DATA").map(PathBuf::from);
-    let data = data.unwrap_or_else(|| env::home_dir().unwrap().join(".robos/voice")).join(folder);
+    let data = env::var_os("MAISBOT_VOICE_DATA").map(PathBuf::from);
+    let data = data.unwrap_or_else(|| env::home_dir().unwrap().join(".maisbot/voice")).join(folder);
     let file = |name| fs::read(data.join(name)).unwrap();
     let [config, weights, tokenizer, voice] = ["config.json", "model.q8.gguf", "tokenizer.json", "juergen.safetensors"].map(file);
     let engine = Engine::load(Lang::De, &config, weights, &tokenizer, &voice).unwrap();

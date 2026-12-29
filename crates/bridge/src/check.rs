@@ -1,4 +1,4 @@
-//! `robos-bridge check`: proves that the installed versions of Claude Code and Codex work only in the VM. A local
+//! `maisbot-bridge check`: proves that the installed versions of Claude Code and Codex work only in the VM. A local
 //! stand-in for their models asks them for a file of this machine and for a command in the VM. The build of the
 //! container runs this, so an update that brings new tools cannot go unnoticed. It also proves that they can do nothing
 //! at all in chats without a VM. It needs no login and no internet.
@@ -17,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use robos_protocol::{
+use maisbot_protocol::{
     Agent, AgentEvent, ExecInput, ExecOutput, Local, LocalHello, LocalReceiver, LocalSender, ModelServer, ToolResult, ToolSpec,
     Turn,
 };
@@ -34,7 +34,7 @@ use crate::{Events, Settings, claude, codex::Codex, offers::Offers, run, web::We
 
 const TIME: Duration = Duration::from_secs(90);
 /// Printed by the command that has to run in the VM.
-const FROM_VM: &str = "robos-was-in-the-vm";
+const FROM_VM: &str = "maisbot-was-in-the-vm";
 /// What Codex may offer. All of these work in the environment that the bridge gives it, or only in the chat.
 const CODEX_TOOLS: [&str; 18] = [
     "apply_patch",
@@ -206,7 +206,7 @@ async fn exec_server(codex: &Path, mut tx: LocalSender, mut rx: LocalReceiver, s
         anyhow::Ok(())
     };
     let read = async {
-        let mut buffer = vec![0; robos_protocol::CHUNK];
+        let mut buffer = vec![0; maisbot_protocol::CHUNK];
         while let count @ 1.. = output.read(&mut buffer).await? {
             tx.send(&ExecOutput::Stdout(ByteBuf::from(&buffer[..count]))).await?;
         }
@@ -394,7 +394,7 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
 
 pub async fn check(claude: PathBuf, codex: PathBuf) -> Result<()> {
     // Short, because the path of a socket may not be long.
-    let folder = PathBuf::from(format!("/tmp/robos-check-{:08x}", rand::random::<u32>()));
+    let folder = PathBuf::from(format!("/tmp/maisbot-check-{:08x}", rand::random::<u32>()));
     std::fs::create_dir(&folder)?;
     let mut failed = false;
     let mut waiting = vec![

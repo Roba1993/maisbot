@@ -1,5 +1,5 @@
 [package]
-name = "robos-runner"
+name = "maisbot-runner"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,9 +13,9 @@ anyhow.workspace = true
 futures-util.workspace = true
 gethostname = "1.1.0"
 rand.workspace = true
-robos-pair.workspace = true
-robos-protocol.workspace = true
-robos-vm.workspace = true
+maisbot-pair.workspace = true
+maisbot-protocol.workspace = true
+maisbot-vm.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_bytes.workspace = true
 serde_json.workspace = true

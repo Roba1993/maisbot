@@ -13,10 +13,10 @@ use axum::{
     response::{Html, IntoResponse},
     routing::{get, post},
 };
+use maisbot_protocol::ConnectorTarget;
 use rmcp::transport::auth::{
     AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore, StoredCredentials,
 };
-use robos_protocol::ConnectorTarget;
 use serde::Deserialize;
 use tokio::{
     sync::{OnceCell, watch},
@@ -135,7 +135,7 @@ impl Hub {
             manager.set_metadata(found.metadata);
             let origin = self.auth.origin();
             let request = AuthorizationRequest::new(format!("{origin}{CALLBACK}"))
-                .with_client_name("robos")
+                .with_client_name("Maisbot")
                 .with_application_type(if origin.starts_with("https:") { "web" } else { "native" })
                 .with_initial_scope_selection();
             AuthorizationSession::new(manager, request).await.map_err(|(_, error)| error.into())
@@ -181,7 +181,7 @@ struct Finish {
 
 /// Only counts in the browser of the user who started the login. Otherwise somebody could have others log in for them.
 async fn finish(State(hub): State<Arc<Hub>>, headers: HeaderMap, Json(given): Json<Finish>) -> Result<(), ApiError> {
-    let who = hub.browser(&headers).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "log in to robos first".into()))?;
+    let who = hub.browser(&headers).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "log in to Maisbot first".into()))?;
     let open = {
         let mut open = hub.logins.open.lock().unwrap();
         let known = open.get(&given.state).is_some_and(|open| open.user == who.user && open.since.elapsed() < LIFE);
@@ -207,7 +207,8 @@ async fn callback() -> impl IntoResponse {
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::CACHE_CONTROL, "no-store"),
     ];
-    (headers, Html(include_str!("oauth.html")))
+    let logo = include_str!("../../../assets/logo/maisbot.svg");
+    (headers, Html(include_str!("oauth.html").replace("<!--logo-->", logo)))
 }
 
 pub fn routes() -> Router<Arc<Hub>> {
@@ -216,7 +217,7 @@ pub fn routes() -> Router<Arc<Hub>> {
 
 #[cfg(test)]
 mod tests {
-    use robos_protocol::{AccessKind, AskWhen, Connector};
+    use maisbot_protocol::{AccessKind, AskWhen, Connector};
 
     use super::*;
     use crate::tests::{login, start};

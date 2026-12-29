@@ -19,8 +19,8 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
     target="$(cat /cpu)-unknown-linux-gnu"; \
-    cargo build --release --locked --target "$target" -p robos-hub -p robos-bridge -p robos-init \
- && cd "target/$target/release" && install -D -t /out robos-hub robos-bridge robos-init
+    cargo build --release --locked --target "$target" -p maisbot-hub -p maisbot-bridge -p maisbot-init \
+ && cd "target/$target/release" && install -D -t /out maisbot-hub maisbot-bridge maisbot-init
 
 # The interface for browsers, as WebAssembly. It is the same for every CPU, so it never needs emulation.
 FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS web
@@ -66,10 +66,10 @@ RUN set -eu; cd /tmp; \
 
 COPY --from=build /out/ /usr/local/bin/
 # Fails if this version of an agent could work outside of the VM. Needs neither a login nor the internet.
-RUN --network=none robos-bridge check
-COPY docker/robos-login docker/robos-backup docker/robos-reset-login /usr/local/bin/
-COPY --from=web /web/ /usr/local/share/robos/web/
+RUN --network=none maisbot-bridge check
+COPY docker/maisbot-login docker/maisbot-backup docker/maisbot-reset-login /usr/local/bin/
+COPY --from=web /web/ /usr/local/share/maisbot/web/
 
 EXPOSE 8470 8471
 VOLUME /data
-CMD ["/usr/local/bin/robos-init"]
+CMD ["/usr/local/bin/maisbot-init"]

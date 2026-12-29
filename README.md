@@ -1,4 +1,6 @@
-# robos
+<img src="assets/logo/maisbot.svg" alt="" width="128">
+
+# Maisbot
 
 A self-hosted hub for AI coding agents. One server keeps all chats and runs Claude Code and Codex with
 your own subscriptions. Any number of devices connect to it and provide a separate microVM for every
@@ -10,23 +12,23 @@ session. The agents only ever act inside these VMs.
 
 Needs Docker with Compose on Linux, x86-64 or ARM64. Everything is compiled inside the container.
 
-robos is used under one fixed address, because passkeys belong to it. Browsers allow passkeys only with
+Maisbot is used under one fixed address, because passkeys belong to it. Browsers allow passkeys only with
 HTTPS or on `localhost`. To try it on one computer, nothing has to be set. For everything else, write the
 address into a file `.env` next to `compose.yaml`:
 
 ```
-ROBOS_URL=https://robos.example.com
-ROBOS_BEHIND_PROXY=1
-ROBOS_PREVIEW_LISTEN=127.0.0.1:8481
+MAISBOT_URL=https://maisbot.example.com
+MAISBOT_BEHIND_PROXY=1
+MAISBOT_PREVIEW_LISTEN=127.0.0.1:8481
 ```
 
 A reverse proxy on the same machine adds HTTPS, for example Caddy:
 
 ```
-robos.example.com {
+maisbot.example.com {
 	reverse_proxy 127.0.0.1:8470
 }
-robos.example.com:8471 {
+maisbot.example.com:8471 {
 	reverse_proxy 127.0.0.1:8481
 }
 ```
@@ -47,7 +49,7 @@ docker compose logs
 If all passkeys and recovery codes are lost, this shows a new code:
 
 ```bash
-docker compose exec robos robos-reset-login
+docker compose exec maisbot maisbot-reset-login
 ```
 
 ### AIs
@@ -55,7 +57,7 @@ docker compose exec robos robos-reset-login
 Sign in to the AIs under *Settings, AIs*. This also shows their limits, and there you choose which models the chat
 offers.
 
-- **Claude:** robos starts the login of the unchanged Claude Code on the server and shows what it says. Open the page,
+- **Claude:** Maisbot starts the login of the unchanged Claude Code on the server and shows what it says. Open the page,
   sign in and paste the code. A Claude subscription and the Anthropic Console, which is paid by use, both work.
 - **Codex:** with ChatGPT and a code that you enter on their page, or with an API key.
 - **Your own:** any server with an OpenAI interface that has `/v1/responses`, for example Ollama, LM Studio or
@@ -66,29 +68,29 @@ same computer as the container, its address is `http://host.docker.internal:1143
 listen on more than `localhost` itself. Give it a context of at least 32768 tokens; for Ollama this is
 `OLLAMA_CONTEXT_LENGTH=32768`. Small models often fail at using tools.
 
-The same logins without the interface: `docker compose exec robos robos-login claude`, or `codex`.
+The same logins without the interface: `docker compose exec maisbot maisbot-login claude`, or `codex`.
 
 The volume `data` holds the history, the logins of the AIs and the keys of tools and model servers. Treat copies of it as secret.
 
 | Variable of the container | Meaning | Default |
 |---|---|---|
-| `ROBOS_URL` | Address in the browser; a change makes all passkeys useless | `http://localhost:8470` |
-| `ROBOS_BEHIND_PROXY` | 1: take the addresses of visitors from the proxy | 0 |
-| `ROBOS_LISTEN`, `ROBOS_PREVIEW_LISTEN` | Where the ports 8470 and 8471 are reachable, for the proxy | only this computer |
-| `ROBOS_MAX_AGENTS` | Agents that may work at the same time; more tasks wait | 8 |
-| `ROBOS_PREVIEW_PORT` | Port under which browsers reach 8471, for previews of web pages in the VMs | 8471 |
-| `ROBOS_VOICE_URL` | Folder with the voice models; empty turns the voice off | `https://blob.exolynk.com/voice` |
+| `MAISBOT_URL` | Address in the browser; a change makes all passkeys useless | `http://localhost:8470` |
+| `MAISBOT_BEHIND_PROXY` | 1: take the addresses of visitors from the proxy | 0 |
+| `MAISBOT_LISTEN`, `MAISBOT_PREVIEW_LISTEN` | Where the ports 8470 and 8471 are reachable, for the proxy | only this computer |
+| `MAISBOT_MAX_AGENTS` | Agents that may work at the same time; more tasks wait | 8 |
+| `MAISBOT_PREVIEW_PORT` | Port under which browsers reach 8471, for previews of web pages in the VMs | 8471 |
+| `MAISBOT_VOICE_URL` | Folder with the voice models; empty turns the voice off | `https://blob.exolynk.com/voice` |
 
 A backup contains history, files, passkeys, connected devices, plugins and the keys of tools and model servers, but not the logins of Claude and Codex. It can run at any time:
 
 ```bash
-docker compose exec -T robos robos-backup > robos.tar
+docker compose exec -T maisbot maisbot-backup > maisbot.tar
 ```
 
 To restore it into an empty volume, unpack it before the first start, then start the server as usual:
 
 ```bash
-docker compose run --rm -T robos sh -c 'mkdir -p /data/hub && tar -x -C /data/hub' < robos.tar
+docker compose run --rm -T maisbot sh -c 'mkdir -p /data/hub && tar -x -C /data/hub' < maisbot.tar
 ```
 
 ## Device
@@ -98,7 +100,7 @@ with Apple silicon.
 
 Only projects with files need a device; chats without a project and *Only chat* projects work without one.
 
-Install the runner and connect it once. It shows a link; open it in a browser that is logged in to robos and confirm
+Install the runner and connect it once. It shows a link; open it in a browser that is logged in to Maisbot and confirm
 with your passkey. Or enter the code that it also shows under *Settings, Access*:
 
 ```bash
@@ -106,30 +108,30 @@ cargo install --path crates/runner
 ```
 
 ```bash
-robos-runner connect https://robos.example.com
+maisbot-runner connect https://maisbot.example.com
 ```
 
 Every device gets its own key, which you can block in the browser at any time. Start the runner now and with
-every login, or only now with `robos-runner`:
+every login, or only now with `maisbot-runner`:
 
 ```bash
-robos-runner autostart
+maisbot-runner autostart
 ```
 
-Autostart keeps the variables that are set at that moment. `robos-runner autostart off` ends it.
+Autostart keeps the variables that are set at that moment. `maisbot-runner autostart off` ends it.
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `ROBOS_DEVICE` | Name of the device | host name |
-| `ROBOS_MAX_VMS` | VMs that may run at the same time; unused ones stop to make room | 4 |
-| `ROBOS_VM_CPUS`, `ROBOS_VM_MEMORY` | Size of each VM | 2, 2G |
-| `ROBOS_VM_PREFIX` | Start of the VM names; a second runner on the same computer needs another one, or they stop the VMs of each other | `robos-s-` |
+| `MAISBOT_DEVICE` | Name of the device | host name |
+| `MAISBOT_MAX_VMS` | VMs that may run at the same time; unused ones stop to make room | 4 |
+| `MAISBOT_VM_CPUS`, `MAISBOT_VM_MEMORY` | Size of each VM | 2, 2G |
+| `MAISBOT_VM_PREFIX` | Start of the VM names; a second runner on the same computer needs another one, or they stop the VMs of each other | `maisbot-s-` |
 
 To make projects from folders of the device, allow each folder once on the device itself. The hub reaches
 nothing else outside of the VMs:
 
 ```bash
-robos-runner allow ~/code/my-project
+maisbot-runner allow ~/code/my-project
 ```
 
 A project copies the folder with its Git history. Files that `.gitignore` excludes or that look like secrets
@@ -138,7 +140,7 @@ a session back: you see the list first, your own changes in other places are kep
 nothing is written. The last write can be taken back.
 
 A new session goes to the device that you choose, otherwise to the connected one with the fewest sessions. You can move it to
-another device later, on its page or with `robos move`. Chat and files come along and the old VM is deleted; files that
+another device later, on its page or with `maisbot move`. Chat and files come along and the old VM is deleted; files that
 `.gitignore` excludes and running programs stay behind. A session that is working has to be stopped first. If the old
 device is not connected, the files are those that the server had last.
 
@@ -152,7 +154,7 @@ texts from the internet could lead an agent to change something there. All of th
 afterwards. The agent itself still reaches its model. A site that shares its
 servers with others can be used to get around such a list, so it lowers the risk but does not remove it.
 
-A web server in a VM opens in your own browser with *Open outside* in the browser tab. robos finds its port by itself;
+A web server in a VM opens in your own browser with *Open outside* in the browser tab. Maisbot finds its port by itself;
 the button is filled while a server runs. If there are several, you choose one.
 
 Under Load the interface shows what each device and each running VM uses: processor, memory, disk and network, with
@@ -165,7 +167,7 @@ Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Hooks, skills and MCP se
 run on the server.
 
 Claude Code and Codex run on the server, but only work in the VM, and in chats without a VM they reach no files and
-run no commands. `robos-bridge check` proves both for the installed
+run no commands. `maisbot-bridge check` proves both for the installed
 versions without a login, and the build of the container stops if it fails. Run it whenever you change a version.
 
 ## Voice
@@ -199,11 +201,11 @@ change that for each source. Both agents can use all of them:
 - **MCP server with an address.** It gets the key as `Authorization: Bearer`, or as another header if you write
   `Name: value`.
   If the server wants a login instead, save it and choose *Log in in the browser*. This needs a browser that is
-  logged in to robos, and a server where programs can register themselves. For others, such as GitHub, use a key.
+  logged in to Maisbot, and a server where programs can register themselves. For others, such as GitHub, use a key.
 - **MCP server as a command** such as `npx -y some-server`. It runs in the VM of the session, never on the
   server. It gets the key as an environment variable, written as `NAME=value`. Programs in the VM can read it, but the
   process list of the device does not show it.
-- **robos itself.** The agent creates projects and sessions, gives tasks to other agents and reads their answers. For
+- **Maisbot itself.** The agent creates projects and sessions, gives tasks to other agents and reads their answers. For
   sessions of other projects it also asks before it reads. If you offer this only in one project, it reaches nothing
   outside of it.
 - **Plugins**, see below.
@@ -233,18 +235,18 @@ fn weather(input: Object) -> Any | Error {
 
 | Function | Effect |
 |---|---|
-| `robos::key()` | The key that you entered for the plugin |
-| `robos::load(name, otherwise)`, `robos::store(name, value)` | Values that stay, also after a restart |
-| `robos::run(command)` | Runs a command in the VM of the session; not in `on_time` |
-| `robos::call(tool, input)` | The hub's own tools, for example `create_session`; at most 30 changes per hour |
-| `robos::log(value)` | Writes to the log of the plugin, which the interface shows |
+| `maisbot::key()` | The key that you entered for the plugin |
+| `maisbot::load(name, otherwise)`, `maisbot::store(name, value)` | Values that stay, also after a restart |
+| `maisbot::run(command)` | Runs a command in the VM of the session; not in `on_time` |
+| `maisbot::call(tool, input)` | The hub's own tools, for example `create_session`; at most 30 changes per hour |
+| `maisbot::log(value)` | Writes to the log of the plugin, which the interface shows |
 
 `hosts` may also name computers in the network of the server, for example `ntfy.lan:8080`, so only add plugins that you
 trust. `main` has 10 seconds, everything else 5 minutes.
 
 Examples are in [plugins](plugins): a message when a task ends, and a session for every new GitHub issue.
 
-### robos as a tool for other programs
+### Maisbot as a tool for other programs
 
 Other programs can use the hub as an MCP server at `/mcp`. Create a key for each under *Settings, Access* and send it as
 `Authorization: Bearer`. It works in your name, but only for these tools: `overview`, `create_project`,
@@ -252,39 +254,39 @@ Other programs can use the hub as an MCP server at `/mcp`. Create a key for each
 
 ## Command line
 
-`robos` runs on any computer that reaches the hub and can do everything that the interface can, except for voice:
+`maisbot` runs on any computer that reaches the hub and can do everything that the interface can, except for voice:
 
 ```bash
 cargo install --path crates/cli
 ```
 
 ```bash
-robos login https://robos.example.com
+maisbot login https://maisbot.example.com
 ```
 
 It shows a code that you enter in the browser under *Settings, Access*. Afterwards, for example:
 
 ```bash
-robos new Shop checkout
+maisbot new Shop checkout
 ```
 
 ```bash
-robos turn checkout claude "Write tests for the discount codes"
+maisbot turn checkout claude "Write tests for the discount codes"
 ```
 
 ```bash
-robos console checkout
+maisbot console checkout
 ```
 
 ```bash
-robos move checkout laptop
+maisbot move checkout laptop
 ```
 
 ```bash
-robos chat claude "What is a monad?"
+maisbot chat claude "What is a monad?"
 ```
 
-`robos help` lists everything else, also for projects, AIs, tools and access. Keys are never arguments; `--key` asks for
+`maisbot help` lists everything else, also for projects, AIs, tools and access. Keys are never arguments; `--key` asks for
 them or reads them from the input.
 
 Changes that need your passkey, such as connecting a device or logging in an AI, show a page and a code. Open the page in
@@ -296,7 +298,13 @@ Only passkeys themselves are always created in a browser.
 The same interface as in the browser, as a native window. It connects with a code like a device:
 
 ```bash
-cargo run --release -p robos-ui
+cargo run --release -p maisbot-ui
+```
+
+On macOS this builds `target/Maisbot.app`, with an icon in the Dock and its own permission for the microphone:
+
+```bash
+crates/ui/bundle.sh
 ```
 
 ## License

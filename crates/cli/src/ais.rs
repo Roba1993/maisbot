@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{Account, Agent, Ai, AiLogin, CLAUDE, CODEX, Call, Limit, LoginWay, Model, Overview, Reply};
+use maisbot_protocol::{Account, Agent, Ai, AiLogin, CLAUDE, CODEX, Call, Limit, LoginWay, Model, Overview, Reply};
 
 use crate::{
     hub::{Hub, find, unexpected},
@@ -30,7 +30,7 @@ pub fn limits(limits: &[Limit], id: &str) -> Vec<String> {
 pub fn state(ai: &Ai) -> String {
     match &ai.account {
         _ if !ai.enabled => "off".into(),
-        Account::LoggedOut => format!("not logged in; run: robos ai login {}", ai.id),
+        Account::LoggedOut => format!("not logged in; run: maisbot ai login {}", ai.id),
         Account::LoggedIn { name, plan } => line(["logged in", name, plan]),
         Account::Unknown if ai.is_own() => plain(ai.address.as_deref().unwrap_or_default()),
         Account::Unknown => "the agents are starting".into(),
@@ -79,7 +79,7 @@ fn find_models(hub: &Hub, ai: &mut Ai, secret: Option<&String>) -> Result<()> {
     }
     println!("{} models found", ai.models.len());
     if !few {
-        println!("Choose which ones to offer: robos ai show <AI> <model>");
+        println!("Choose which ones to offer: maisbot ai show <AI> <model>");
     }
     Ok(())
 }
@@ -141,7 +141,7 @@ pub fn run(hub: &Hub, mut args: Vec<String>) -> Result<bool> {
         ["models", name] => {
             let mut ai = get(hub, name)?;
             if !ai.is_own() {
-                bail!("the hub learns the models of {} by itself, see: robos ais", plain(&ai.name));
+                bail!("the hub learns the models of {} by itself, see: maisbot ais", plain(&ai.name));
             }
             find_models(hub, &mut ai, None)?;
             save(hub, ai, None)?;
@@ -208,5 +208,5 @@ fn log_in(hub: &Hub, ai: Ai, way: LoginWay) -> Result<()> {
             hub.call(&Call::LoginInput { id: id.clone(), text })?;
         }
     }
-    bail!("the login took too long; robos ai cancel {id} ends it")
+    bail!("the login took too long; maisbot ai cancel {id} ends it")
 }

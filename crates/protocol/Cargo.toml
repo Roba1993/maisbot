@@ -1,5 +1,5 @@
 [package]
-name = "robos-protocol"
+name = "maisbot-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,7 +13,7 @@ anyhow.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 rmp-serde.workspace = true
-robos-api.workspace = true
+maisbot-api.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 tokio.workspace = true

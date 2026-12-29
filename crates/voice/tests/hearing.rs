@@ -1,7 +1,7 @@
 //! Compares the sound processing with the earlier JavaScript version.
 #![cfg(feature = "engine")]
 
-use robos_voice::hearing::{MelStream, Resampler, SegmentEvent, Segmenter};
+use maisbot_voice::hearing::{MelStream, Resampler, SegmentEvent, Segmenter};
 
 /// The expected values, computed by the JavaScript version from [`sound`].
 #[derive(serde::Deserialize)]

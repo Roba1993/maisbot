@@ -8,10 +8,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Call, NewSession, title_of};
+use maisbot_api::{Call, NewSession, title_of};
 
 use crate::{
-    app::{Pending, Robos},
+    app::{Maisbot, Pending},
     panels::Kind,
 };
 
@@ -23,7 +23,7 @@ pub enum Start {
     Session(String),
 }
 
-impl Robos {
+impl Maisbot {
     /// What the page on the screen starts, if it is one for that.
     pub fn starting(&self) -> Option<Start> {
         if self.panel.is_some() || self.picker.is_some() {
@@ -107,12 +107,12 @@ impl Robos {
         });
         let all: Vec<_> = auto.then(|| (None, usual.clone())).into_iter().chain(devices).collect();
         let name = all.iter().find(|(id, _)| *id == chosen).map_or(usual, |(_, name)| name.clone());
-        let robos = cx.entity().downgrade();
+        let maisbot = cx.entity().downgrade();
         Button::new(id).small().label(name).dropdown_caret(true).dropdown_menu(move |menu, _, _| {
             all.iter().fold(menu, |menu, (id, name)| {
-                let (robos, id, checked) = (robos.clone(), id.clone(), *id == chosen);
+                let (maisbot, id, checked) = (maisbot.clone(), id.clone(), *id == chosen);
                 menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(move |_, _, cx| {
-                    _ = robos.update(cx, |this, cx| {
+                    _ = maisbot.update(cx, |this, cx| {
                         choose(this, id.clone());
                         cx.notify();
                     });
@@ -130,6 +130,7 @@ impl Robos {
                 .w_full()
                 .max_w(px(680.))
                 .gap_3()
+                .child(h_flex().justify_center().child(crate::logo::large(cx)))
                 .child(div().text_xl().text_center().child(text("chat_title")))
                 .child(field.child(self.render_composer(None, true, cx)))
                 .child(self.hint(text("chat_hint"), cx).text_center());

@@ -1,4 +1,4 @@
-//! The interface of robos, the same for app and browser.
+//! The interface of Maisbot, the same for app and browser.
 mod access;
 mod ais;
 mod app;
@@ -10,6 +10,7 @@ mod console;
 mod files;
 mod folders;
 mod load;
+mod logo;
 mod look;
 mod network;
 mod panels;
@@ -39,7 +40,7 @@ pub fn launch(cx: &mut App) {
         .expect("fonts load");
     look::init(cx);
     typing::init(cx);
-    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| app::Robos::new(window, cx)))
+    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| app::Maisbot::new(window, cx)))
         .detach_and_log_err(cx);
     cx.activate(true);
 }

@@ -1,5 +1,5 @@
 [package]
-name = "robos-ui"
+name = "maisbot-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,7 +17,7 @@ anyhow.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 futures-channel = "0.3"
 gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
-robos-api.workspace = true
+maisbot-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vt100 = "0.18"
@@ -26,15 +26,15 @@ image = { version = "0.25", default-features = false }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 gethostname = "1.1.0"
-robos-pair.workspace = true
-robos-voice = { workspace = true, features = ["client", "compute"] }
+maisbot-pair.workspace = true
+maisbot-voice = { workspace = true, features = ["client", "compute"] }
 tokio.workspace = true
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 console_error_panic_hook = "0.1"
 js-sys = "0.3"
-robos-voice = { workspace = true, features = ["client"] }
+maisbot-voice = { workspace = true, features = ["client"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["BinaryType", "CloseEvent", "Location", "MessageEvent", "Navigator", "Storage", "WebSocket", "Window"] }

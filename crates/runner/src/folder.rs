@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{
+use maisbot_protocol::{
     Blob, Change, FileState, FolderCall, FolderEntry, FolderFile, FolderInfo, FolderList, FolderPlan, FolderState, LastState,
 };
 use serde::{Deserialize, Serialize};
@@ -368,7 +368,9 @@ impl Copy {
                     head => self.git(&["commit-tree", "-p", head, "-m", "Files that were not committed", &tree]),
                 };
                 for role in ["AUTHOR", "COMMITTER"] {
-                    command.env(format!("GIT_{role}_NAME"), "robos").env(format!("GIT_{role}_EMAIL"), "robos@robos.invalid");
+                    command
+                        .env(format!("GIT_{role}_NAME"), "Maisbot")
+                        .env(format!("GIT_{role}_EMAIL"), "maisbot@maisbot.invalid");
                 }
                 line(run(command, b"")?)
             }
@@ -717,7 +719,7 @@ fn put(folder: &Path, path: &str, expected: &Item, item: &Item, set_executable: 
         bail!("the folder of {path} has just been changed by another program");
     }
     fs::create_dir_all(above)?;
-    let new = above.join(format!(".robos-{}", random_name()));
+    let new = above.join(format!(".maisbot-{}", random_name()));
     let write = || -> Result<()> {
         match item {
             Item::File(data) => {
@@ -926,7 +928,7 @@ mod tests {
     /// Changes as the hub sends them, made from two states of the same folder.
     impl Lab {
         fn new() -> Self {
-            let all = Temporary::new(&std::env::temp_dir().join("robos-folder-test")).unwrap();
+            let all = Temporary::new(&std::env::temp_dir().join("maisbot-folder-test")).unwrap();
             let root = fs::canonicalize(&all.0).unwrap();
             let (data, folder) = (root.join("data"), root.join("project"));
             fs::create_dir_all(&folder).unwrap();

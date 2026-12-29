@@ -17,12 +17,12 @@ use anyhow::{Context, Result, bail};
 use folder::Folders;
 use futures_util::{SinkExt, StreamExt};
 use load::{Meter, Rates};
-use robos_pair::{Login, pair, socket_url};
-use robos_protocol::{
+use maisbot_pair::{Login, pair, socket_url};
+use maisbot_protocol::{
     AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, Network, PairRequest, ToRunner, VERSION, VmError, decode,
     encode,
 };
-use robos_vm::{Limits, Microsandbox, PREFIX, VmRuntime};
+use maisbot_vm::{Limits, Microsandbox, PREFIX, VmRuntime};
 use serde_bytes::ByteBuf;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -34,11 +34,11 @@ use tokio_tungstenite::{
     tungstenite::{Error, Message, client::IntoClientRequest},
 };
 
-const HELP: &str = "robos-runner                      run and execute what the hub asks for
-robos-runner connect <address>    connect this device to a hub, for example https://robos.example.com
-robos-runner allow <folder>       let robos read and change a folder
-robos-runner autostart            start the runner with your login, now and always
-robos-runner autostart show|off   show how it would be started, or end that";
+const HELP: &str = "maisbot-runner                      run and execute what the hub asks for
+maisbot-runner connect <address>    connect this device to a hub, for example https://maisbot.example.com
+maisbot-runner allow <folder>       let Maisbot read and change a folder
+maisbot-runner autostart            start the runner with your login, now and always
+maisbot-runner autostart show|off   show how it would be started, or end that";
 
 const IDLE_STOP: Duration = Duration::from_secs(15 * 60);
 const HUB_LOST_STOP: Duration = Duration::from_secs(5 * 60);
@@ -262,7 +262,7 @@ struct Blocked;
 
 impl std::fmt::Display for Blocked {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("the hub does not know this device any more; connect it again with: robos-runner connect <address>")
+        f.write_str("the hub does not know this device any more; connect it again with: maisbot-runner connect <address>")
     }
 }
 
@@ -371,9 +371,9 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device, lost_since:
 }
 
 fn data_folder() -> Result<PathBuf> {
-    Ok(match env::var_os("ROBOS_RUNNER_DATA") {
+    Ok(match maisbot_pair::setting("RUNNER_DATA") {
         Some(folder) => std::path::absolute(folder)?,
-        None => env::home_dir().context("no home folder; set ROBOS_RUNNER_DATA")?.join(".robos/runner"),
+        None => maisbot_pair::data_folder()?.join("runner"),
     })
 }
 
@@ -397,13 +397,13 @@ impl Device {
             }
             Err(error) => return Err(error).context(format!("cannot read {}", file.display())),
         };
-        let name = env::var("ROBOS_DEVICE").unwrap_or_else(|_| gethostname::gethostname().to_string_lossy().into_owned());
+        let name = setting("DEVICE", &gethostname::gethostname().to_string_lossy());
         Ok(Self { id, name, folder: folder.into() })
     }
 }
 
 fn setting(name: &str, default: &str) -> String {
-    env::var(name).unwrap_or_else(|_| default.into())
+    maisbot_pair::setting(name).and_then(|value| value.into_string().ok()).unwrap_or_else(|| default.into())
 }
 
 async fn stop_signal() {
@@ -431,8 +431,8 @@ async fn main() -> Result<()> {
             let device = Device::load(&data)?;
             let request = PairRequest { kind: AccessKind::Runner, name: device.name, device: Some(device.id) };
             // Asking the hub blocks, but nothing else runs yet.
-            tokio::task::block_in_place(|| pair(hub, &request, robos_pair::show))?.save(&data.join("hub.json"))?;
-            println!("Connected. Start the runner with: robos-runner");
+            tokio::task::block_in_place(|| pair(hub, &request, maisbot_pair::show))?.save(&data.join("hub.json"))?;
+            println!("Connected. Start the runner with: maisbot-runner");
             return Ok(());
         }
         ["autostart"] => {
@@ -442,23 +442,23 @@ async fn main() -> Result<()> {
         ["autostart", "show"] => return autostart::show(&data),
         ["autostart", "off"] => return autostart::off(),
         ["allow", folder] => {
-            println!("robos may now read and change {}", folders.allow(folder.as_ref())?.display());
+            println!("Maisbot may now read and change {}", folders.allow(folder.as_ref())?.display());
             return Ok(());
         }
         _ => bail!("{HELP}"),
     }
-    let login = Login::load(&data.join("hub.json")).context("not connected yet; run: robos-runner connect <address>")?;
+    let login = Login::load(&data.join("hub.json")).context("not connected yet; run: maisbot-runner connect <address>")?;
     let device = Device::load(&data)?;
-    let limits = Limits { cpus: setting("ROBOS_VM_CPUS", "2").parse()?, memory: setting("ROBOS_VM_MEMORY", "2G") };
-    let prefix = setting("ROBOS_VM_PREFIX", PREFIX);
+    let limits = Limits { cpus: setting("VM_CPUS", "2").parse()?, memory: setting("VM_MEMORY", "2G") };
+    let prefix = setting("VM_PREFIX", PREFIX);
     let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     if !prefix.starts_with(|c: char| c.is_ascii_lowercase()) || !prefix.ends_with('-') || !prefix.bytes().all(plain) {
-        bail!("ROBOS_VM_PREFIX has only small letters, digits and -, begins with a letter and ends with -");
+        bail!("MAISBOT_VM_PREFIX has only small letters, digits and -, begins with a letter and ends with -");
     }
     let runner = Arc::new(Runner {
         vms: Box::new(Microsandbox { limits, prefix }),
         folders,
-        max_vms: setting("ROBOS_MAX_VMS", "4").parse()?,
+        max_vms: setting("MAX_VMS", "4").parse()?,
         usage: Default::default(),
         changes: Default::default(),
     });

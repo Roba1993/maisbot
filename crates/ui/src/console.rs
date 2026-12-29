@@ -3,10 +3,10 @@ use std::num::NonZero;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{prelude::*, *};
-use robos_api::ConsoleInput;
+use maisbot_api::ConsoleInput;
 
 use crate::{
-    app::Robos,
+    app::Maisbot,
     look::{Palette, palette},
     text::Language,
     typing::{TYPING, Typed, Typing},
@@ -90,7 +90,7 @@ fn sizes(screen: &vt100::Screen) -> (u16, u16) {
 }
 
 impl Console {
-    pub fn new(cx: &mut Context<Robos>) -> Self {
+    pub fn new(cx: &mut Context<Maisbot>) -> Self {
         let typing = cx.new(Typing::new);
         cx.subscribe(&typing, |this, _, typed: &Typed, _| {
             let text = match typed {
@@ -198,17 +198,17 @@ impl Console {
         (lines.collect(), cursor)
     }
 
-    pub fn render(&self, language: Language, window: &Window, cx: &mut Context<Robos>) -> AnyElement {
+    pub fn render(&self, language: Language, window: &Window, cx: &mut Context<Maisbot>) -> AnyElement {
         let palette = palette(cx.theme().is_dark());
         let (font, cell) = Self::cell(window, cx);
         let (lines, cursor) = self.lines(&font, palette);
-        let (robos, focused) = (cx.entity().downgrade(), self.typing.read(cx).focus.is_focused(window));
+        let (maisbot, focused) = (cx.entity().downgrade(), self.typing.read(cx).focus.is_focused(window));
         let typing = self.typing.clone();
         let screen = canvas(
             move |bounds, window, _| {
                 let columns = (bounds.size.width / cell.width) as u16;
                 let rows = (bounds.size.height / cell.height) as u16;
-                window.on_next_frame(move |_, cx| _ = robos.update(cx, |this, cx| this.console_size(columns, rows, cx)));
+                window.on_next_frame(move |_, cx| _ = maisbot.update(cx, |this, cx| this.console_size(columns, rows, cx)));
             },
             move |bounds, (), window, cx| {
                 Typing::listen(&typing, bounds, window, cx);

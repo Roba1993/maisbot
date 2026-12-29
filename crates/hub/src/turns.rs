@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use robos_protocol::{Agent, AgentEvent, Entry, Internet, ToBridge, Turn};
+use maisbot_protocol::{Agent, AgentEvent, Entry, Internet, ToBridge, Turn};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{Grant, Hub, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link};

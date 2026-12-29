@@ -17,14 +17,14 @@ use axum::{
     routing::post,
 };
 use futures_util::stream;
-use robos_protocol::ModelServer;
+use maisbot_protocol::ModelServer;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 /// A long chat with pictures.
 const BODY: usize = 64 * 1024 * 1024;
 
-/// Inputs for asking the user to leave the sandbox. In robos the VM is the sandbox and nobody can leave it, so
+/// Inputs for asking the user to leave the sandbox. In Maisbot the VM is the sandbox and nobody can leave it, so
 /// Codex always refuses. Small models use them anyway and then try the same command again and again.
 const ASKING: [&str; 3] = ["sandbox_permissions", "justification", "prefix_rule"];
 

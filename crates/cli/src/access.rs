@@ -1,6 +1,6 @@
 //! Who may use the hub.
 use anyhow::Result;
-use robos_protocol::{Access, AccessKind, Call, Reply};
+use maisbot_protocol::{Access, AccessKind, Call, Reply};
 
 use crate::{
     hub::{Hub, find, unexpected},

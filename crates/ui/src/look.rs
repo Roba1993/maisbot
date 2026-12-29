@@ -39,9 +39,9 @@ pub fn palette(dark: bool) -> &'static Palette {
 
 pub fn init(cx: &mut App) {
     let registry = ThemeRegistry::global_mut(cx);
-    registry.load_themes_from_str(include_str!("../themes/robos.json")).expect("themes are valid");
+    registry.load_themes_from_str(include_str!("../themes/maisbot.json")).expect("themes are valid");
     let find = |name: &str| registry.themes().get(name).expect("theme exists").clone();
-    let (light, dark) = (find("robos Light"), find("robos Dark"));
+    let (light, dark) = (find("Maisbot Light"), find("Maisbot Dark"));
     Theme::update(cx, |theme| {
         (theme.light_theme, theme.dark_theme) = (light, dark);
     });
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn text_is_readable_in_every_look() {
-        let all: serde_json::Value = serde_json::from_str(include_str!("../themes/robos.json")).unwrap();
+        let all: serde_json::Value = serde_json::from_str(include_str!("../themes/maisbot.json")).unwrap();
         for theme in all["themes"].as_array().unwrap() {
             let color = |name: &str| {
                 let text = theme["colors"][name].as_str().unwrap();

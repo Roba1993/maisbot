@@ -2,7 +2,7 @@
 use std::{process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{Account, Agent, AgentEvent, Limit, Model, REPO_DIR, Turn, Usage};
+use maisbot_protocol::{Account, Agent, AgentEvent, Limit, Model, REPO_DIR, Turn, Usage};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -154,11 +154,11 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
     if turn.machine {
         mcp["mcpServers"]["vm"] = json!({"command": std::env::current_exe()?, "args": ["tools"],
             // Claude fills these in from its environment, so the token is not visible in the process list.
-            "env": {"ROBOS_SOCKET": "${ROBOS_SOCKET}", "ROBOS_EXEC_TOKEN": "${ROBOS_EXEC_TOKEN}"}});
+            "env": {"MAISBOT_SOCKET": "${MAISBOT_SOCKET}", "MAISBOT_EXEC_TOKEN": "${MAISBOT_EXEC_TOKEN}"}});
     }
     if let Some((address, _)) = offered {
         mcp["mcpServers"]["hub"] =
-            json!({"type": "http", "url": address, "headers": {"Authorization": "Bearer ${ROBOS_OFFERS_KEY}"}});
+            json!({"type": "http", "url": address, "headers": {"Authorization": "Bearer ${MAISBOT_OFFERS_KEY}"}});
     }
     let machine = format!(
         "The project is in {REPO_DIR} on a separate machine. You reach it only through the mcp__vm tools; \
@@ -175,9 +175,9 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
         .args(["-p", "--tools", tools, "--allowedTools", allowed, "--setting-sources", "", "--strict-mcp-config"])
         .args(["--mcp-config", &mcp.to_string(), "--append-system-prompt", &hint.join("\n\n")])
         .args(["--output-format", "stream-json", "--verbose"])
-        .env("ROBOS_SOCKET", &settings.socket)
-        .env("ROBOS_EXEC_TOKEN", &turn.token)
-        .env("ROBOS_OFFERS_KEY", offered.map_or("", |(_, key)| key))
+        .env("MAISBOT_SOCKET", &settings.socket)
+        .env("MAISBOT_EXEC_TOKEN", &turn.token)
+        .env("MAISBOT_OFFERS_KEY", offered.map_or("", |(_, key)| key))
         // A tool of the hub may wait for the user's permission.
         .env("MCP_TOOL_TIMEOUT", TOOL_TIMEOUT.as_millis().to_string())
         .env("ENABLE_TOOL_SEARCH", "false")
@@ -216,7 +216,7 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
             let tools = message["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
             if let Some(foreign) = tools.iter().filter_map(Value::as_str).find(|tool| !is_ours(tool, turn.web)) {
                 // Dropping the process ends it before it can use the tool.
-                bail!("this version of Claude Code could work on the server itself with its tool {foreign}; robos stopped it");
+                bail!("this version of Claude Code could work on the server itself with its tool {foreign}; Maisbot stopped it");
             }
         }
         for event in events(&message) {

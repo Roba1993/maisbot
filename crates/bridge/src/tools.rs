@@ -2,7 +2,7 @@
 use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{ExecSpec, REPO_DIR};
+use maisbot_protocol::{ExecSpec, REPO_DIR};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -166,7 +166,7 @@ async fn handle(vm: &Vm, method: &str, params: &Value) -> Option<Value> {
     Some(match method {
         "initialize" => {
             json!({"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
-            "serverInfo": {"name": "robos", "version": env!("CARGO_PKG_VERSION")}})
+            "serverInfo": {"name": "maisbot", "version": env!("CARGO_PKG_VERSION")}})
         }
         "tools/list" => json!({"tools": tools()}),
         "ping" => json!({}),
@@ -183,8 +183,8 @@ async fn handle(vm: &Vm, method: &str, params: &Value) -> Option<Value> {
 
 pub async fn serve() -> Result<()> {
     let vm = Arc::new(Vm {
-        socket: env::var("ROBOS_SOCKET").context("ROBOS_SOCKET is missing")?.into(),
-        token: env::var("ROBOS_EXEC_TOKEN").context("ROBOS_EXEC_TOKEN is missing")?,
+        socket: env::var("MAISBOT_SOCKET").context("MAISBOT_SOCKET is missing")?.into(),
+        token: env::var("MAISBOT_EXEC_TOKEN").context("MAISBOT_EXEC_TOKEN is missing")?,
     });
     let (answers, mut outgoing) = mpsc::unbounded_channel::<Value>();
     tokio::spawn(async move {

@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::Result;
-use robos_protocol::{DeviceLoad, LOAD_SPAN, Load, LoadHistory, LoadPoint};
+use maisbot_protocol::{DeviceLoad, LOAD_SPAN, Load, LoadHistory, LoadPoint};
 
 use crate::{Hub, auth::Caller};
 

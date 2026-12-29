@@ -48,7 +48,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{SinkExt, StreamExt, stream};
-use robos_protocol::{
+use maisbot_protocol::{
     AccessKind, Account, Agent, AgentEvent, AiLogin, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec,
     FromBridge, FromRunner, Limit, Local, LocalHello, Model, Network, NewProject, NewSession, ProjectInfo, Reply, Role,
     SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
@@ -827,8 +827,8 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
         .init();
-    let data = PathBuf::from(env::var("ROBOS_DATA").context("set ROBOS_DATA to the hub's data folder")?);
-    let origin = env::var("ROBOS_URL").unwrap_or_else(|_| "http://localhost:8470".into());
+    let data = PathBuf::from(env::var("MAISBOT_DATA").context("set MAISBOT_DATA to the hub's data folder")?);
+    let origin = env::var("MAISBOT_URL").unwrap_or_else(|_| "http://localhost:8470".into());
     match env::args().nth(1).as_deref() {
         Some("backup") => return backup::write(&data),
         Some("reset-login") => {
@@ -838,21 +838,21 @@ async fn main() -> Result<()> {
         Some(other) => bail!("unknown command {other}"),
         None => {}
     }
-    let behind_proxy = env::var("ROBOS_BEHIND_PROXY").is_ok_and(|value| value == "1");
-    let socket = PathBuf::from(env::var("ROBOS_SOCKET").context("set ROBOS_SOCKET to the path of the local socket")?);
-    let listen = env::var("ROBOS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8470".into());
-    let preview_listen = env::var("ROBOS_PREVIEW_LISTEN").unwrap_or_else(|_| "127.0.0.1:8471".into());
-    let preview_port = match env::var("ROBOS_PREVIEW_PORT") {
-        Ok(port) => port.parse().context("ROBOS_PREVIEW_PORT")?,
-        Err(_) => preview_listen.rsplit(':').next().and_then(|port| port.parse().ok()).context("ROBOS_PREVIEW_LISTEN")?,
+    let behind_proxy = env::var("MAISBOT_BEHIND_PROXY").is_ok_and(|value| value == "1");
+    let socket = PathBuf::from(env::var("MAISBOT_SOCKET").context("set MAISBOT_SOCKET to the path of the local socket")?);
+    let listen = env::var("MAISBOT_LISTEN").unwrap_or_else(|_| "127.0.0.1:8470".into());
+    let preview_listen = env::var("MAISBOT_PREVIEW_LISTEN").unwrap_or_else(|_| "127.0.0.1:8471".into());
+    let preview_port = match env::var("MAISBOT_PREVIEW_PORT") {
+        Ok(port) => port.parse().context("MAISBOT_PREVIEW_PORT")?,
+        Err(_) => preview_listen.rsplit(':').next().and_then(|port| port.parse().ok()).context("MAISBOT_PREVIEW_LISTEN")?,
     };
-    let max_agents = env::var("ROBOS_MAX_AGENTS").map_or(Ok(8), |count| count.parse()).context("ROBOS_MAX_AGENTS")?;
-    anyhow::ensure!(max_agents > 0, "ROBOS_MAX_AGENTS must be at least 1");
+    let max_agents = env::var("MAISBOT_MAX_AGENTS").map_or(Ok(8), |count| count.parse()).context("MAISBOT_MAX_AGENTS")?;
+    anyhow::ensure!(max_agents > 0, "MAISBOT_MAX_AGENTS must be at least 1");
     let hub = Hub::new(
         Auth::new(&origin, behind_proxy, &data)?,
-        Db::open(&data.join("robos.db"))?,
+        Db::open(&data)?,
         Files::new(&data.join("files"))?,
-        voice::Models::new(data.join("voice"), env::var("ROBOS_VOICE_URL").ok()),
+        voice::Models::new(data.join("voice"), env::var("MAISBOT_VOICE_URL").ok()),
         preview_port,
         max_agents,
     )?;
@@ -880,7 +880,7 @@ async fn main() -> Result<()> {
         turns::start(&hub, &session)?;
     }
     tokio::spawn(plugins::clock(hub.clone(), Duration::from_secs(15)));
-    let web = env::var_os("ROBOS_WEB").map(PathBuf::from);
+    let web = env::var_os("MAISBOT_WEB").map(PathBuf::from);
     let previews = preview::app(hub.clone());
     let app = interface(app(hub), web.as_deref());
     tokio::select! {
@@ -893,14 +893,14 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use robos_protocol::{API_VERSION, Call, ClientMessage, Login, ServerMessage};
+    use maisbot_protocol::{API_VERSION, Call, ClientMessage, Login, ServerMessage};
 
     use super::*;
 
     pub async fn start() -> (String, Arc<Hub>) {
         static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let folder = env::temp_dir().join(format!("robos-hub-{}-{count}", std::process::id()));
+        let folder = env::temp_dir().join(format!("maisbot-hub-{}-{count}", std::process::id()));
         let auth = Auth::new("http://localhost:8470", false, &folder).unwrap();
         let hub = Hub::new(
             auth,

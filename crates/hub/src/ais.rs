@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use robos_protocol::{AccessKind, Account, Agent, Ai, CLAUDE, CODEX, LoginWay, Model, ModelServer, ToBridge, TurnRequest};
+use maisbot_protocol::{AccessKind, Account, Agent, Ai, CLAUDE, CODEX, LoginWay, Model, ModelServer, ToBridge, TurnRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -124,7 +124,7 @@ async fn find_models(address: &str, secret: Option<&str>) -> Result<Vec<String>,
     };
     let known = probe("responses").await?;
     // Some servers also answer a missing model with 404, so compare with an address that no server has.
-    if matches!(known.0, 404 | 405 | 501) && known == probe("robos-does-not-exist").await? {
+    if matches!(known.0, 404 | 405 | 501) && known == probe("maisbot-does-not-exist").await? {
         return Err(bad_request("the server lacks the Responses interface, which Codex needs"));
     }
     Ok(models)
@@ -364,8 +364,8 @@ mod tests {
         assert!(reason(hub.find_models(&who, &moved, None).await).contains("enter the key again"));
         // Without the passkey only settings can change that lead nowhere else.
         hub.db.age_proof(&who.key);
-        assert_eq!(reason(hub.save_ai(&who, moved, Some("secret".into()))), robos_protocol::PROOF_NEEDED);
-        assert_eq!(reason(hub.log_in_ai(&who, CLAUDE, LoginWay::Subscription)), robos_protocol::PROOF_NEEDED);
+        assert_eq!(reason(hub.save_ai(&who, moved, Some("secret".into()))), maisbot_protocol::PROOF_NEEDED);
+        assert_eq!(reason(hub.log_in_ai(&who, CLAUDE, LoginWay::Subscription)), maisbot_protocol::PROOF_NEEDED);
         hub.save_ai(&who, Ai { standard: Some("qwen3:8b".into()), ..saved() }, None).unwrap();
         assert!(saved().secret);
         assert!(reason(hub.save_ai(&who, Ai { id: String::new(), ..saved() }, None)).contains("this name"));
@@ -393,7 +393,7 @@ mod tests {
     async fn messages_go_to_the_chosen_ai() {
         let (_, hub) = start().await;
         let (who, _) = login(&hub, AccessKind::Browser, None);
-        let project = hub.db.create_project(&who.user, &robos_protocol::NewProject::named("p"), None).unwrap();
+        let project = hub.db.create_project(&who.user, &maisbot_protocol::NewProject::named("p"), None).unwrap();
         let session = hub.db.create_session(&project, "s", None, None).unwrap();
         let ask = |ai: &str, model: Option<&str>| {
             hub.queue(&TurnRequest { session: session.clone(), ai: ai.into(), model: model.map(Into::into), prompt: "x".into() })

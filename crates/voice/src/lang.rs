@@ -1,4 +1,4 @@
-//! The languages robos speaks.
+//! The languages Maisbot speaks.
 
 use serde::{Deserialize, Serialize};
 

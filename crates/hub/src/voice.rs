@@ -27,7 +27,7 @@ use crate::{ApiError, Hub};
 
 /// Every file with its checksum. No other file is loaded or handed out.
 const SUMS: &str = include_str!("../../voice/models.sha256");
-/// Where the files come from, unless `ROBOS_VOICE_URL` says otherwise.
+/// Where the files come from, unless `MAISBOT_VOICE_URL` says otherwise.
 const SOURCE: &str = "https://blob.exolynk.com/voice";
 const PART: u64 = 256 * 1024;
 
@@ -241,7 +241,7 @@ mod tests {
     }
 
     fn folder(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("robos-voice-{name}-{}", std::process::id()))
+        std::env::temp_dir().join(format!("maisbot-voice-{name}-{}", std::process::id()))
     }
 
     #[tokio::test]
@@ -274,7 +274,7 @@ mod tests {
     #[tokio::test]
     async fn only_known_files_are_loaded() {
         let models = Arc::new(Models::new(folder("none"), Some("http://127.0.0.1:1".into())));
-        assert!(models.open("../robos.db").await.is_err());
+        assert!(models.open("../maisbot.db").await.is_err());
         assert!(models.open(NAME).await.is_err());
         let off = Arc::new(Models::new(folder("none"), Some(String::new())));
         assert!(off.open(NAME).await.err().unwrap().to_string().contains("turned off"));
