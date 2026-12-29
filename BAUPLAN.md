@@ -328,6 +328,18 @@ ihre Session sehen darf.
 - Wiederholt ein Modell immer denselben Aufruf, bekommt es erst einen Hinweis, dann endet die Aufgabe.
 - `maisbot` in der VM ist nur ein Bote. Der Hub startet dort je Aufgabe ein kleines Programm, das die Wünsche weiterreicht.
   Entschieden wird alles im Hub, die VM kennt keinen Schlüssel. Endet die Aufgabe, hört niemand mehr zu.
-- Dauert ein Werkzeug länger als 80 Sekunden, etwa weil der Nutzer erst zustimmen muss, bekommt die KI eine Nummer und wartet
+- Dauert ein Werkzeug länger als 20 Sekunden, etwa weil der Nutzer erst zustimmen muss, bekommt die KI eine Nummer und wartet
   mit `maisbot wait` weiter. So scheitert nichts an den Zeitgrenzen der Agenten.
 - Chats ohne VM haben stattdessen zwei Werkzeuge: suchen und ausführen.
+
+## 18. Bilder
+
+**Stand 2026-12-29:** umgesetzt und mit `qwen3-vl:8b` geprüft.
+
+- Der Nutzer wählt Bilder aus, fügt sie ein oder zieht sie auf das Eingabefeld. Die Oberfläche macht sie vorher kleiner
+  (höchstens 1568 Pixel und 1,5 MB, als PNG oder JPEG) und dreht Fotos richtig herum. Der Hub prüft Art und Größe.
+- Sie liegen in der Datenbank bei der Session und verschwinden mit ihr. Im Verlauf steht nur ihre Kennung; die Oberfläche
+  holt ein Bild erst, wenn es zu sehen ist.
+- Jede KI bekommt sie auf ihrem Weg. Wechselt der Nutzer die KI, kommen die letzten drei verpassten Bilder mit.
+- Eigene Bilder, etwa Screenshots, sieht die KI mit dem Werkzeug Lesen.
+- Kann ein Modell keine Bilder sehen, sagt Maisbot das im Chat, und die Aufgabe geht ohne sie weiter.

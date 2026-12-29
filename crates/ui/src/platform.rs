@@ -1,4 +1,5 @@
 //! What differs between app and browser: the WebSocket, stored settings and the system's language.
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +101,11 @@ mod native {
 
     pub async fn page(_: &str, _: Vec<Option<String>>) -> Result<serde_json::Value, String> {
         Err("only_browser".into())
+    }
+
+    /// Empty if the file cannot be read.
+    pub fn read(path: &std::path::Path) -> Vec<u8> {
+        fs::read(path).unwrap_or_default()
     }
 
     pub fn pair(hub: &str) -> UnboundedReceiver<Paired> {
@@ -227,6 +233,11 @@ mod web {
         Some(code)
     }
 
+    /// A page sees no files of the computer.
+    pub fn read(_: &std::path::Path) -> Vec<u8> {
+        Vec::new()
+    }
+
     pub fn pair(_: &str) -> UnboundedReceiver<Paired> {
         unbounded().1
     }
@@ -250,6 +261,12 @@ mod web {
             storage.set_item(KEY, &serde_json::to_string(settings).expect("settings serialize")).ok();
         }
     }
+}
+
+/// Files that the page has read, which come in Base64.
+pub fn files(answer: &serde_json::Value) -> Vec<Vec<u8>> {
+    let texts = answer.as_array().into_iter().flatten().filter_map(|file| file.as_str());
+    texts.map(|text| BASE64_STANDARD.decode(text).unwrap_or_default()).collect()
 }
 
 /// Milliseconds since 1970.
@@ -292,9 +309,9 @@ pub fn today() -> (u8, u8) {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use native::{connect, linked_code, load, page, pair, save};
+pub use native::{connect, linked_code, load, page, pair, read, save};
 #[cfg(target_family = "wasm")]
-pub use web::{connect, linked_code, load, page, pair, save};
+pub use web::{connect, linked_code, load, page, pair, read, save};
 
 #[cfg(test)]
 mod tests {

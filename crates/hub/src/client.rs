@@ -186,9 +186,6 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::CreateSession(new) => Reply::Created(hub.create_session(who, &new).await?),
         Call::Send(new) => {
             hub.may_session(who, &new.session, Role::Editor)?;
-            if new.prompt.trim().is_empty() {
-                return Err(bad_request("the message is empty"));
-            }
             let (turn, seq) = hub.queue(&new)?;
             turns::start(hub, &new.session)?;
             Reply::Started(TurnStarted { turn, seq })
@@ -214,6 +211,10 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
                 Some(live) => hub.files.list(&hub.place(&session)?, &live.commit).await?,
                 None => Vec::new(),
             })
+        }
+        Call::Picture { session, id } => {
+            hub.may_session(who, &session, Role::Viewer)?;
+            Reply::Picture(hub.db.picture(&session, &id)?.ok_or_else(|| bad_request("there is no such picture"))?)
         }
         Call::File { session, path } => {
             hub.may_session(who, &session, Role::Viewer)?;

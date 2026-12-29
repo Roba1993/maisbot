@@ -978,7 +978,7 @@ mod tests {
         let project = hub.db.create_project(&hub.db.first_user().unwrap(), &NewProject::named("p"), None).unwrap();
         let id = hub.db.create_session(&project, "a", None, None).unwrap();
         let a = id.as_str();
-        hub.db.queue_turn(a, ("claude", "Claude"), None, "x").unwrap();
+        hub.db.queue_turn(a, ("claude", "Claude"), None, "x", &[]).unwrap();
         turns::start(&hub, a).unwrap();
         // No device is connected, so the turn waits visibly.
         let entries = async || hub.db.events(a, 0, 10).unwrap().into_iter().map(|r| r.entry).collect::<Vec<_>>();
@@ -1012,7 +1012,13 @@ mod tests {
         let session = hub.db.create_session(&project, "s", None, None).unwrap();
         for (id, call) in [
             Call::Follow { session: session.clone(), after: 0 },
-            Call::Send(TurnRequest { session: session.clone(), ai: "codex".into(), model: None, prompt: "hi".into() }),
+            Call::Send(TurnRequest {
+                session: session.clone(),
+                ai: "codex".into(),
+                model: None,
+                prompt: "hi".into(),
+                pictures: Vec::new(),
+            }),
             Call::Stop { session: "unknown".into() },
         ]
         .into_iter()

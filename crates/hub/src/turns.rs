@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use maisbot_protocol::{Agent, AgentEvent, Entry, Internet, ToBridge, Turn};
+use maisbot_protocol::{Agent, AgentEvent, Entry, Internet, Picture, ToBridge, Turn};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
@@ -14,6 +14,9 @@ const COMMANDS_END: Duration = Duration::from_secs(3);
 
 /// Larger rules are left out; an agent can still read the file itself.
 const RULES_LIMIT: usize = 64 * 1024;
+
+/// How many pictures of messages to other AIs come along.
+const EARLIER_PICTURES: usize = 3;
 
 /// Starts the next waiting turn of the session unless one is running.
 pub fn start(hub: &Arc<Hub>, session: &str) -> Result<()> {
@@ -89,6 +92,27 @@ impl Drop for Access<'_> {
     }
 }
 
+/// The pictures of the message, after the newest ones that the AI missed. Also returns how many those are.
+fn pictures(hub: &Hub, turn: &TurnRow, missed: &[Entry]) -> Result<(Vec<Picture>, usize)> {
+    let own = hub.db.pictures_of(turn.id)?;
+    let ids = missed.iter().filter_map(|entry| match entry {
+        Entry::User { pictures, .. } => Some(pictures),
+        _ => None,
+    });
+    let ids: Vec<_> = ids.flatten().collect();
+    let earlier = &ids[ids.len().saturating_sub(EARLIER_PICTURES)..];
+    let load = |id: &String| hub.db.picture(&turn.session, id).transpose();
+    let mut pictures = earlier.iter().copied().filter_map(load).collect::<Result<Vec<_>>>()?;
+    while pictures.iter().map(|picture| picture.data.len()).sum::<usize>() > Picture::LIMIT {
+        pictures.remove(0);
+    }
+    let count = pictures.len();
+    for id in &own {
+        pictures.extend(hub.db.picture(&turn.session, id)?);
+    }
+    Ok((pictures, count))
+}
+
 /// The project's own rules, from the file for this agent or else from the one for the other.
 async fn rules(hub: &Hub, turn: &TurnRow, agent: Agent) -> Result<Option<String>> {
     let Some(live) = hub.db.live(&turn.session)? else { return Ok(None) };
@@ -155,6 +179,15 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         state.tokens.insert(token.clone(), Grant { session, turn, toolbox, alive: over });
     }
     let _access = Access { hub, turn: turn.id, token: token.clone(), bridge: bridge.clone() };
+    let missed = hub.db.missed(turn)?;
+    let (pictures, earlier) = pictures(hub, turn, &missed)?;
+    let mut prompt = turn.prompt.clone();
+    if prompt.trim().is_empty() {
+        prompt = "Look at the picture.".into();
+    }
+    if earlier > 0 {
+        prompt = format!("[The first {earlier} of the attached pictures are from earlier messages of the user.]\n\n{prompt}");
+    }
     let notes: Vec<_> = hint.into_iter().chain(rules(hub, turn, agent).await?).collect();
     let message = Turn {
         id: turn.id,
@@ -165,8 +198,8 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         server,
         model: turn.model.clone(),
         thread: hub.db.thread(&turn.session, &turn.ai)?,
-        prompt: with_missed(hub.db.missed(turn)?, &turn.prompt),
-        pictures: Vec::new(),
+        prompt: with_missed(missed, &prompt),
+        pictures,
         rules: Some(notes.join("\n\n")).filter(|notes| !notes.is_empty()),
         tools,
         web,

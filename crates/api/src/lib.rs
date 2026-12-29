@@ -1,6 +1,9 @@
 //! What the interface and the hub say to each other. Plain data, so it also builds for the browser.
 use std::collections::BTreeMap;
 
+#[cfg(feature = "pictures")]
+pub mod picture;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -19,6 +22,8 @@ pub struct TurnRequest {
     pub ai: String,
     pub model: Option<String>,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +40,12 @@ pub struct Picture {
     pub kind: String,
     /// In Base64.
     pub data: String,
+}
+
+impl Picture {
+    /// What all pictures of a message may have together, in Base64. The connection takes no more.
+    pub const LIMIT: usize = 6_000_000;
+    pub const KINDS: [&str; 2] = ["image/png", "image/jpeg"];
 }
 
 /// Tokens of one turn.
@@ -182,6 +193,9 @@ pub enum Entry {
         #[serde(alias = "agent")]
         ai: String,
         text: String,
+        /// Ids for `Call::Picture`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<String>,
     },
     /// The turn cannot start yet.
     Waiting {
@@ -691,7 +705,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 14;
+pub const API_VERSION: u32 = 15;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -840,6 +854,11 @@ pub enum Call {
     File {
         session: String,
         path: String,
+    },
+    /// A picture of a message.
+    Picture {
+        session: String,
+        id: String,
     },
     /// Answers an `Entry::Ask`.
     Permit {
@@ -1023,6 +1042,7 @@ pub enum Reply {
     Ports(Vec<u16>),
     /// Nothing if the file is no text or too large to show.
     File(Option<String>),
+    Picture(Picture),
     Folders(FolderList),
     Folder(FolderInfo),
     Plan {

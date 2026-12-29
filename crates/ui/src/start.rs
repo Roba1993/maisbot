@@ -58,7 +58,8 @@ impl Maisbot {
     pub fn start_session(&mut self, cx: &mut Context<Self>) {
         let Some(start) = self.starting().filter(|_| !self.creating && self.send.is_some()) else { return };
         let message = self.message.read(cx).value().trim().to_owned();
-        if !message.is_empty() && self.chosen_ai().is_none() {
+        let with_pictures = !self.pictures.attached.is_empty();
+        if !self.pictures.is_ready() || (with_pictures || !message.is_empty()) && self.chosen_ai().is_none() {
             return;
         }
         let (project, name, device) = match start {
@@ -69,6 +70,7 @@ impl Maisbot {
             }
         };
         let title = if name.is_empty() { title_of(&message) } else { name };
+        let title = if title.is_empty() && with_pictures { self.language.get("picture").to_string() } else { title };
         if title.is_empty() {
             self.error = project.map(|_| self.language.get("start_empty"));
             return cx.notify();
@@ -85,7 +87,7 @@ impl Maisbot {
         (self.creating, self.start) = (false, None);
         self.start_tools.clear();
         self.open(session, window, cx);
-        if !message.is_empty() {
+        if !message.is_empty() || !self.pictures.attached.is_empty() {
             self.message.update(cx, |state, cx| state.set_value("", window, cx));
             self.ask(message, cx);
         }

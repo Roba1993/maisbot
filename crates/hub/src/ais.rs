@@ -2,7 +2,10 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use maisbot_protocol::{AccessKind, Account, Agent, Ai, CLAUDE, CODEX, LoginWay, Model, ModelServer, ToBridge, TurnRequest};
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use maisbot_protocol::{
+    AccessKind, Account, Agent, Ai, CLAUDE, CODEX, LoginWay, Model, ModelServer, Picture, ToBridge, TurnRequest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -174,6 +177,22 @@ impl Hub {
     /// Stores a message for the AI that the request names. Returns the turn and the number of the message.
     pub fn queue(&self, request: &TurnRequest) -> Result<(i64, i64), ApiError> {
         request.model.as_deref().map_or(Ok(()), check_model)?;
+        let pictures = &request.pictures;
+        if request.prompt.trim().is_empty() && pictures.is_empty() {
+            return Err(bad_request("the message is empty"));
+        }
+        if pictures.iter().map(|picture| picture.data.len()).sum::<usize>() > Picture::LIMIT {
+            return Err(bad_request("the pictures are too large"));
+        }
+        let begins = |picture: &Picture| if picture.kind == "image/png" { "iVBORw0KGgo" } else { "/9j/" };
+        let good = |picture: &Picture| {
+            Picture::KINDS.contains(&&*picture.kind)
+                && picture.data.starts_with(begins(picture))
+                && BASE64_STANDARD.decode(&picture.data).is_ok()
+        };
+        if !pictures.iter().all(good) {
+            return Err(bad_request("only pictures in PNG and JPEG are possible"));
+        }
         let ais = self.ais(true)?;
         let named = || ais.iter().find(|ai| ai.name.to_lowercase() == request.ai.to_lowercase());
         let ai = ais.iter().find(|ai| ai.id == request.ai).or_else(named).ok_or_else(|| bad_request("there is no such AI"))?;
@@ -185,7 +204,7 @@ impl Hub {
         if ai.is_own() && model.is_none() {
             return Err(bad_request("choose a model"));
         }
-        Ok(self.db.queue_turn(&request.session, (&ai.id, &ai.name), model, &request.prompt)?)
+        Ok(self.db.queue_turn(&request.session, (&ai.id, &ai.name), model, &request.prompt, &request.pictures)?)
     }
 
     /// Which program works for a turn, and with whose models.
@@ -390,13 +409,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn pictures_are_checked_and_stay_in_their_session() {
+        let (_, hub) = start().await;
+        let (who, _) = login(&hub, AccessKind::Browser, None);
+        let project = hub.db.create_project(&who.user, &maisbot_protocol::NewProject::named("p"), None).unwrap();
+        let session = hub.db.create_session(&project, "s", None, None).unwrap();
+        let ask = |kind: &str, data: &str| {
+            let pictures = vec![Picture { kind: kind.into(), data: data.into() }];
+            hub.queue(&TurnRequest { session: session.clone(), ai: CODEX.into(), model: None, prompt: String::new(), pictures })
+        };
+        assert!(reason(ask("image/svg+xml", "PHN2Zz4=")).contains("PNG and JPEG"));
+        assert!(reason(ask("image/png", "/9j/")).contains("PNG and JPEG"));
+        assert!(reason(ask("image/jpeg", &"/9j/".repeat(Picture::LIMIT / 4 + 1))).contains("too large"));
+        let (turn, _) = ask("image/jpeg", "/9j/").unwrap();
+        let ids = hub.db.pictures_of(turn).unwrap();
+        assert_eq!(hub.db.picture(&session, &ids[0]).unwrap().unwrap().data, "/9j/");
+        assert!(hub.db.picture("another", &ids[0]).unwrap().is_none());
+        hub.db.delete_session(&session).unwrap();
+        assert!(hub.db.picture(&session, &ids[0]).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn messages_go_to_the_chosen_ai() {
         let (_, hub) = start().await;
         let (who, _) = login(&hub, AccessKind::Browser, None);
         let project = hub.db.create_project(&who.user, &maisbot_protocol::NewProject::named("p"), None).unwrap();
         let session = hub.db.create_session(&project, "s", None, None).unwrap();
         let ask = |ai: &str, model: Option<&str>| {
-            hub.queue(&TurnRequest { session: session.clone(), ai: ai.into(), model: model.map(Into::into), prompt: "x".into() })
+            hub.queue(&TurnRequest {
+                session: session.clone(),
+                ai: ai.into(),
+                model: model.map(Into::into),
+                prompt: "x".into(),
+                pictures: Vec::new(),
+            })
         };
         assert!(reason(ask("Keller", None)).contains("no such AI"));
         let id = hub.save_ai(&who, own("http://a.example"), None).unwrap();

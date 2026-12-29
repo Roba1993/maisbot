@@ -3,6 +3,7 @@ use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
+use maisbot_api::picture;
 use maisbot_protocol::{ExecSpec, REPO_DIR};
 use serde_json::{Value, json};
 use tokio::{
@@ -10,10 +11,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{
-    exec::{Output, run},
-    picture,
-};
+use crate::exec::{Output, run};
 
 const SHOWN: usize = 30_000;
 const MAX_FILE: usize = 20 * 1024 * 1024;

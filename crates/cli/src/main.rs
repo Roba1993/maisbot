@@ -134,7 +134,10 @@ fn show(result: ExecResult) -> Result<()> {
 
 fn print(record: &Record) {
     match &record.entry {
-        Entry::User { ai, text } => println!("[{}] to {}: {}\n", record.seq, plain(ai), plain(text)),
+        Entry::User { ai, text, pictures } => {
+            let pictures = "[picture] ".repeat(pictures.len());
+            println!("[{}] to {}: {pictures}{}\n", record.seq, plain(ai), plain(text))
+        }
         Entry::Text { text } => println!("{}\n", plain(text)),
         Entry::Tool { name, detail, .. } => println!("  > {} {}", plain(name), plain(detail)),
         Entry::Output { text, failed: true, .. } => println!("  ! {}", plain(text)),
@@ -243,7 +246,7 @@ fn chat(hub: &Hub, ai: &str, rest: &[String]) -> Result<()> {
 
 fn turn(hub: &Hub, session: &str, ai: &str, rest: &[String]) -> Result<()> {
     let (model, prompt) = task(rest)?;
-    let request = TurnRequest { session: session.into(), ai: ai.into(), model, prompt };
+    let request = TurnRequest { session: session.into(), ai: ai.into(), model, prompt, pictures: Vec::new() };
     let answer = hub.send("/api/turn", Some(("application/json", serde_json::to_vec(&request)?)))?;
     let started: TurnStarted = serde_json::from_reader(answer)?;
     let end = follow(hub, session, started.seq, |record| record.turn == Some(started.turn) && record.entry.is_end())?;

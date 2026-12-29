@@ -8,5 +8,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Makes pictures smaller.
+pictures = ["dep:anyhow", "dep:image"]
+
 [dependencies]
 serde.workspace = true
+anyhow = { workspace = true, optional = true }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"], optional = true }

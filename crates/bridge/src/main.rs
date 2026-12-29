@@ -6,7 +6,6 @@ mod exec;
 mod login;
 mod offers;
 mod own;
-mod picture;
 mod show;
 mod tools;
 mod web;

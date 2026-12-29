@@ -23,6 +23,27 @@ window.maisbot = (() => {
     if (!answer.ok) throw text || answer.statusText;
     return text;
   };
+  const isPicture = file => file.type.startsWith("image/");
+  const read = file => new Promise(resolve => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+    reader.onerror = () => resolve("");
+    reader.readAsDataURL(file);
+  });
+  const readAll = async files => JSON.stringify(await Promise.all([...files].map(read)));
+  // Pasted and dropped pictures wait here until the interface asks for them.
+  let waiting = [], wake = null;
+  const collect = (event, data) => {
+    const files = [...(data?.files ?? [])].filter(isPicture);
+    if (!files.length) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    waiting.push(...files);
+    wake?.();
+  };
+  window.addEventListener("paste", event => collect(event, event.clipboardData), true);
+  window.addEventListener("drop", event => collect(event, event.dataTransfer), true);
+  window.addEventListener("dragover", event => event.preventDefault(), true);
   const passkey = async (action, options) => {
     if (!navigator.credentials) throw "passkey_unsupported";
     options.challenge = decode(options.challenge);
@@ -42,6 +63,16 @@ window.maisbot = (() => {
   // A link with a code can also be opened in a page that is already here.
   addEventListener("hashchange", () => { if (location.hash.startsWith("#confirm=")) location.reload(); });
   return {
+    pictures: () => new Promise(resolve => {
+      const field = Object.assign(document.createElement("input"), {type: "file", accept: "image/*", multiple: true});
+      field.onchange = () => resolve(readAll(field.files));
+      field.oncancel = () => resolve("[]");
+      field.click();
+    }),
+    dropped: async () => {
+      while (!waiting.length) await new Promise(resolve => wake = resolve);
+      return readAll(waiting.splice(0));
+    },
     state: () => ask("state"),
     logout: () => ask("logout", {}),
     login: async () => {

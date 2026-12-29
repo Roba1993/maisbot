@@ -2,7 +2,7 @@
 use std::io::Cursor;
 
 use anyhow::{Context, Result};
-use image::{DynamicImage, ImageFormat, ImageReader, Limits, imageops::FilterType};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, imageops::FilterType, metadata::Orientation};
 
 /// Models shrink larger pictures themselves.
 const SIDE: u32 = 1568;
@@ -19,19 +19,25 @@ pub fn kind(data: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Type and bytes of the picture, made smaller if needed.
+/// Type and bytes of the picture, made smaller and turned upright if needed.
 pub fn fit(data: Vec<u8>) -> Result<(&'static str, Vec<u8>)> {
-    let kind = kind(&data).context("this is no picture")?;
     let mut limits = Limits::default();
     limits.max_alloc = Some(256 * 1024 * 1024);
     let mut reader = ImageReader::new(Cursor::new(&data)).with_guessed_format()?;
     reader.limits(limits);
-    let picture = reader.decode().context("the picture cannot be read")?;
+    let mut decoder = reader.into_decoder().context("this is no picture")?;
+    let turned = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut picture = DynamicImage::from_decoder(decoder).context("the picture cannot be read")?;
     let large = picture.width().max(picture.height()) > SIDE;
-    // Not every server knows the other two.
-    if !large && data.len() <= BYTES && matches!(kind, "image/png" | "image/jpeg") {
+    // Not every server knows the other types.
+    if let Some(kind @ ("image/png" | "image/jpeg")) = kind(&data)
+        && !large
+        && data.len() <= BYTES
+        && turned == Orientation::NoTransforms
+    {
         return Ok((kind, data));
     }
+    picture.apply_orientation(turned);
     let picture = if large { picture.resize(SIDE, SIDE, FilterType::Triangle) } else { picture };
     let write = |picture: &DynamicImage, format| {
         let mut out = Vec::new();

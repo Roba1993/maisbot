@@ -14,9 +14,10 @@ pub fn with_missed(missed: Vec<Entry>, prompt: &str) -> String {
     let mut lines = Vec::new();
     for entry in missed {
         lines.push(match entry {
-            Entry::User { ai, text } => {
+            Entry::User { ai, text, pictures } => {
                 name = ai;
-                format!("User to {name}:\n{}", cut(&text, MESSAGE_LIMIT))
+                let with = if pictures.is_empty() { String::new() } else { format!(" (with {} pictures)", pictures.len()) };
+                format!("User to {name}{with}:\n{}", cut(&text, MESSAGE_LIMIT))
             }
             Entry::Text { text } => format!("{name}:\n{}", cut(&text, MESSAGE_LIMIT)),
             Entry::Tool { name: tool, detail, .. } => format!("{name} used {tool}: {}", cut(&detail, DETAIL_LIMIT)),
@@ -57,7 +58,7 @@ mod tests {
 
     #[test]
     fn tells_who_said_what() {
-        let user = Entry::User { ai: "Claude".into(), text: "what is 2+2?".into() };
+        let user = Entry::User { ai: "Claude".into(), text: "what is 2+2?".into(), pictures: Vec::new() };
         let tool = Entry::Tool { name: "Bash".into(), detail: "ls".into(), id: String::new(), more: String::new() };
         let all = with_missed(vec![user, tool, text("4"), Entry::Stopped], "and 3+3?");
         let expected =

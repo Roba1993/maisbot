@@ -14,7 +14,8 @@ pub const VERSION: u32 = 12;
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
 pub const CHUNK: usize = 32 * 1024;
-const MAX_FRAME: usize = 4 * 1024 * 1024;
+/// A turn carries its pictures.
+const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 /// A command to run in a session's VM.
 #[derive(Debug, Clone, Serialize, Deserialize)]

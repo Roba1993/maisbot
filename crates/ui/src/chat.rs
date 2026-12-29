@@ -1,5 +1,5 @@
 //! The conversation of one session, built from the hub's history.
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _,
@@ -11,13 +11,15 @@ use gpui_kit::component::{
 use gpui_kit::{assets::IconName, prelude::*, *};
 use maisbot_api::{Entry, Permission, Record};
 
-use crate::{app::Maisbot, look::scaled, panels::short, text::Language};
+use crate::{app::Maisbot, look::scaled, panels::short, pictures::small as small_picture, text::Language};
 
 #[derive(Clone)]
 enum Item {
     User {
         ai: SharedString,
         text: Entity<TextViewState>,
+        /// Their ids.
+        pictures: Vec<String>,
     },
     Text {
         /// Number of the entry.
@@ -26,23 +28,11 @@ enum Item {
         text: Entity<TextViewState>,
     },
     /// What the agent did between two texts.
-    Tools {
-        steps: Rc<Vec<SharedString>>,
-        open: bool,
-    },
+    Tools { steps: Rc<Vec<SharedString>>, open: bool },
     /// A tool that waits for the user, or what the user answered.
-    Ask {
-        id: String,
-        tool: SharedString,
-        detail: SharedString,
-        answer: Answer,
-    },
+    Ask { id: String, tool: SharedString, detail: SharedString, answer: Answer },
     /// The key of a text and what follows it.
-    Line {
-        key: &'static str,
-        detail: SharedString,
-        bad: bool,
-    },
+    Line { key: &'static str, detail: SharedString, bad: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,14 +68,14 @@ impl Chat {
         let mut markdown = |text: &str| cx.new(|cx| TextViewState::markdown(text, cx));
         let line = |key, detail: String, bad| Item::Line { key, detail: detail.into(), bad };
         let item = match record.entry {
-            Entry::User { ai, text } => {
+            Entry::User { ai, text, pictures } => {
                 // Older messages have the id of the AI instead of its name.
                 let ai = match ai.as_str() {
                     "claude" => "Claude".into(),
                     "codex" => "Codex".into(),
                     _ => ai.into(),
                 };
-                Item::User { ai, text: markdown(&text) }
+                Item::User { ai, text: markdown(&text), pictures }
             }
             Entry::Text { text } => Item::Text { seq: record.seq, text: markdown(&text), source: text.into() },
             Entry::Tool { name, detail, .. } => {
@@ -150,6 +140,7 @@ impl Chat {
         language: Language,
         may_answer: bool,
         reading: Option<(i64, bool)>,
+        pictures: HashMap<String, Arc<Image>>,
         cx: &mut Context<Maisbot>,
     ) -> impl IntoElement + use<> {
         let items = Rc::new(self.items.clone());
@@ -159,7 +150,7 @@ impl Chat {
             let row = div().w_full().px_4().py_1();
             let small = || div().text_sm().text_color(theme.muted_foreground);
             match &items[ix] {
-                Item::User { ai, text } => row
+                Item::User { ai, text, pictures: ids } => row
                     .child(
                         v_flex()
                             .w_full()
@@ -170,7 +161,19 @@ impl Chat {
                             .border_color(theme.border)
                             .bg(theme.muted)
                             .child(small().child(format!("→ {ai}")))
-                            .child(TextView::new(text).selectable(true)),
+                            .child(TextView::new(text).selectable(true))
+                            .when(!ids.is_empty(), |message| {
+                                let frames = ids.iter().enumerate().map(|(n, id)| {
+                                    let picture = pictures.get(id).cloned();
+                                    if picture.is_none() {
+                                        let (maisbot, id) = (maisbot.clone(), id.clone());
+                                        cx.defer(move |cx| _ = maisbot.update(cx, |this, _| this.load_picture(&id)));
+                                    }
+                                    small_picture(("picture", ix * 100 + n), picture, 160., maisbot.clone(), cx)
+                                });
+                                let frames: Vec<_> = frames.collect();
+                                message.child(h_flex().gap_2().flex_wrap().children(frames))
+                            }),
                     )
                     .into_any_element(),
                 Item::Text { seq, source, text } => {

@@ -110,7 +110,9 @@ fn part(text: &str, from: usize) -> String {
 
 fn line(record: &Record) -> String {
     let text = match &record.entry {
-        Entry::User { ai, text } => format!("user to {ai}: {text}"),
+        Entry::User { ai, text, pictures } => {
+            format!("user to {ai}: {}{text}", "[picture] ".repeat(pictures.len()))
+        }
         Entry::Text { text } => format!("agent: {text}"),
         Entry::Tool { name, detail, .. } => format!("used {name} {detail}"),
         Entry::Output { text, failed, .. } => format!("{}: {}", if *failed { "failed" } else { "output" }, cut(text, 500)),
@@ -223,7 +225,7 @@ pub async fn call(
             }
             let ai = text(args, "agent")?;
             let model = args["model"].as_str().map(Into::into);
-            ask(Call::Send(TurnRequest { session, ai, model, prompt: text(args, "text")? })).await?
+            ask(Call::Send(TurnRequest { session, ai, model, prompt: text(args, "text")?, pictures: Vec::new() })).await?
         }
         "read_history" => {
             let session = session()?;

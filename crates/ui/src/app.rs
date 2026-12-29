@@ -33,6 +33,7 @@ use crate::{
     folders::{self, Picker, Plan, last_name},
     look::{self, scaled},
     panels::{self, Kind, Panel, SPANS, since},
+    pictures::Pictures,
     platform::{self, Connection, Event, Settings},
     speech::Speech,
     start::Start,
@@ -96,6 +97,9 @@ pub enum Pending {
     },
     Ports {
         session: String,
+    },
+    Picture {
+        id: String,
     },
     Preview,
     Folders,
@@ -179,12 +183,14 @@ pub struct Maisbot {
     pub start_tools: BTreeMap<String, bool>,
     pub hub: Entity<InputState>,
     pub message: Entity<TextareaState>,
+    pub pictures: Pictures,
     pub speech: Speech,
     pub error: Option<SharedString>,
     /// What devices and VMs use, with the last minutes.
     pub load: Vec<DeviceLoad>,
     _watch_load: Task<()>,
     _watch_ports: Task<()>,
+    _watch_pictures: Task<()>,
     connection: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -259,11 +265,13 @@ impl Maisbot {
             start_tools: BTreeMap::new(),
             hub,
             message,
+            pictures: Pictures::default(),
             speech: Speech::default(),
             error: None,
             load: Vec::new(),
             _watch_load: Self::watch_load(window, cx),
             _watch_ports: Self::watch_ports(window, cx),
+            _watch_pictures: Self::watch_pictures(cx),
             connection: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -446,6 +454,7 @@ impl Maisbot {
                         self.files.show(path, text, cx);
                     }
                 }
+                (Some(Pending::Picture { id }), Ok(Reply::Picture(picture))) => self.pictures.receive(id, picture),
                 (Some(Pending::Ports { session }), result) => {
                     if self.shows(&session) && self.browser.open {
                         // An error is no news: the VM is perhaps just stopping.
@@ -601,6 +610,7 @@ impl Maisbot {
             self.stop_reading(cx);
             self.speech.keep();
             self.chat = Some(Chat::new(session));
+            self.pictures.forget();
             self.changes.clear(cx);
             self.files = Files::default();
             (self.plan, self.writing) = (None, false);
@@ -624,7 +634,8 @@ impl Maisbot {
             return self.start_session(cx);
         }
         // Without a connection the text stays in the field.
-        if text.is_empty() || self.send.is_none() || !self.may_edit() {
+        let nothing = text.is_empty() && self.pictures.attached.is_empty();
+        if nothing || !self.pictures.is_ready() || self.send.is_none() || !self.may_edit() {
             return;
         }
         self.message.update(cx, |state, cx| state.set_value("", window, cx));
@@ -635,7 +646,8 @@ impl Maisbot {
         let Some(chat) = &self.chat else { return };
         let Some(ai) = self.chosen_ai() else { return };
         chat.scroll_to_end();
-        let request = TurnRequest { session: chat.session.clone(), ai: ai.id.clone(), model: self.chosen_model(ai), prompt };
+        let (session, ai, model) = (chat.session.clone(), ai.id.clone(), self.chosen_model(ai));
+        let request = TurnRequest { session, ai, model, prompt, pictures: self.pictures.take() };
         self.error = None;
         self.show_tab(View::Chat);
         self.call(Call::Send(request), Pending::Nothing);
@@ -683,7 +695,7 @@ impl Maisbot {
         !covered && !hidden && (self.starting().is_some() || (self.tab() == View::Chat && self.may_edit()))
     }
 
-    fn may_edit(&self) -> bool {
+    pub fn may_edit(&self) -> bool {
         let Some(project) = self.current().map(|info| &info.project) else { return false };
         self.overview.projects.iter().any(|p| p.id == *project && p.role >= Role::Editor)
     }
@@ -1247,14 +1259,19 @@ impl Maisbot {
         let session = self.chat.as_ref().map(|chat| Whose::Session(chat.session.clone()));
         let whose = self.starting().map(Whose::Next).or(session);
         let label = if matches!(self.starting(), Some(Start::Session(_))) { "start_session" } else { "send" };
-        let waits = self.send.is_none() || self.creating || self.speech.will_send();
+        let waits = self.send.is_none() || self.creating || self.speech.will_send() || !self.pictures.is_ready();
         let send = Button::new("send").small().primary().disabled(waits).label(text(label));
         let send = send.on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx)));
+        let maisbot = cx.entity().downgrade();
+        let field = Textarea::new(&self.message).aria_label(text("message")).disabled(self.speech.is_hearing());
+        let field = field.on_paste(move |item, _, cx| maisbot.update(cx, |this, cx| this.paste(item, cx)).unwrap_or_default());
         v_flex()
             .w_full()
             .p_2()
             .gap_2()
             .bg(cx.theme().sidebar)
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths(), cx)))
             // The field takes no keys while somebody speaks, but Enter still sends.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let typing = this.message.read(cx).focus_handle(cx).is_focused(window);
@@ -1263,7 +1280,8 @@ impl Maisbot {
                     cx.stop_propagation();
                 }
             }))
-            .child(Textarea::new(&self.message).aria_label(text("message")).disabled(self.speech.is_hearing()))
+            .children(self.render_attached(cx))
+            .child(field)
             .children(self.render_speech(cx))
             .children(self.render_missing_login(self.chosen_ai(), cx))
             .child(
@@ -1274,6 +1292,7 @@ impl Maisbot {
                     .children(whose.and_then(|whose| self.tools_button(whose, cx)))
                     .child(div().flex_1())
                     .children(stop)
+                    .child(self.picture_button(cx))
                     .child(self.dictate_button(cx))
                     .child(send),
             )
@@ -1294,14 +1313,15 @@ impl Maisbot {
             let composer = self.render_composer(busy.then(|| chat.session.clone()), true, cx);
             composer.border_t_1().border_color(cx.theme().border)
         });
-        let history = chat.render(self.language, self.may_edit(), self.speech.reading(), cx);
+        let history = chat.render(self.language, self.may_edit(), self.speech.reading(), self.known_pictures(), cx);
         v_flex().size_full().min_w_0().child(history).children(composer)
     }
 }
 
 impl Render for Maisbot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = v_flex().size_full().bg(cx.theme().background).text_color(cx.theme().foreground);
+        let large = self.render_large(cx);
+        let root = v_flex().size_full().relative().bg(cx.theme().background).text_color(cx.theme().foreground);
         if let State::LoggedOut(reason) = &self.state {
             return root.child(self.render_login(reason.clone(), cx));
         }
@@ -1311,7 +1331,7 @@ impl Render for Maisbot {
             let view = if self.menu { self.render_sidebar(cx) } else { self.render_session(true, window, cx) };
             // A phone needs its height for the session itself.
             let status = self.menu.then(|| self.render_status(cx));
-            return root.child(div().flex_1().min_h_0().w_full().child(view)).children(proof).children(status);
+            return root.child(div().flex_1().min_h_0().w_full().child(view)).children(proof).children(status).children(large);
         }
         let status = self.render_status(cx);
         let column = || div().h_full().min_w_0();
@@ -1326,5 +1346,6 @@ impl Render for Maisbot {
         )
         .children(proof)
         .child(status)
+        .children(large)
     }
 }

@@ -19,7 +19,7 @@ use crate::{
 
 const RELAY: &str = include_str!("relay.py");
 /// Agents stop commands that take longer, for example while the user is asked.
-const PATIENCE: Duration = Duration::from_secs(80);
+const PATIENCE: Duration = Duration::from_secs(20);
 const AGAIN: Duration = Duration::from_secs(1);
 /// Of one wish.
 const LINE: usize = 5 * 1024 * 1024;

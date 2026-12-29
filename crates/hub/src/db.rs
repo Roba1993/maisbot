@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, bail};
 use maisbot_protocol::{
     Access, AccessKind, CLAUDE, CODEX, Connector, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, Network, NewProject,
-    PasskeyInfo, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow, WEB,
+    PasskeyInfo, Picture, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow, WEB,
 };
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use tokio::sync::watch;
@@ -259,9 +259,33 @@ CREATE TRIGGER switches_tool AFTER DELETE ON connectors BEGIN DELETE FROM switch
 /// Chats with model servers of the user were in Codex. Maisbot's own agent starts them again with what was said.
 const OWN_AGENT: &str = "DELETE FROM threads WHERE agent NOT IN ('claude', 'codex');";
 
+/// Pictures of messages.
+const PICTURES: &str = "
+CREATE TABLE pictures (
+    id TEXT PRIMARY KEY,
+    session TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX pictures_session ON pictures (session);";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 13] =
-    [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES, SEEN, MOVES, PORTS, NO_PORTS, SWITCHES, OWN_AGENT];
+const UPDATES: [&str; 14] = [
+    CONNECTORS,
+    MCP_KEYS,
+    PLUGIN_VALUES,
+    HOSTS,
+    LOGINS,
+    AIS,
+    MACHINES,
+    SEEN,
+    MOVES,
+    PORTS,
+    NO_PORTS,
+    SWITCHES,
+    OWN_AGENT,
+    PICTURES,
+];
 
 pub struct Db {
     connection: Mutex<Connection>,
@@ -458,14 +482,49 @@ impl Db {
 
     /// Stores the message and queues its turn. Returns the turn and the number of the message.
     /// `ai` is the id and the name.
-    pub fn queue_turn(&self, session: &str, ai: (&str, &str), model: Option<&str>, prompt: &str) -> Result<(i64, i64)> {
+    pub fn queue_turn(
+        &self,
+        session: &str,
+        ai: (&str, &str),
+        model: Option<&str>,
+        prompt: &str,
+        pictures: &[Picture],
+    ) -> Result<(i64, i64)> {
         self.write(|tx| {
+            let mut ids = Vec::new();
+            for picture in pictures {
+                let id = new_id();
+                let sql = "INSERT INTO pictures (id, session, kind, data) VALUES (?1, ?2, ?3, ?4)";
+                tx.execute(sql, params![id, session, picture.kind, picture.data])?;
+                ids.push(id);
+            }
             tx.execute(
                 "INSERT INTO turns (session, agent, model, prompt, state) VALUES (?1, ?2, ?3, ?4, 'queued')",
                 params![session, ai.0, model, prompt],
             )?;
             let turn = tx.last_insert_rowid();
-            Ok((turn, append(tx, session, Some(turn), &Entry::User { ai: ai.1.into(), text: prompt.into() })?))
+            let entry = Entry::User { ai: ai.1.into(), text: prompt.into(), pictures: ids };
+            Ok((turn, append(tx, session, Some(turn), &entry)?))
+        })
+    }
+
+    pub fn picture(&self, session: &str, id: &str) -> Result<Option<Picture>> {
+        self.read(|connection| {
+            let sql = "SELECT kind, data FROM pictures WHERE session = ?1 AND id = ?2";
+            let row = |row: &rusqlite::Row| Ok(Picture { kind: row.get(0)?, data: row.get(1)? });
+            Ok(connection.query_row(sql, [session, id], row).optional()?)
+        })
+    }
+
+    /// Ids of the pictures of the message that started the turn.
+    pub fn pictures_of(&self, turn: i64) -> Result<Vec<String>> {
+        self.read(|connection| {
+            let sql = "SELECT entry FROM events WHERE turn = ?1 ORDER BY seq LIMIT 1";
+            let entry: Option<String> = connection.query_row(sql, [turn], |row| row.get(0)).optional()?;
+            Ok(match entry.map(|entry| serde_json::from_str(&entry)).transpose()? {
+                Some(Entry::User { pictures, .. }) => pictures,
+                _ => Vec::new(),
+            })
         })
     }
 
@@ -909,7 +968,7 @@ impl Db {
                 "INSERT OR IGNORE INTO removals SELECT id, device FROM sessions WHERE id = ?1 AND device IS NOT NULL",
                 [session],
             )?;
-            for table in ["applies", "live", "states", "events", "turns", "threads"] {
+            for table in ["applies", "live", "states", "events", "turns", "threads", "pictures"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE session = ?1"), [session])?;
             }
             tx.execute("DELETE FROM sessions WHERE id = ?1", [session])?;
@@ -1451,8 +1510,8 @@ mod tests {
     #[test]
     fn turns_run_one_after_the_other() {
         let (db, ..) = fill(Db::memory(), &["a"]);
-        let (first, _) = db.queue_turn("a", ("claude", "Claude"), None, "one").unwrap();
-        let (second, _) = db.queue_turn("a", ("codex", "Codex"), Some("m"), "two").unwrap();
+        let (first, _) = db.queue_turn("a", ("claude", "Claude"), None, "one", &[]).unwrap();
+        let (second, _) = db.queue_turn("a", ("codex", "Codex"), Some("m"), "two", &[]).unwrap();
         assert_eq!(db.start_next("a").unwrap().unwrap().id, first);
         assert!(db.start_next("a").unwrap().is_none());
         db.end_turn("a", first, &Entry::Done { usage: Usage::default() }).unwrap();
@@ -1465,7 +1524,7 @@ mod tests {
         let (db, ..) = fill(Db::memory(), &["a", "b"]);
         // Runs a turn and returns the messages and answers that its AI missed.
         let run = |ai: &str, prompt: &str, answers: bool| {
-            db.queue_turn("a", (ai, ai), None, prompt).unwrap();
+            db.queue_turn("a", (ai, ai), None, prompt, &[]).unwrap();
             let turn = db.start_next("a").unwrap().unwrap();
             let missed = db.missed(&turn).unwrap().into_iter().filter_map(|entry| match entry {
                 Entry::User { text, .. } | Entry::Text { text } => Some(text),
@@ -1499,17 +1558,20 @@ mod tests {
         let answer = Entry::Text { text: "done with ünicode".into() };
         let (turn, seq) = {
             let (db, ..) = fill(Db::open(&folder).unwrap(), &["a"]);
-            let ids = db.queue_turn("a", ("claude", "Claude"), None, "one").unwrap();
+            let ids = db.queue_turn("a", ("claude", "Claude"), None, "one", &[]).unwrap();
             db.start_next("a").unwrap();
             db.append("a", Some(ids.0), &answer).unwrap();
-            db.queue_turn("a", ("claude", "Claude"), None, "two").unwrap();
+            db.queue_turn("a", ("claude", "Claude"), None, "two", &[]).unwrap();
             ids
         };
         let db = Db::open(&folder).unwrap();
         let (cut, waiting) = db.recover().unwrap();
         assert_eq!((cut.len(), waiting), (1, vec!["a".to_owned()]));
         let entries: Vec<_> = db.events("a", seq, 10).unwrap().into_iter().map(|r| r.entry).collect();
-        assert_eq!(entries, [answer, Entry::User { ai: "Claude".into(), text: "two".into() }, Entry::Interrupted]);
+        assert_eq!(
+            entries,
+            [answer, Entry::User { ai: "Claude".into(), text: "two".into(), pictures: Vec::new() }, Entry::Interrupted]
+        );
         assert_eq!(db.start_next("a").unwrap().unwrap().prompt, "two");
         // A late end of the old turn changes nothing.
         db.end_turn("a", turn, &Entry::Stopped).unwrap();
@@ -1520,9 +1582,9 @@ mod tests {
     #[test]
     fn stopping_ends_waiting_turns_only() {
         let (db, user, _) = fill(Db::memory(), &["a"]);
-        db.queue_turn("a", ("claude", "Claude"), None, "one").unwrap();
+        db.queue_turn("a", ("claude", "Claude"), None, "one", &[]).unwrap();
         db.start_next("a").unwrap();
-        db.queue_turn("a", ("claude", "Claude"), None, "two").unwrap();
+        db.queue_turn("a", ("claude", "Claude"), None, "two", &[]).unwrap();
         assert_eq!(db.stop_waiting("a").unwrap().len(), 1);
         let info = &db.sessions(&user).unwrap()[0];
         assert_eq!((info.waiting, info.working, info.turns), (0, true, 2));
@@ -1567,7 +1629,7 @@ mod tests {
         db.see_device("d", &user, "alpha").unwrap();
         let project = db.create_project(&user, &NewProject::named("p"), None).unwrap();
         let session = db.create_session(&project, "s", Some("d"), None).unwrap();
-        let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi").unwrap();
+        let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[]).unwrap();
         db.start_next(&session).unwrap();
         db.add_snapshot(&session, Some(turn), &Snapshot::default(), 1).unwrap();
         db.end_turn(&session, turn, &Entry::Done { usage: Usage { input: 5, output: 2 } }).unwrap();
