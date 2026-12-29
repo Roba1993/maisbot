@@ -239,7 +239,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
                 None => None,
             })
         }
-        Call::ChangeProject { project, name, network, machine } => {
+        Call::ChangeProject { project, name, network, machine, large } => {
             hub.may_project(who, &project, Role::Owner)?;
             check_name(&name)?;
             check_network(&network)?;
@@ -249,7 +249,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             if !machine && hub.db.folder(&project)?.is_some() {
                 return Err(bad_request("a project with a folder needs its files"));
             }
-            hub.db.change_project(&project, name.trim(), &network, machine)?;
+            hub.db.change_project(&project, name.trim(), &network, machine, large)?;
             Reply::Nothing
         }
         Call::RenameSession { session, title } => {

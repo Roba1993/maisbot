@@ -39,6 +39,7 @@ maisbot project rename <project> <name>
 maisbot project internet <project> all|none|<names> where its new VMs may connect to, such as example.com
 maisbot project local <project> on|off              whether its new VMs reach the network of their device
 maisbot project files <project> on|off              whether its sessions have files and a VM, or are only chats
+maisbot project large <project> on|off              whether its VMs get more processors, memory and disk
 maisbot project delete <project>                    with all its sessions
 maisbot folders <device> [folder]                   list folders that the device allows
 maisbot scan <device> <folder>                      show what a project from this folder would copy
@@ -325,8 +326,8 @@ fn projects(hub: &Hub) -> Result<()> {
 
 fn change_project(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
     let save = |project: ProjectInfo| {
-        let ProjectInfo { id, name, network, machine, .. } = project;
-        hub.call(&Call::ChangeProject { project: id, name, network, machine })
+        let ProjectInfo { id, name, network, machine, large, .. } = project;
+        hub.call(&Call::ChangeProject { project: id, name, network, machine, large })
     };
     let on = |word: &str| match word {
         "on" => Ok(true),
@@ -361,6 +362,9 @@ fn change_project(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
         }
         ["files", project, word] => {
             save(ProjectInfo { machine: on(word)?, ..hub.project(project)? })?;
+        }
+        ["large", project, word] => {
+            save(ProjectInfo { large: on(word)?, ..hub.project(project)? })?;
         }
         ["delete", project] => {
             let project = hub.project(project)?;

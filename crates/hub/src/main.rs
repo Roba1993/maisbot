@@ -257,7 +257,7 @@ impl Hub {
             if *ready && !wake {
                 return Ok(link.clone());
             }
-            match link.ensure_vm(session, self.db.network(session)?).await {
+            match link.ensure_vm(session, self.db.network(session)?, self.db.is_large(session)?).await {
                 Ok(None) => {
                     drop(ready);
                     if !std::mem::replace(&mut told, true) {

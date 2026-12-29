@@ -44,6 +44,7 @@ pub struct Panel {
     /// These two are only used for a project.
     pub network: NetworkForm,
     pub machine: bool,
+    pub large: bool,
     /// Where a session is to move.
     pub device: Option<String>,
     /// Deleting needs a second click.
@@ -108,7 +109,8 @@ impl Panel {
         let network = project.map(|project| project.network.clone()).unwrap_or_default();
         let network = NetworkForm::new(network, window, cx);
         let machine = project.is_none_or(|project| project.machine);
-        Self { kind, name, network, machine, device: None, confirm: false, busy: false, usage: Default::default() }
+        let large = project.is_some_and(|project| project.large);
+        Self { kind, name, network, machine, large, device: None, confirm: false, busy: false, usage: Default::default() }
     }
 
     /// The empty page with its title.
@@ -173,6 +175,20 @@ impl Panel {
                     let title = v_flex().w_full().items_start().gap_1().child(text("machine"));
                     title.child(h_flex().gap_2().children(buttons)).child(hint)
                 });
+                let size = self.machine.then(|| {
+                    let buttons = [("vm-normal", "vm_normal", false), ("vm-large", "vm_large", true)].map(|(id, key, to)| {
+                        let button = Button::new(id).small().selected(self.large == to).label(text(key)).disabled(!owner);
+                        button.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(panel) = &mut this.panel {
+                                panel.large = to;
+                            }
+                            cx.notify();
+                        }))
+                    });
+                    let hint = div().w_full().text_sm().text_color(cx.theme().muted_foreground).child(text("vm_size_hint"));
+                    let title = v_flex().w_full().items_start().gap_1().child(text("vm_size"));
+                    title.child(h_flex().gap_2().children(buttons)).child(hint)
+                });
                 let network = self.machine.then(|| {
                     let find: Find = |this| this.panel.as_mut().map(|panel| &mut panel.network);
                     self.network.render(owner, find, language, cx)
@@ -185,6 +201,7 @@ impl Panel {
                         }),
                     )
                     .children(machine)
+                    .children(size)
                     .children(network)
                     .children(extra)
                     .when(owner, |page| {

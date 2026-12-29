@@ -342,6 +342,9 @@ pub struct ProjectInfo {
     pub network: Network,
     /// Whether sessions have files and a VM. Without them they are only chats and need no device.
     pub machine: bool,
+    /// Whether its VMs are large, for example to build big programs.
+    #[serde(default)]
+    pub large: bool,
     /// Where its work is published.
     #[serde(default)]
     pub git: Option<String>,
@@ -876,7 +879,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 21;
+pub const API_VERSION: u32 = 22;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -937,6 +940,7 @@ pub enum Call {
         name: String,
         network: Network,
         machine: bool,
+        large: bool,
     },
     RenameSession {
         session: String,

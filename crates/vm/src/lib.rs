@@ -11,7 +11,10 @@ pub trait VmRuntime: Send + Sync {
     /// Prepares what all VMs share. Slow the first time only.
     async fn prepare(&self) -> Result<()>;
     /// Creates the VM or starts it again with its files intact. Returns whether it did not run before.
-    async fn ensure(&self, name: &str, network: &Network) -> Result<bool>;
+    /// A VM that runs keeps its size.
+    async fn ensure(&self, name: &str, network: &Network, large: bool) -> Result<bool>;
+    /// Whether the running VM has this size.
+    async fn has_size(&self, name: &str, large: bool) -> Result<bool>;
     /// Deletes the VM with its files. Fine if there is none.
     async fn remove(&self, name: &str) -> Result<()>;
     async fn stop(&self, name: &str) -> Result<()>;
@@ -26,10 +29,14 @@ pub trait VmRuntime: Send + Sync {
 pub struct Limits {
     pub cpus: u32,
     pub memory: String,
+    /// Size of the disk, or the usual one. It can only grow.
+    pub disk: Option<String>,
 }
 
 pub struct Microsandbox {
     pub limits: Limits,
+    /// For projects that want more.
+    pub large: Limits,
     /// Runners on the same computer need different ones, or they stop the VMs of each other.
     pub prefix: String,
     /// VMs that have the programs of this version.
@@ -38,16 +45,17 @@ pub struct Microsandbox {
 
 const IMAGE: &str = "debian:13-slim";
 /// Change the number whenever base.sh changes.
-const BASE: &str = "maisbot-base-1";
+const BASE: &str = "maisbot-base-2";
 /// What the names of the VMs begin with, unless the runner has a setting for it.
 pub const PREFIX: &str = "maisbot-s-";
 
 /// Maisbot's own programs in every VM.
-const GUEST: [(&str, &str); 4] = [
+const GUEST: [(&str, &str); 5] = [
     ("browser", include_str!("guest/browser.py")),
     ("maisbot", include_str!("guest/maisbot.py")),
     ("maisbot-console", include_str!("guest/console.py")),
     ("maisbot-service", include_str!("guest/service.py")),
+    ("screen", include_str!("guest/screen.py")),
 ];
 
 /// Installs these programs. Every VM gets it once per start of the runner, so also old ones have the newest.
@@ -157,6 +165,12 @@ fn parse_list(table: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
+impl Microsandbox {
+    fn size(&self, large: bool) -> &Limits {
+        if large { &self.large } else { &self.limits }
+    }
+}
+
 #[async_trait::async_trait]
 impl VmRuntime for Microsandbox {
     async fn prepare(&self) -> Result<()> {
@@ -182,16 +196,30 @@ impl VmRuntime for Microsandbox {
         msb(&["rm", &vm]).await.map(drop)
     }
 
-    async fn ensure(&self, name: &str, reach: &Network) -> Result<bool> {
+    async fn has_size(&self, name: &str, large: bool) -> Result<bool> {
+        let wanted = self.size(large).cpus;
+        Ok(self.load().await?.into_iter().find(|(vm, _)| vm == name).is_none_or(|(_, load)| load.cpus == wanted))
+    }
+
+    async fn ensure(&self, name: &str, reach: &Network, large: bool) -> Result<bool> {
         let vm = valid(&self.prefix, name)?;
+        let size = self.size(large);
+        let cpus = size.cpus.to_string();
         let started = match parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) {
             Some((_, true)) => false,
             Some((_, false)) => {
+                msb(&["modify", &vm, "--next-start", "--cpus", &cpus, "--memory", &size.memory]).await?;
+                if let Some(disk) = &size.disk
+                    && let Err(error) = msb(&["modify", &vm, "--next-start", "--root-disk", disk]).await
+                    // It has this size already or is even larger.
+                    && !error.to_string().contains("only grow")
+                {
+                    return Err(error);
+                }
                 msb(&["start", &vm]).await?;
                 true
             }
             None => {
-                let cpus = self.limits.cpus.to_string();
                 let network = network(reach)?;
                 let mut args = vec![
                     "create",
@@ -203,11 +231,12 @@ impl VmRuntime for Microsandbox {
                     "--cpus",
                     &cpus,
                     "--memory",
-                    &self.limits.memory,
+                    &size.memory,
                     "--from-snapshot",
                     BASE,
                 ];
                 args.extend(network.iter().map(String::as_str));
+                args.extend(size.disk.iter().flat_map(|disk| ["--root-disk", disk]));
                 msb(&args).await?;
                 true
             }

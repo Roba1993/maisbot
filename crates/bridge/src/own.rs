@@ -29,6 +29,16 @@ const PROMPT: &str = "You are an agent of Maisbot and work on the user's task un
 const CONTEXT: usize = 32_768;
 /// Characters per token, rather too few, so that the estimate is rather too high.
 const CHARS: usize = 3;
+/// Programs of Maisbot in every VM.
+const COMMANDS: [&str; 3] = ["browser", "maisbot", "screen"];
+
+/// The command that a model meant when it called one of these programs like a tool.
+fn as_command(name: &str, input: &Value) -> String {
+    let words =
+        input["command"].as_str().or_else(|| input.as_object()?.values().find_map(Value::as_str)).unwrap_or("help").trim();
+    if words.split_whitespace().next() == Some(name) { words.into() } else { format!("{name} {words}") }
+}
+
 /// A picture in tokens, about.
 const PICTURE: usize = 1_500;
 /// A computer at home may first load the model and read a long chat before it says anything.
@@ -72,6 +82,8 @@ struct Call {
 enum Refused {
     Pictures,
     TooLong,
+    /// It only thought, without an end.
+    Circles,
     Other(anyhow::Error),
 }
 
@@ -355,6 +367,8 @@ impl Own {
         }
         let (mut answer, mut visible, mut rest) = (Answer::default(), Visible::default(), Vec::new());
         let mut ended = false;
+        // About one token each.
+        let (mut thoughts, patience) = (0, (talk.context / 4).clamp(6_000, 16_000));
         loop {
             let chunk = timeout(SILENCE, response.chunk()).await.context("the model does not answer")?;
             let Some(chunk) = chunk.context("the answer broke off")? else { break };
@@ -368,6 +382,13 @@ impl Own {
                 let part = answer.add(&event, &mut visible)?;
                 if !part.is_empty() {
                     show(part);
+                }
+                if answer.text.trim().is_empty() && answer.calls.is_empty() {
+                    thoughts += 1;
+                    if thoughts > patience {
+                        // Without the connection the server stops too.
+                        return Err(Refused::Circles);
+                    }
                 }
             }
         }
@@ -447,6 +468,11 @@ impl Own {
             let input = input.map_err(|error| anyhow!("the arguments are no valid JSON: {error}"))?;
             match (vm, access) {
                 (Some(vm), _) if tools::is_known(&call.name) => Ok((tools::call(vm, &call.name, &input).await?, false)),
+                // Small models take these for tools of their own, so they just work that way too.
+                (Some(vm), _) if COMMANDS.contains(&call.name.as_str()) => {
+                    let command = json!({"command": as_command(&call.name, &input)});
+                    Ok((tools::call(vm, "Bash", &command).await?, false))
+                }
                 (_, Some(access)) => offers.call(&access.key, &call.name, &input).await,
                 _ => bail!("there is no tool {}", call.name),
             }
@@ -509,16 +535,32 @@ impl Own {
 
         let eyes = (server.address.clone(), model.to_owned());
         let (mut usage, mut known, mut last, mut repeats) = (Usage::default(), 0, Vec::new(), 0);
-        let mut squeezed = false;
+        let (mut squeezed, mut circles) = (false, 0);
         for _ in 0..ROUNDS {
+            const DECIDE: &str = "[You thought for very long without doing anything. Decide now: use a tool or answer.]";
             const UNSEEN: &str = "[a picture that you cannot see, because this model takes no pictures; tell the user]";
             let blind = self.blind.lock().unwrap().contains(&eyes);
             if blind && without_pictures(&mut chat, UNSEEN) {
                 send.send(AgentEvent::Note { text: format!("the model {model} cannot see pictures") });
             }
             self.fit(&talk, &mut chat, known, false, send).await?;
-            let answer = match self.ask(&talk, &chat, true, |text| send.send(AgentEvent::Delta { text })).await {
+            if circles > 0 {
+                chat.push(user(DECIDE, Vec::new()));
+            }
+            let answer = self.ask(&talk, &chat, true, |text| send.send(AgentEvent::Delta { text })).await;
+            if circles > 0 {
+                chat.pop();
+            }
+            let answer = match answer {
                 Ok(answer) => answer,
+                Err(Refused::Circles) if circles < 2 => {
+                    circles += 1;
+                    send.send(AgentEvent::Note {
+                        text: format!("{model} thought too long without a result; asked it to decide"),
+                    });
+                    continue;
+                }
+                Err(Refused::Circles) => bail!("{model} only thinks in circles; try a smaller step or another model"),
                 Err(Refused::Pictures) if !blind => {
                     self.blind.lock().unwrap().insert(eyes.clone());
                     continue;
@@ -531,7 +573,7 @@ impl Own {
                 Err(Refused::Other(error)) => return Err(error),
                 Err(_) => bail!("the chat is too long for {model}; give it more context or start a new session"),
             };
-            squeezed = false;
+            (squeezed, circles) = (false, 0);
             let new = answer.usage.unwrap_or_default();
             (usage.input, usage.output) = (usage.input + new.input, usage.output + new.output);
             chat.push(answer.message());
@@ -594,6 +636,15 @@ mod tests {
 
     fn part(delta: Value) -> Value {
         json!({"choices": [{"delta": delta}]})
+    }
+
+    #[test]
+    fn programs_called_like_tools_become_commands() {
+        let command = |input| as_command("screen", &input);
+        assert_eq!(command(json!({"command": "click 1 2"})), "screen click 1 2");
+        assert_eq!(command(json!({"command": "screen stop"})), "screen stop");
+        assert_eq!(command(json!({"action": "windows"})), "screen windows");
+        assert_eq!(command(json!({})), "screen help");
     }
 
     #[test]

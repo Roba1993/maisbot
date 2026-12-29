@@ -6,9 +6,12 @@ use anyhow::{Context, Result, bail, ensure};
 const NAME: &str = "maisbot-runner";
 const LABEL: &str = "org.maisbot.runner";
 /// Settings that the started runner keeps.
-const SETTINGS: [&str; 8] = [
+const SETTINGS: [&str; 11] = [
     "PATH",
     "MAISBOT_DEVICE",
+    "MAISBOT_LARGE_VM_CPUS",
+    "MAISBOT_LARGE_VM_DISK",
+    "MAISBOT_LARGE_VM_MEMORY",
     "MAISBOT_MAX_VMS",
     "MAISBOT_RUNNER_DATA",
     "MAISBOT_VM_CPUS",

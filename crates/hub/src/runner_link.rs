@@ -70,7 +70,7 @@ impl Link {
     }
 
     /// Returns whether the VM did not run before, or nothing if the device has no place for it right now.
-    pub async fn ensure_vm(&self, session: &str, network: Network) -> Result<Option<bool>> {
+    pub async fn ensure_vm(&self, session: &str, network: Network, large: bool) -> Result<Option<bool>> {
         let request = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -80,7 +80,10 @@ impl Link {
             }
             waiting.vms.insert(request, tx);
         }
-        self.to.send(ToRunner::EnsureVm { request, session: session.into(), network }).await.context("the runner is gone")?;
+        self.to
+            .send(ToRunner::EnsureVm { request, session: session.into(), network, large })
+            .await
+            .context("the runner is gone")?;
         match rx.await.context("the runner is gone")? {
             Ok(new) => Ok(Some(new)),
             Err(VmError::Full) => Ok(None),
@@ -239,7 +242,7 @@ mod tests {
         link.close();
         assert!(matches!(exec.next().await, ExecOutput::Failed(_)));
         assert!(link.open("a", ExecSpec::new(["true"])).await.is_err());
-        assert!(link.ensure_vm("a", Network::default()).await.is_err());
+        assert!(link.ensure_vm("a", Network::default(), false).await.is_err());
     }
 
     #[tokio::test]

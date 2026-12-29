@@ -125,6 +125,7 @@ Autostart keeps the variables that are set at that moment. `maisbot-runner autos
 | `MAISBOT_DEVICE` | Name of the device | host name |
 | `MAISBOT_MAX_VMS` | VMs that may run at the same time; one in which nothing runs stops to make room | 4 |
 | `MAISBOT_VM_CPUS`, `MAISBOT_VM_MEMORY` | Size of each VM | 2, 2G |
+| `MAISBOT_LARGE_VM_CPUS`, `MAISBOT_LARGE_VM_MEMORY`, `MAISBOT_LARGE_VM_DISK` | Size of the VMs of projects that are set to large | up to 6, 8G, 30G |
 | `MAISBOT_VM_PREFIX` | Start of the VM names; a second runner on the same computer needs another one, or they stop the VMs of each other | `maisbot-s-` |
 
 To make projects from folders of the device, allow each folder once on the device itself. The hub reaches
@@ -157,6 +158,9 @@ servers with others can be used to get around such a list, so it lowers the risk
 Programs that should go on running, such as a server, are *services*. You start them in the Services tab, or the AI does it.
 The tab shows their output, port and running time, and stops them. A VM keeps running with its services, and they come
 back after a restart of the VM or the device.
+
+Programs with windows work too: the command `screen` in the VM starts one on a virtual screen, and the AI sees it in pictures,
+clicks and types. To build big programs, set the VMs of a project to large in its settings.
 
 A web server in a VM opens in your own browser with *Open outside* in the browser tab. Maisbot finds its port by itself;
 the button is filled while a server runs. If there are several, you choose one.

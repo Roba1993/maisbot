@@ -58,6 +58,7 @@ xn = { opt-level = 3 }
 xn-gemm = { opt-level = 3 }
 xn-gemm-common = { opt-level = 3 }
 xn-gemm-f32 = { opt-level = 3 }
+xn-gemm-f16 = { opt-level = 3 }
 maisbot-voice = { opt-level = 3 }
 
 # The interface for the browser: small, because it is downloaded.

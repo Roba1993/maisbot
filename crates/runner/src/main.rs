@@ -77,7 +77,7 @@ impl Drop for InUse {
 
 impl Runner {
     /// Returns whether the VM is new.
-    async fn ensure(&self, session: &str, network: &Network) -> Result<bool, VmError> {
+    async fn ensure(&self, session: &str, network: &Network, large: bool) -> Result<bool, VmError> {
         let other = |error: anyhow::Error| VmError::Other(format!("{error:#}"));
         let _guard = self.changes.lock().await;
         let mut running = self.vms.running().await.map_err(other)?;
@@ -107,7 +107,17 @@ impl Runner {
                 return Err(VmError::Full);
             }
         }
-        let new = self.vms.ensure(session, network).await.map_err(other)?;
+        // Another size needs a new start. That waits until nothing runs in the VM.
+        let unused = !matches!(self.usage.lock().unwrap().get(session), Some((_, 1..)));
+        if unused
+            && running.iter().any(|vm| vm == session)
+            && !self.vms.has_size(session, large).await.map_err(other)?
+            && !self.runs_something(session).await
+        {
+            tracing::info!(session, large, "starting the VM again with another size");
+            self.vms.stop(session).await.map_err(other)?;
+        }
+        let new = self.vms.ensure(session, network, large).await.map_err(other)?;
         self.usage.lock().unwrap().entry(session.into()).or_insert((Instant::now(), 0)).0 = Instant::now();
         Ok(new)
     }
@@ -353,10 +363,10 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device) -> Result<(
                             }
                         });
                     }
-                    ToRunner::EnsureVm { request, session, network } => {
+                    ToRunner::EnsureVm { request, session, network, large } => {
                         let (runner, to) = (runner.clone(), to.clone());
                         tokio::spawn(async move {
-                            let result = runner.ensure(&session, &network).await;
+                            let result = runner.ensure(&session, &network, large).await;
                             to.send(FromRunner::VmReady { request, result }).await.ok();
                         });
                     }
@@ -476,14 +486,20 @@ async fn main() -> Result<()> {
     }
     let login = Login::load(&data.join("hub.json")).context("not connected yet; run: maisbot-runner connect <address>")?;
     let device = Device::load(&data)?;
-    let limits = Limits { cpus: setting("VM_CPUS", "2").parse()?, memory: setting("VM_MEMORY", "2G") };
+    let limits = Limits { cpus: setting("VM_CPUS", "2").parse()?, memory: setting("VM_MEMORY", "2G"), disk: None };
+    let most = std::thread::available_parallelism().map_or(2, |all| all.get().min(6));
+    let large = Limits {
+        cpus: setting("LARGE_VM_CPUS", &most.to_string()).parse()?,
+        memory: setting("LARGE_VM_MEMORY", "8G"),
+        disk: Some(setting("LARGE_VM_DISK", "30G")),
+    };
     let prefix = setting("VM_PREFIX", PREFIX);
     let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     if !prefix.starts_with(|c: char| c.is_ascii_lowercase()) || !prefix.ends_with('-') || !prefix.bytes().all(plain) {
         bail!("MAISBOT_VM_PREFIX has only small letters, digits and -, begins with a letter and ends with -");
     }
     let runner = Arc::new(Runner {
-        vms: Box::new(Microsandbox { limits, prefix, current: Default::default() }),
+        vms: Box::new(Microsandbox { limits, large, prefix, current: Default::default() }),
         folders,
         max_vms: setting("MAX_VMS", "4").parse()?,
         usage: Default::default(),

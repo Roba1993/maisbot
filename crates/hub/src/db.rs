@@ -367,7 +367,9 @@ CREATE INDEX pushes_session ON pushes (session);
 CREATE TRIGGER pushes_session AFTER DELETE ON sessions BEGIN DELETE FROM pushes WHERE session = old.id; END;";
 
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 19] = [
+const LARGE: &str = "ALTER TABLE projects ADD COLUMN large INTEGER NOT NULL DEFAULT 0;";
+
+const UPDATES: [&str; 20] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -387,6 +389,7 @@ const UPDATES: [&str; 19] = [
     AUTOMATIONS,
     ARCHIVE,
     GIT,
+    LARGE,
 ];
 
 pub struct Db {
@@ -945,7 +948,7 @@ impl Db {
     pub fn projects(&self, user: &str) -> Result<Vec<ProjectInfo>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine, p.chats, nullif(p.git, '')
+                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine, p.chats, nullif(p.git, ''), p.large
                  FROM projects p JOIN members m ON m.project = p.id LEFT JOIN folders f ON f.project = p.id
                  WHERE m.user = ?1 ORDER BY p.created, p.id",
             )?;
@@ -964,6 +967,7 @@ impl Db {
                     machine: row.get(8)?,
                     chats: row.get(9)?,
                     git: row.get(10)?,
+                    large: row.get(11)?,
                     tools: Default::default(),
                 });
             }
@@ -1055,8 +1059,12 @@ impl Db {
         })
     }
 
-    pub fn change_project(&self, project: &str, name: &str, network: &Network, machine: bool) -> Result<()> {
-        self.write(|tx| change_project(tx, project, name, network, machine))
+    pub fn change_project(&self, project: &str, name: &str, network: &Network, machine: bool, large: bool) -> Result<()> {
+        self.write(|tx| {
+            change_project(tx, project, name, network, machine)?;
+            tx.execute("UPDATE projects SET large = ?2 WHERE id = ?1", params![project, large])?;
+            Ok(())
+        })
     }
 
     pub fn rename_session(&self, session: &str, title: &str) -> Result<()> {
@@ -1378,6 +1386,14 @@ impl Db {
         })
     }
 
+    /// Whether the session's VM is a large one.
+    pub fn is_large(&self, session: &str) -> Result<bool> {
+        self.read(|connection| {
+            let sql = "SELECT p.large FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
+            Ok(connection.query_row(sql, [session], |row| row.get(0))?)
+        })
+    }
+
     /// Whether the session has files and a VM.
     pub fn has_machine(&self, session: &str) -> Result<bool> {
         self.read(|connection| {
@@ -1675,7 +1691,8 @@ mod tests {
             (Internet::All, false),
         ] {
             let network = Network { internet, local };
-            db.change_project(&project, "a", &network, local).unwrap();
+            db.change_project(&project, "a", &network, local, local).unwrap();
+            assert_eq!((known().large, db.is_large(&session).unwrap()), (local, local));
             assert_eq!((known().network, known().machine), (network.clone(), local));
             assert_eq!((db.network(&session).unwrap(), db.has_machine(&session).unwrap()), (network, local));
         }

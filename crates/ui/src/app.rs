@@ -944,7 +944,7 @@ impl Maisbot {
                     self.error = Some(self.language.get("internet_hosts_wrong"));
                     return cx.notify();
                 };
-                Call::ChangeProject { project, name, network, machine: panel.machine }
+                Call::ChangeProject { project, name, network, machine: panel.machine, large: panel.large }
             }
             Kind::Session(session) => Call::RenameSession { session, title: name },
         };

@@ -2,7 +2,7 @@
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends bash build-essential ca-certificates chromium curl fonts-liberation fonts-noto-color-emoji git procps python3 python3-venv ripgrep socat xz-utils >/dev/null
+apt-get install -y -qq --no-install-recommends bash build-essential ca-certificates chromium curl cmake fonts-dejavu-core fonts-liberation fonts-noto-color-emoji git imagemagick libasound2-dev libfontconfig-dev libssl-dev libxkbcommon-x11-dev mesa-vulkan-drivers openbox pkg-config procps python3 python3-venv ripgrep socat x11-utils xdotool xvfb xz-utils >/dev/null
 case "$(uname -m)" in
   aarch64)
     sum=31fc00bae5fbf2b33fc518b435374ac5fc2be8ee96d41f251813f62fe238b857

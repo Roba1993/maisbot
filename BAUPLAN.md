@@ -424,3 +424,21 @@ und mit dem Passkey noch nicht ausprobiert.
   300 Zeichen). Den Rest liest sie selbst in der VM. Das kostet wenig Kontext und geht mit lokalen KIs genauso.
 - Skripte eines Skills laufen nur in der VM, nie auf dem Server.
 - Auch der Planer kennt sie und kann sie in Aufgaben nennen. Die Seite des Projekts zeigt sie im Reiter „Skills".
+
+## 25. Bildschirm und große VMs
+
+**Stand 2026-12-29:** umgesetzt. Maisbot selbst ließ sich in einer großen VM bauen, starten und bedienen.
+
+- **`screen`** zeigt der KI genau ein Programm mit Fenstern: starten, Bild speichern, klicken, tippen, ziehen, scrollen. Dahinter
+  stehen Xvfb, Openbox und xdotool, ohne Desktop. Der Bildschirm läuft nur, wenn ihn jemand benutzt. Für Webseiten bleibt `browser`.
+- Eine Grafikkarte gibt es nicht. Programme mit Vulkan zeichnet der Prozessor.
+- Nach jedem Schritt speichert `screen` von selbst ein Bild und sagt, wo es liegt. Kleine Modelle raten sonst, statt hinzusehen.
+- Der Bildschirm hat 1000 × 1000 Punkte, weil manche Modelle Orte in Tausendsteln des Bildes nennen statt in Pixeln.
+- Ruft ein Modell `screen`, `browser` oder `maisbot` wie ein eigenes Werkzeug auf, führt der eigene Agent den Befehl trotzdem aus.
+- Denkt ein lokales Modell sehr lange, ohne zu antworten oder etwas zu tun (je nach Kontext 6.000 bis 16.000 Token), bricht der
+  eigene Agent ab und fordert eine Entscheidung. Nach zwei Versuchen endet die Aufgabe mit einer klaren Meldung.
+- Die Pakete stecken in der neuen Grund-VM (etwa 250 MB mehr). VMs, die es schon gab, haben `screen` nicht und sagen das auch.
+- **Große VMs** stellt man im Projekt ein: bis zu 6 Prozessoren, 8 GB Arbeitsspeicher, 30 GB Platz. Eine vorhandene VM wechselt
+  mit der nächsten Aufgabe, wenn nichts in ihr läuft, und behält ihre Dateien. Der Platz wird dabei nie wieder kleiner.
+- Noch nicht dabei: dass der Nutzer den Bildschirm live sieht wie den Browser. Systempakete kann eine KI nicht nachinstallieren,
+  weil sie in der VM kein Administrator ist.
