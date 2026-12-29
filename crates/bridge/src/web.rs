@@ -232,6 +232,7 @@ impl Web {
                 "Search the web and report what you find: the facts, each with the address of its page. Do not answer from \
                  memory, and say so if you find nothing. What to look for:\n\n{query}"
             ),
+            pictures: Vec::new(),
             rules: None,
             tools: None,
             web: true,

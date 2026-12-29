@@ -85,7 +85,7 @@ fn header(secret: &str) -> Result<reqwest::header::HeaderValue, ApiError> {
     Ok(value)
 }
 
-/// Lists the models of a server and finds out whether Codex can work with it.
+/// Lists the models of a server and finds out whether an agent can work with it.
 async fn find_models(address: &str, secret: Option<&str>) -> Result<Vec<String>, ApiError> {
     // A redirect could carry the key to somebody else.
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(TIME).build();
@@ -122,10 +122,10 @@ async fn find_models(address: &str, secret: Option<&str>) -> Result<Vec<String>,
         let answer = ask(request).await?;
         Ok::<_, ApiError>((answer.status().as_u16(), answer.text().await.unwrap_or_default().replace(path, "")))
     };
-    let known = probe("responses").await?;
+    let known = probe("chat/completions").await?;
     // Some servers also answer a missing model with 404, so compare with an address that no server has.
     if matches!(known.0, 404 | 405 | 501) && known == probe("maisbot-does-not-exist").await? {
-        return Err(bad_request("the server lacks the Responses interface, which Codex needs"));
+        return Err(bad_request("the server has no OpenAI interface for chats"));
     }
     Ok(models)
 }
@@ -417,7 +417,7 @@ mod tests {
         let list = || async { Json(json!({"data": [{"id": "b"}, {"id": "a:7b"}, {"id": "bad name"}]})) };
         let good = Router::new()
             .route("/v1/models", routing::get(list))
-            .route("/v1/responses", routing::post(|| async { (StatusCode::NOT_FOUND, "model '' not found") }));
+            .route("/v1/chat/completions", routing::post(|| async { (StatusCode::NOT_FOUND, "model '' not found") }));
         let old = Router::new().route("/v1/models", routing::get(list));
         let closed = Router::new().route("/v1/models", routing::get(|| async { StatusCode::UNAUTHORIZED }));
         let serve = async |app: Router| {
@@ -427,7 +427,7 @@ mod tests {
             address
         };
         assert_eq!(find_models(&serve(good).await, Some("k")).await.unwrap(), ["a:7b", "b"]);
-        assert!(reason(find_models(&serve(old).await, None).await).contains("Responses"));
+        assert!(reason(find_models(&serve(old).await, None).await).contains("for chats"));
         assert!(reason(find_models(&serve(closed).await, None).await).contains("refuses"));
         assert!(reason(find_models(&serve(Router::new()).await, None).await).contains("OpenAI"));
         assert!(reason(find_models("http://127.0.0.1:1/v1", None).await).contains("not reachable"));

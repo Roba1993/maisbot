@@ -1,5 +1,5 @@
 //! Exchangeable VM runtime. Only this crate knows microsandbox.
-use std::process::Stdio;
+use std::{collections::HashSet, process::Stdio, sync::Mutex};
 
 use anyhow::{Context, Result, bail};
 use maisbot_protocol::{ExecSpec, Internet, Load, Network};
@@ -32,19 +32,29 @@ pub struct Microsandbox {
     pub limits: Limits,
     /// Runners on the same computer need different ones, or they stop the VMs of each other.
     pub prefix: String,
+    /// VMs that have the programs of this version.
+    pub current: Mutex<HashSet<String>>,
 }
 
 const IMAGE: &str = "debian:13-slim";
-/// Change the number whenever base.sh or a file in guest/ changes.
+/// Change the number whenever base.sh changes.
 const BASE: &str = "maisbot-base-1";
 /// What the names of the VMs begin with, unless the runner has a setting for it.
 pub const PREFIX: &str = "maisbot-s-";
 
-/// The setup of the base VM with the programs that it installs.
-fn base_script() -> String {
-    include_str!("base.sh")
-        .replace("@browser@", include_str!("guest/browser.py"))
-        .replace("@console@", include_str!("guest/console.py"))
+/// Maisbot's own programs in every VM.
+const GUEST: [(&str, &str); 3] = [
+    ("browser", include_str!("guest/browser.py")),
+    ("maisbot", include_str!("guest/maisbot.py")),
+    ("maisbot-console", include_str!("guest/console.py")),
+];
+
+/// Installs these programs. Every VM gets it once per start of the runner, so also old ones have the newest.
+fn guest_script() -> String {
+    let install = |(name, code): (&str, &str)| {
+        format!("cat > /usr/local/bin/{name} <<'END_OF_FILE'\n{code}END_OF_FILE\nchmod 755 /usr/local/bin/{name}\n")
+    };
+    GUEST.map(install).concat()
 }
 
 /// The options of `msb create` for the network. Without a rule nothing is reachable: no local network, host or other VMs.
@@ -154,7 +164,7 @@ impl VmRuntime for Microsandbox {
         }
         tracing::info!("preparing the base VM, this takes a few minutes once");
         msb(&["create", "--name", BASE, "--replace", "--cpus", "4", "--memory", "2G", "--net", "public", IMAGE]).await?;
-        msb(&["exec", "-q", BASE, "--", "sh", "-c", &base_script()]).await.context("base VM setup failed")?;
+        msb(&["exec", "-q", BASE, "--", "sh", "-c", include_str!("base.sh")]).await.context("base VM setup failed")?;
         msb(&["stop", BASE]).await?;
         msb(&["snapshot", "create", BASE, "--sandbox", BASE, "--name", "ready"]).await?;
         tracing::info!("base VM is ready");
@@ -163,6 +173,7 @@ impl VmRuntime for Microsandbox {
 
     async fn remove(&self, name: &str) -> Result<()> {
         let vm = valid(&self.prefix, name)?;
+        self.current.lock().unwrap().remove(&vm);
         let Some((_, running)) = parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) else { return Ok(()) };
         if running {
             msb(&["stop", &vm]).await?;
@@ -172,9 +183,12 @@ impl VmRuntime for Microsandbox {
 
     async fn ensure(&self, name: &str, reach: &Network) -> Result<bool> {
         let vm = valid(&self.prefix, name)?;
-        match parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) {
-            Some((_, true)) => {}
-            Some((_, false)) => drop(msb(&["start", &vm]).await?),
+        let new = match parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) {
+            Some((_, true)) => false,
+            Some((_, false)) => {
+                msb(&["start", &vm]).await?;
+                false
+            }
             None => {
                 let cpus = self.limits.cpus.to_string();
                 let network = network(reach)?;
@@ -194,10 +208,14 @@ impl VmRuntime for Microsandbox {
                 ];
                 args.extend(network.iter().map(String::as_str));
                 msb(&args).await?;
-                return Ok(true);
+                true
             }
+        };
+        if new || !self.current.lock().unwrap().contains(&vm) {
+            msb(&["exec", "-q", &vm, "--", "sh", "-c", &guest_script()]).await?;
+            self.current.lock().unwrap().insert(vm);
         }
-        Ok(false)
+        Ok(new)
     }
 
     async fn stop(&self, name: &str) -> Result<()> {

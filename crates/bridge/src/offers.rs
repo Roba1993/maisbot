@@ -1,4 +1,4 @@
-//! MCP server (HTTP on this machine) that gives both agents the tools that the hub offers from connectors.
+//! MCP server (HTTP on this machine) that gives the agents the tools that the hub offers from connectors.
 //! Codex must not start programs outside the VM, so this cannot be a program of its own.
 use std::{
     collections::HashMap,
@@ -82,6 +82,20 @@ impl Offers {
         self.turns.lock().unwrap().insert(key.clone(), running);
         Some(Access { turns: self.turns.clone(), key })
     }
+
+    fn running(&self, key: &str) -> Result<Running> {
+        self.turns.lock().unwrap().get(key).cloned().context("this turn is over")
+    }
+
+    /// The tools of a turn, for the agent that needs no detour over HTTP.
+    pub async fn list(&self, key: &str) -> Result<Vec<Value>> {
+        tools(&self.socket, self.running(key)?).await
+    }
+
+    /// Content blocks, and whether the tool failed.
+    pub async fn call(&self, key: &str, name: &str, arguments: &Value) -> Result<(Value, bool)> {
+        call(self, self.running(key)?, name, arguments).await
+    }
 }
 
 async fn request<T: serde::de::DeserializeOwned>(socket: &Path, hello: LocalHello) -> Result<T> {
@@ -91,7 +105,7 @@ async fn request<T: serde::de::DeserializeOwned>(socket: &Path, hello: LocalHell
     rx.next().await?.context("this turn is over")
 }
 
-async fn tools(socket: &Path, turn: Running) -> Result<Value> {
+async fn tools(socket: &Path, turn: Running) -> Result<Vec<Value>> {
     let token = turn.token;
     let tools: Vec<ToolSpec> = if turn.hub { request(socket, LocalHello::Tools { token }).await? } else { Vec::new() };
     let web = if turn.web { Web::tools(turn.search) } else { Vec::new() };
@@ -99,20 +113,19 @@ async fn tools(socket: &Path, turn: Running) -> Result<Value> {
         let schema: Value = serde_json::from_str(&tool.schema).unwrap_or(json!({"type": "object"}));
         json!({"name": tool.name, "description": tool.description, "inputSchema": schema})
     };
-    Ok(json!({"tools": web.into_iter().chain(tools.into_iter().map(tool)).collect::<Vec<_>>()}))
+    Ok(web.into_iter().chain(tools.into_iter().map(tool)).collect())
 }
 
-async fn call(offers: &Offers, turn: Running, params: &Value) -> Result<Value> {
-    let name = params["name"].as_str().context("name is missing")?.to_owned();
+async fn call(offers: &Offers, turn: Running, name: &str, arguments: &Value) -> Result<(Value, bool)> {
     if turn.web
-        && let Some(result) = offers.web.call(&name, &params["arguments"], turn.search).await
+        && let Some(result) = offers.web.call(name, arguments, turn.search).await
     {
-        return Ok(json!({"content": [{"type": "text", "text": result?}], "isError": false}));
+        return Ok((json!([{"type": "text", "text": result?}]), false));
     }
-    let token = turn.token;
-    let arguments = if params["arguments"].is_null() { "{}".into() } else { params["arguments"].to_string() };
+    let (token, name) = (turn.token, name.to_owned());
+    let arguments = if arguments.is_null() { "{}".into() } else { arguments.to_string() };
     let result: ToolResult = request(&offers.socket, LocalHello::CallTool { token, name, arguments }).await?;
-    Ok(json!({"content": serde_json::from_str::<Value>(&result.content)?, "isError": result.failed}))
+    Ok((serde_json::from_str(&result.content)?, result.failed))
 }
 
 async fn answer(State(offers): State<Offers>, headers: HeaderMap, Json(message): Json<Value>) -> Response {
@@ -127,13 +140,14 @@ async fn answer(State(offers): State<Offers>, headers: HeaderMap, Json(message):
         "initialize" => Some(json!({"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
             "serverInfo": {"name": "maisbot", "version": env!("CARGO_PKG_VERSION")}})),
         "ping" => Some(json!({})),
-        "tools/list" => Some(tools(&offers.socket, turn).await.unwrap_or(json!({"tools": []}))),
+        "tools/list" => Some(json!({"tools": tools(&offers.socket, turn).await.unwrap_or_default()})),
         // Every failure goes back to the model, so it can react.
-        "tools/call" => Some(
-            call(&offers, turn, params)
-                .await
-                .unwrap_or_else(|error| json!({"content": [{"type": "text", "text": format!("{error:#}")}], "isError": true})),
-        ),
+        "tools/call" => {
+            Some(match call(&offers, turn, params["name"].as_str().unwrap_or_default(), &params["arguments"]).await {
+                Ok((content, failed)) => json!({"content": content, "isError": failed}),
+                Err(error) => json!({"content": [{"type": "text", "text": format!("{error:#}")}], "isError": true}),
+            })
+        }
         _ => None,
     };
     let mut answer = json!({"jsonrpc": "2.0", "id": message["id"]});

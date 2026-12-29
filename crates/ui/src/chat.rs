@@ -88,7 +88,7 @@ impl Chat {
                 Item::User { ai, text: markdown(&text) }
             }
             Entry::Text { text } => Item::Text { seq: record.seq, text: markdown(&text), source: text.into() },
-            Entry::Tool { name, detail } => {
+            Entry::Tool { name, detail, .. } => {
                 let step = SharedString::from(format!("{name} {detail}"));
                 if let Some(Item::Tools { steps, .. }) = self.items.last_mut() {
                     Rc::make_mut(steps).push(step);
@@ -98,6 +98,7 @@ impl Chat {
                 }
                 Item::Tools { steps: Rc::new(vec![step]), open: false }
             }
+            Entry::Output { .. } => return,
             Entry::Ask { id, tool, detail } => Item::Ask { id, tool: tool.into(), detail: detail.into(), answer: Answer::Open },
             Entry::Answered { id, allowed } => {
                 return self.answer(Some(&id), if allowed { Answer::Allowed } else { Answer::Refused });

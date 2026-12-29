@@ -19,7 +19,7 @@ pub fn with_missed(missed: Vec<Entry>, prompt: &str) -> String {
                 format!("User to {name}:\n{}", cut(&text, MESSAGE_LIMIT))
             }
             Entry::Text { text } => format!("{name}:\n{}", cut(&text, MESSAGE_LIMIT)),
-            Entry::Tool { name: tool, detail } => format!("{name} used {tool}: {}", cut(&detail, DETAIL_LIMIT)),
+            Entry::Tool { name: tool, detail, .. } => format!("{name} used {tool}: {}", cut(&detail, DETAIL_LIMIT)),
             Entry::Failed { .. } | Entry::Stopped | Entry::Interrupted => format!("({name} did not finish this)"),
             _ => continue,
         });
@@ -58,7 +58,7 @@ mod tests {
     #[test]
     fn tells_who_said_what() {
         let user = Entry::User { ai: "Claude".into(), text: "what is 2+2?".into() };
-        let tool = Entry::Tool { name: "Bash".into(), detail: "ls".into() };
+        let tool = Entry::Tool { name: "Bash".into(), detail: "ls".into(), id: String::new(), more: String::new() };
         let all = with_missed(vec![user, tool, text("4"), Entry::Stopped], "and 3+3?");
         let expected =
             "User to Claude:\nwhat is 2+2?\n\nClaude used Bash: ls\n\nClaude:\n4\n\n(Claude did not finish this)\n</missed>";

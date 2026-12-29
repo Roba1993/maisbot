@@ -256,9 +256,12 @@ CREATE TRIGGER switches_session AFTER DELETE ON sessions BEGIN DELETE FROM switc
 CREATE TRIGGER switches_project AFTER DELETE ON projects BEGIN DELETE FROM switches WHERE place = old.id; END;
 CREATE TRIGGER switches_tool AFTER DELETE ON connectors BEGIN DELETE FROM switches WHERE tool = old.id; END;";
 
+/// Chats with model servers of the user were in Codex. Maisbot's own agent starts them again with what was said.
+const OWN_AGENT: &str = "DELETE FROM threads WHERE agent NOT IN ('claude', 'codex');";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 12] =
-    [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES, SEEN, MOVES, PORTS, NO_PORTS, SWITCHES];
+const UPDATES: [&str; 13] =
+    [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES, SEEN, MOVES, PORTS, NO_PORTS, SWITCHES, OWN_AGENT];
 
 pub struct Db {
     connection: Mutex<Connection>,

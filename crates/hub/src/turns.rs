@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use maisbot_protocol::{Agent, AgentEvent, Entry, Internet, ToBridge, Turn};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{Grant, Hub, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link};
+use crate::{
+    Grant, Hub, command, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link,
+};
 
 /// A cancelled command gets 2 s to end; only then the files are final.
 const COMMANDS_END: Duration = Duration::from_secs(3);
@@ -139,16 +141,21 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     for text in problems {
         record(Entry::Note { text })?;
     }
-    let (tools, toolbox) = (toolbox.version(), Arc::new(toolbox));
+    // In a VM there is a command for them, which takes less of the agent's memory.
+    let tools = toolbox.version().filter(|_| !machine);
+    let hint = machine.then(|| command::hint(&toolbox));
+    let (toolbox, over) = (Arc::new(toolbox), watch::Sender::new(()));
+    let commands = command::serve(hub.clone(), turn.session.clone(), turn.id, toolbox.clone(), over.subscribe());
     let token = random_code();
     let (tx, mut events) = mpsc::unbounded_channel();
     {
         let mut state = hub.state.lock().unwrap();
         state.turns.insert(turn.id, tx);
         let (session, turn) = (turn.session.clone(), turn.id);
-        state.tokens.insert(token.clone(), Grant { session, turn, toolbox, alive: watch::Sender::new(()) });
+        state.tokens.insert(token.clone(), Grant { session, turn, toolbox, alive: over });
     }
     let _access = Access { hub, turn: turn.id, token: token.clone(), bridge: bridge.clone() };
+    let notes: Vec<_> = hint.into_iter().chain(rules(hub, turn, agent).await?).collect();
     let message = Turn {
         id: turn.id,
         session: turn.session.clone(),
@@ -159,7 +166,8 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         model: turn.model.clone(),
         thread: hub.db.thread(&turn.session, &turn.ai)?,
         prompt: with_missed(hub.db.missed(turn)?, &turn.prompt),
-        rules: rules(hub, turn, agent).await?,
+        pictures: Vec::new(),
+        rules: Some(notes.join("\n\n")).filter(|notes| !notes.is_empty()),
         tools,
         web,
     };
@@ -168,7 +176,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     }
     let follow = async {
         match &link {
-            Some(link) => hub.follow_files(link, &turn.session).await,
+            Some(link) => drop(tokio::join!(hub.follow_files(link, &turn.session), commands)),
             None => std::future::pending().await,
         }
     };
@@ -189,7 +197,10 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
             AgentEvent::Thread { id } => hub.db.set_thread(&turn.session, &turn.ai, Some(&id))?,
             AgentEvent::ThreadLost => hub.db.set_thread(&turn.session, &turn.ai, None)?,
             AgentEvent::Text { text } => drop(record(Entry::Text { text })?),
-            AgentEvent::Tool { name, detail } => drop(record(Entry::Tool { name, detail })?),
+            AgentEvent::Tool { id, name, detail, more } => drop(record(Entry::Tool { id, name, detail, more })?),
+            AgentEvent::Output { id, text, failed } => drop(record(Entry::Output { id, text, failed })?),
+            AgentEvent::Note { text } => drop(record(Entry::Note { text })?),
+            AgentEvent::Delta { .. } => {}
             AgentEvent::Limits { .. } | AgentEvent::Models { .. } | AgentEvent::Account { .. } | AgentEvent::Login { .. } => {}
             AgentEvent::Done { usage } => return Ok(Entry::Done { usage }),
             AgentEvent::Failed { error } => return Ok(Entry::Failed { error }),

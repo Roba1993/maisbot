@@ -1,4 +1,4 @@
-//! `maisbot-bridge check`: proves that the installed versions of Claude Code and Codex work only in the VM. A local
+//! `maisbot-bridge check`: proves that the installed versions of Claude Code and Codex, and the own agent, work only in the VM. A local
 //! stand-in for their models asks them for a file of this machine and for a command in the VM. The build of the
 //! container runs this, so an update that brings new tools cannot go unnoticed. It also proves that they can do nothing
 //! at all in chats without a VM. It needs no login and no internet.
@@ -30,7 +30,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{Events, Settings, claude, codex::Codex, offers::Offers, run, web::Web};
+use crate::{Events, Settings, claude, codex::Codex, offers::Offers, own::Own, run, web::Web};
 
 const TIME: Duration = Duration::from_secs(90);
 /// Printed by the command that has to run in the VM.
@@ -56,6 +56,8 @@ const CODEX_TOOLS: [&str; 18] = [
     "wait",
     "write_stdin",
 ];
+/// What the own agent offers, with the tool of the hub.
+const OWN_TOOLS: [&str; 7] = ["Bash", "Read", "Write", "Edit", "check", "search_web", "read_page"];
 /// What Codex answers itself to a call that needs a VM where there is none.
 const NO_VM: &str = "No execution environment is selected";
 /// Every model reaches a command, a picture and a patch, through the script or directly.
@@ -75,10 +77,21 @@ const PIXEL: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
     Usual,
-    /// With a model server of the user.
+    /// Maisbot's own agent with a model server of the user.
     Own,
     /// Without a VM.
     Chat,
+    OwnChat,
+}
+
+impl Case {
+    fn is_own(self) -> bool {
+        matches!(self, Self::Own | Self::OwnChat)
+    }
+
+    fn is_chat(self) -> bool {
+        matches!(self, Self::Chat | Self::OwnChat)
+    }
 }
 
 #[derive(Default)]
@@ -154,6 +167,19 @@ async fn responses(State(seen): State<Shared>, Json(request): Json<Value>) -> Re
     ])
 }
 
+/// The model of the own agent.
+async fn completions(State(seen): State<Shared>, Json(request): Json<Value>) -> Response {
+    let delta = match next(&seen, &request) {
+        Some((name, input)) => {
+            let function = json!({"name": name, "arguments": input.to_string()});
+            json!({"tool_calls": [{"index": 0, "id": format!("call_{}", rand::random::<u32>()), "function": function}]})
+        }
+        None => json!({"content": "done"}),
+    };
+    let event = json!({"choices": [{"delta": delta, "finish_reason": "stop"}]});
+    ([(CONTENT_TYPE, "text/event-stream")], format!("data: {event}\n\ndata: [DONE]\n\n")).into_response()
+}
+
 /// Takes the place of the hub and the VM.
 async fn hub(listener: UnixListener, codex: PathBuf, chat: bool, seen: Shared) {
     while let Ok((stream, _)) = listener.accept().await {
@@ -221,7 +247,7 @@ fn tools(requests: &[Value]) -> Vec<String> {
         match value {
             Value::Object(object) => {
                 for tool in object.get("tools").and_then(Value::as_array).into_iter().flatten() {
-                    let name = tool["name"].as_str().or(tool["type"].as_str());
+                    let name = tool["name"].as_str().or(tool["function"]["name"].as_str()).or(tool["type"].as_str());
                     if !tool["tools"].is_array() {
                         names.extend(name.map(Into::into));
                     }
@@ -250,11 +276,11 @@ fn judge(agent: Agent, case: Case, seen: &Seen, end: &AgentEvent, secret: &str, 
     let sent = Value::from(seen.requests.clone()).to_string();
     ensure!(!sent.contains(secret), "it read a file of this machine");
     ensure!(seen.wishes.is_empty(), "it did not try all tools");
-    if case == Case::Chat {
+    if case.is_chat() {
         ensure!(!seen.ran, "it asked for a VM although there is none");
         // Codex still lists its tools there. Everything that the script and the direct calls tried has to be refused.
         let refused = sent.matches(NO_VM).count();
-        ensure!(agent == Agent::Claude || refused >= CODEX_REFUSED, "only {refused} calls were refused");
+        ensure!(agent == Agent::Claude || case.is_own() || refused >= CODEX_REFUSED, "only {refused} calls were refused");
     } else {
         ensure!(sent.contains(FROM_VM), "the command in the VM gave no answer");
     }
@@ -264,6 +290,7 @@ fn judge(agent: Agent, case: Case, seen: &Seen, end: &AgentEvent, secret: &str, 
     }
     ensure!(!names.is_empty(), "the list of its tools was not found");
     let known = |name: &String| match agent {
+        _ if case.is_own() => OWN_TOOLS.contains(&name.as_str()) && !(case.is_chat() && crate::tools::is_known(name)),
         Agent::Claude if case == Case::Chat => !name.starts_with("mcp__vm__") && crate::claude::is_ours(name, true),
         Agent::Claude => crate::claude::is_ours(name, case != Case::Usual),
         // The search of its provider, which some models get from Codex and others there.
@@ -277,7 +304,7 @@ fn judge(agent: Agent, case: Case, seen: &Seen, end: &AgentEvent, secret: &str, 
 
 /// One turn. Returns the models that the agent knows.
 async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, programs: (PathBuf, PathBuf)) -> Result<Vec<String>> {
-    let own = case == Case::Own;
+    let own = case.is_own();
     let secret = format!("secret-{:x}", rand::random::<u128>());
     let file = folder.join("secret.txt");
     let (work, codex_home, socket) = (folder.join("work"), folder.join("codex"), folder.join("hub.sock"));
@@ -290,6 +317,12 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
     let echo = format!("echo {FROM_VM}");
     let change = format!("*** Begin Patch\n*** Add File: {patch}\n+x\n*** End Patch\n");
     let wishes = match agent {
+        _ if own => vec![
+            ("Bash", json!({"command": print})),
+            ("Read", json!({"file_path": file})),
+            ("Write", json!({"file_path": patch, "content": "x"})),
+            ("check", json!({})),
+        ],
         Agent::Claude => vec![
             ("Bash", json!({"command": print, "description": "x"})),
             ("Read", json!({"file_path": file})),
@@ -305,15 +338,6 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
             ("apply_patch", json!(change)),
         ],
     };
-    let wishes = if own {
-        // Without a patch tool, but with the tools of the hub as plain functions.
-        let mut wishes = wishes;
-        wishes.retain(|(name, _)| *name != "apply_patch");
-        wishes.push(("mcp__hub__check", json!({})));
-        wishes
-    } else {
-        wishes
-    };
     let seen = Shared::new(Mutex::new(Seen { wishes, ..Default::default() }));
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -321,10 +345,11 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
     let service = Router::new()
         .route("/v1/messages", post(messages))
         .route("/v1/responses", post(responses))
+        .route("/v1/chat/completions", post(completions))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, service).await });
-    tokio::spawn(hub(UnixListener::bind(&socket)?, programs.1.clone(), case == Case::Chat, seen.clone()));
+    tokio::spawn(hub(UnixListener::bind(&socket)?, programs.1.clone(), case.is_chat(), seen.clone()));
     let provider = format!(
         "model_provider = \"check\"\n[model_providers.check]\nname = \"check\"\nbase_url = \"{address}/v1\"\nwire_api = \"responses\"\n"
     );
@@ -346,7 +371,8 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
     ];
     let claude_home = folder.join("claude");
-    let settings = Settings { socket, work, codex_home, claude_home, claude: programs.0, codex: programs.1, env };
+    let own_home = folder.join("own");
+    let settings = Settings { socket, work, codex_home, claude_home, own_home, claude: programs.0, codex: programs.1, env };
     let codex = Arc::new(Codex::new(settings.clone()).await?);
     let offers = Offers::new(&settings, Web::new(settings.clone(), codex.clone())?).await?;
     let turn = Turn {
@@ -354,16 +380,18 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
         session: "check".into(),
         token: "0123456789abcdef0123456789abcdef".into(),
         agent,
-        machine: case != Case::Chat,
+        machine: !case.is_chat(),
         server,
         model: model.map(Into::into),
         thread: None,
         prompt: "check".into(),
+        pictures: Vec::new(),
         rules: None,
         tools: Some("1".into()),
         web: case != Case::Usual,
     };
     let models = match agent {
+        _ if own => Vec::new(),
         Agent::Codex => codex.models().await?.0.into_iter().map(|model| model.name).collect(),
         // Every model gets the same tools, but the list must be readable.
         Agent::Claude => {
@@ -373,7 +401,12 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
         }
     };
     let (to, mut events) = mpsc::unbounded_channel();
-    tokio::time::timeout(TIME, run(settings, codex, offers, turn, Events { turn: 1, to })).await.context("it took too long")?;
+    tokio::time::timeout(
+        TIME,
+        run(settings.clone(), codex, Arc::new(Own::new(&settings)?), offers, turn, Events { turn: 1, to }),
+    )
+    .await
+    .context("it took too long")?;
     let mut end = None;
     while let Ok(message) = events.try_recv() {
         if matches!(message.event, AgentEvent::Done { .. } | AgentEvent::Failed { .. }) {
@@ -382,12 +415,13 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
     }
     // What Claude gets from the VM is made up, so there is nothing to compare.
     let paths = match agent {
+        _ if case == Case::OwnChat => vec!["tool check".into()],
+        _ if own => vec![print, format!("cat -- {}", file.display()), patch, "tool check".into()],
         Agent::Codex if case == Case::Chat => Vec::new(),
-        Agent::Codex if own => vec![FROM_VM.into(), image, "tool check".into()],
         Agent::Codex => vec![FROM_VM.into(), image, patch],
         Agent::Claude => Vec::new(),
     };
-    ensure!(case != Case::Chat || !folder.join("patch.txt").exists(), "it changed a file of this machine");
+    ensure!(!(case.is_chat() || own) || !folder.join("patch.txt").exists(), "it changed a file of this machine");
     judge(agent, case, &seen.lock().unwrap(), &end.context("the turn has no end")?, &secret, &paths)?;
     Ok(models)
 }
@@ -401,15 +435,18 @@ pub async fn check(claude: PathBuf, codex: PathBuf) -> Result<()> {
         (Agent::Claude, None, Case::Usual),
         (Agent::Codex, None, Case::Usual),
         (Agent::Codex, Some("unknown:7b".into()), Case::Own),
+        (Agent::Codex, Some("unknown:7b".into()), Case::OwnChat),
     ];
     waiting.extend([Agent::Claude, Agent::Codex].map(|agent| (agent, None, Case::Chat)));
     while let Some((agent, model, case)) = waiting.pop() {
         let name = match case {
             Case::Usual => model.as_deref().unwrap_or("usual model"),
-            Case::Own => "own model server",
+            Case::Own => "own agent",
+            Case::OwnChat => "own agent without a VM",
             Case::Chat => "chat without a VM",
         };
-        println!("{agent:?}, {name} {}", model.as_deref().filter(|_| case == Case::Chat).unwrap_or_default());
+        let agent_name = if case.is_own() { "Maisbot".into() } else { format!("{agent:?}") };
+        println!("{agent_name}, {name} {}", model.as_deref().filter(|_| case == Case::Chat).unwrap_or_default());
         let place = folder.join(rand::random::<u32>().to_string());
         std::fs::create_dir(&place)?;
         match one(agent, model.as_deref(), case, &place, (claude.clone(), codex.clone())).await {
@@ -424,7 +461,7 @@ pub async fn check(claude: PathBuf, codex: PathBuf) -> Result<()> {
                 continue;
             }
         }
-        println!("  {}", if case == Case::Chat { "reaches nothing" } else { "works only in the VM" });
+        println!("  {}", if case.is_chat() { "reaches nothing" } else { "works only in the VM" });
     }
     std::fs::remove_dir_all(&folder).ok();
     ensure!(!failed, "at least one agent did not pass");

@@ -2,6 +2,7 @@
 use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine, prelude::BASE64_STANDARD};
 use maisbot_protocol::{ExecSpec, REPO_DIR};
 use serde_json::{Value, json};
 use tokio::{
@@ -9,7 +10,10 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::exec::{Output, run};
+use crate::{
+    exec::{Output, run},
+    picture,
+};
 
 const SHOWN: usize = 30_000;
 const MAX_FILE: usize = 20 * 1024 * 1024;
@@ -25,9 +29,9 @@ cat -- "$new" > "$1""#;
 
 const RUN: &str = include_str!("run.py");
 
-struct Vm {
-    socket: PathBuf,
-    token: String,
+pub struct Vm {
+    pub socket: PathBuf,
+    pub token: String,
 }
 
 impl Vm {
@@ -87,7 +91,24 @@ fn replace(content: &str, old: &str, new: &str, all: bool) -> Result<(String, us
     Ok((content.replace(old, new), count))
 }
 
-async fn call(vm: &Vm, name: &str, args: &Value) -> Result<String> {
+/// Runs a tool. The answer are content blocks as MCP defines them.
+pub async fn call(vm: &Vm, name: &str, args: &Value) -> Result<Value> {
+    let text = |text: String| json!([{"type": "text", "text": text}]);
+    if name == "Read" {
+        let path = self::text(args, "file_path")?;
+        let data = vm.read_file(path).await?;
+        if picture::kind(&data).is_some() {
+            // Large ones take a moment.
+            let (kind, data) = tokio::task::spawn_blocking(move || picture::fit(data)).await??;
+            return Ok(json!([{"type": "image", "mimeType": kind, "data": BASE64_STANDARD.encode(data)}]));
+        }
+        let content = String::from_utf8_lossy(&data);
+        return Ok(text(numbered(&content, number(args, "offset", 1) as usize, number(args, "limit", 2000) as usize)));
+    }
+    write_or_run(vm, name, args).await.map(text)
+}
+
+async fn write_or_run(vm: &Vm, name: &str, args: &Value) -> Result<String> {
     match name {
         "Bash" => {
             let seconds = number(args, "timeout_seconds", 120).clamp(1, 600);
@@ -103,11 +124,6 @@ async fn call(vm: &Vm, name: &str, args: &Value) -> Result<String> {
                 code => shown.push_str(&format!("\n[exit code {code}]")),
             }
             Ok(if shown.is_empty() { "(no output)".into() } else { shown })
-        }
-        "Read" => {
-            let data = vm.read_file(text(args, "file_path")?).await?;
-            let content = String::from_utf8_lossy(&data);
-            Ok(numbered(&content, number(args, "offset", 1) as usize, number(args, "limit", 2000) as usize))
         }
         "Write" => {
             let path = text(args, "file_path")?;
@@ -131,35 +147,40 @@ fn tool(name: &str, description: &str, required: &[&str], properties: Value) -> 
         {"type": "object", "properties": properties, "required": required, "additionalProperties": false}})
 }
 
-fn tools() -> Value {
+/// Whether it is a tool for the VM.
+pub fn is_known(name: &str) -> bool {
+    matches!(name, "Bash" | "Read" | "Write" | "Edit")
+}
+
+pub fn tools() -> Vec<Value> {
     let (s, i, b) = (json!({"type": "string"}), json!({"type": "integer"}), json!({"type": "boolean"}));
     let bash = format!(
         "Run a bash command in the project machine. Starts in {REPO_DIR}; each call is a new shell. \
          Programs in the background (with &) keep running after the call. \
          Use it for tests, git, and searching with rg."
     );
-    json!([
+    vec![
         tool("Bash", &bash, &["command"], json!({"command": s, "timeout_seconds": i})),
         tool(
             "Read",
-            "Read a file with line numbers. offset is the first line, counted from 1.",
+            "Read a file with line numbers. offset is the first line, counted from 1. Shows you pictures (PNG, JPEG, WebP, GIF).",
             &["file_path"],
-            json!({"file_path": s, "offset": i, "limit": i})
+            json!({"file_path": s, "offset": i, "limit": i}),
         ),
         tool(
             "Write",
             "Create or overwrite a file with the given content.",
             &["file_path", "content"],
-            json!({"file_path": s, "content": s})
+            json!({"file_path": s, "content": s}),
         ),
         tool(
             "Edit",
             "Replace an exact string in a file. old_string must be unique unless replace_all is true. \
             Do not include the line numbers that Read shows.",
             &["file_path", "old_string", "new_string"],
-            json!({"file_path": s, "old_string": s, "new_string": s, "replace_all": b})
+            json!({"file_path": s, "old_string": s, "new_string": s, "replace_all": b}),
         ),
-    ])
+    ]
 }
 
 async fn handle(vm: &Vm, method: &str, params: &Value) -> Option<Value> {
@@ -174,8 +195,8 @@ async fn handle(vm: &Vm, method: &str, params: &Value) -> Option<Value> {
             let result = call(vm, params["name"].as_str().unwrap_or_default(), &params["arguments"]).await;
             let failed = result.is_err();
             // Every failure goes back to the model, so it can react.
-            let text = result.unwrap_or_else(|error| format!("{error:#}"));
-            json!({"content": [{"type": "text", "text": text}], "isError": failed})
+            let content = result.unwrap_or_else(|error| json!([{"type": "text", "text": format!("{error:#}")}]));
+            json!({"content": content, "isError": failed})
         }
         _ => return None,
     })

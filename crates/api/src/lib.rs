@@ -28,6 +28,15 @@ pub struct TurnStarted {
     pub seq: i64,
 }
 
+/// A picture that belongs to a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// Such as `image/png`.
+    pub kind: String,
+    /// In Base64.
+    pub data: String,
+}
+
 /// Tokens of one turn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
@@ -110,7 +119,7 @@ pub struct Model {
 pub const CLAUDE: &str = "claude";
 pub const CODEX: &str = "codex";
 
-/// An AI that can work in sessions: Claude Code, Codex, or a model server of the user that Codex works with.
+/// An AI that can work in sessions: Claude Code, Codex, or a model server of the user with Maisbot's own agent.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ai {
     /// Empty for a new one.
@@ -183,7 +192,20 @@ pub enum Entry {
     },
     Tool {
         name: String,
+        /// What it does, in one line.
         detail: String,
+        /// Connects it with its `Output`. Empty in older entries.
+        #[serde(default)]
+        id: String,
+        /// The same whole, if one line is not enough. Changes to a file have + and - in front of the lines.
+        #[serde(default)]
+        more: String,
+    },
+    /// What a tool answered, without the middle if it is long.
+    Output {
+        id: String,
+        text: String,
+        failed: bool,
     },
     /// The VM recorded a new state of the files.
     Saved {
@@ -669,7 +691,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 13;
+pub const API_VERSION: u32 = 14;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]

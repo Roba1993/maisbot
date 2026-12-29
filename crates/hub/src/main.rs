@@ -3,6 +3,7 @@ mod ais;
 mod auth;
 mod backup;
 mod client;
+mod command;
 mod connectors;
 mod db;
 mod delete;
@@ -595,14 +596,14 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
         }
         LocalHello::Tools { token } => {
             let toolbox = hub.granted(&token, |grant| grant.toolbox.clone());
-            tx.send(&toolbox.map(|toolbox| toolbox.specs()).unwrap_or_default()).await
+            tx.send(&toolbox.map(|toolbox| toolbox.chat_tools()).unwrap_or_default()).await
         }
         LocalHello::CallTool { token, name, arguments } => {
             let grant = |grant: &Grant| (grant.session.clone(), grant.turn, grant.toolbox.clone(), grant.alive.subscribe());
             let Some((session, turn, toolbox, over)) = hub.granted(&token, grant) else {
                 return tx.send(&connectors::failure("this turn is over")).await;
             };
-            let call = hub.call_tool(&toolbox, (&session, turn), &name, &arguments, over);
+            let call = hub.call_from_chat(&toolbox, (&session, turn), &name, &arguments, over);
             // Nobody asks the user for an agent that no longer waits.
             let result = tokio::select! { result = call => result, _ = rx.next::<()>() => return Ok(()) };
             tx.send(&result).await

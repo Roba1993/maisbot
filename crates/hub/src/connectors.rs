@@ -31,7 +31,7 @@ use tokio::{
 use crate::{
     ApiError, Hub,
     auth::Caller,
-    bad_request, check_name,
+    bad_request, check_name, command,
     db::new_id,
     oauth, own,
     plugins::{self, Plugin},
@@ -56,6 +56,12 @@ const PAGES: usize = 10;
 const RESULT: usize = 100_000;
 const PICTURES: usize = 2 * 1024 * 1024;
 const DETAIL: usize = 10_000;
+/// How many tools a search shows, and how many characters about each.
+const FOUND: usize = 40;
+const ABOUT: usize = 140;
+/// The two tools of agents without a VM.
+const FIND: &str = "find_tools";
+const RUN: &str = "run_tool";
 
 /// A connector with its secret, which stays inside the hub.
 #[derive(Debug, Clone)]
@@ -81,8 +87,9 @@ struct Offer {
     name: String,
     ask: AskWhen,
     asks: bool,
-    /// Id and owner of the connector.
+    /// Id, name and owner of the connector.
     connector: String,
+    label: String,
     owner: String,
     source: Arc<Source>,
 }
@@ -398,6 +405,7 @@ impl Toolbox {
                     ask: connector.ask,
                     asks: asks(connector.ask, &tool),
                     connector: connector.id.clone(),
+                    label: connector.name.clone(),
                     owner: stored.user.clone(),
                     spec: ToolSpec { name, description, schema },
                     name: tool.name.into_owned(),
@@ -412,16 +420,76 @@ impl Toolbox {
         Ok((toolbox, problems))
     }
 
-    pub fn specs(&self) -> Vec<ToolSpec> {
-        self.offers.iter().map(|offer| offer.spec.clone()).collect()
+    pub fn spec(&self, name: &str) -> Option<&ToolSpec> {
+        self.offers.iter().find(|offer| offer.spec.name == name).map(|offer| &offer.spec)
     }
 
-    /// Changes with the list; nothing if there are no tools.
+    /// Names of what the user connected.
+    pub fn connectors(&self) -> Vec<&str> {
+        let mut names: Vec<_> = self.offers.iter().map(|offer| offer.label.as_str()).collect();
+        names.dedup();
+        names
+    }
+
+    /// Tools that fit the words best, one per line. Without words these are all.
+    pub fn find(&self, words: &str) -> String {
+        let words = words.to_lowercase();
+        let words: Vec<_> = words.split(|c: char| !c.is_alphanumeric()).filter(|word| word.len() > 1).collect();
+        let score = |offer: &Offer| {
+            let (name, about) = (offer.spec.name.to_lowercase(), offer.spec.description.to_lowercase());
+            let points = |word: &&str| 3 * usize::from(name.contains(*word)) + usize::from(about.contains(*word));
+            words.iter().map(points).sum::<usize>()
+        };
+        let mut found: Vec<_> = self.offers.iter().map(|offer| (score(offer), offer)).collect();
+        if found.iter().any(|(score, _)| *score > 0) {
+            found.retain(|(score, _)| *score > 0);
+            found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        }
+        let line = |(_, offer): &(usize, &Offer)| {
+            let about = offer.spec.description.lines().next().unwrap_or_default();
+            let about: String = about.chars().take(ABOUT).collect();
+            format!("{}: {about}", offer.spec.name)
+        };
+        let mut lines: Vec<_> = found.iter().take(FOUND).map(line).collect();
+        match found.len() {
+            0 => lines.push("There are no tools.".into()),
+            count if count > FOUND => lines.push(format!("[{} more; search with other words]", count - FOUND)),
+            _ => {}
+        }
+        lines.join("\n")
+    }
+
+    /// Agents without a VM have no command, so they get these two instead of all tools, which would fill their memory.
+    pub fn chat_tools(&self) -> Vec<ToolSpec> {
+        if self.offers.is_empty() {
+            return Vec::new();
+        }
+        let tool = |name: &str, description: String, schema: Value| ToolSpec {
+            name: name.into(),
+            description,
+            schema: schema.to_string(),
+        };
+        let names = self.connectors().join(", ");
+        vec![
+            tool(
+                FIND,
+                format!("Finds tools for a task and says what they need. There are tools from: {names}."),
+                json!({"type": "object", "required": ["query"], "properties": {
+                    "query": {"type": "string", "description": "A few words, or the exact name of a tool to see its arguments"}}}),
+            ),
+            tool(
+                RUN,
+                format!("Runs a tool that {FIND} found."),
+                json!({"type": "object", "required": ["name", "arguments"], "properties": {
+                    "name": {"type": "string"}, "arguments": {"type": "object"}}}),
+            ),
+        ]
+    }
+
+    /// Changes with the list of `chat_tools`; nothing if there are none.
     pub fn version(&self) -> Option<String> {
         let mut hasher = DefaultHasher::new();
-        for ToolSpec { name, description, schema } in self.offers.iter().map(|offer| &offer.spec) {
-            (name, description, schema).hash(&mut hasher);
-        }
+        self.connectors().hash(&mut hasher);
         (!self.offers.is_empty()).then(|| format!("{:016x}", hasher.finish()))
     }
 }
@@ -441,6 +509,38 @@ impl Hub {
     pub fn known_tool(&self, who: &Caller, tool: &str) -> Result<(), ApiError> {
         let known = tool == WEB || self.db.connector(&who.user, tool)?.is_some();
         if known { Ok(()) } else { Err(bad_request("this connection no longer exists")) }
+    }
+
+    /// A call of one of the `chat_tools`.
+    pub async fn call_from_chat(
+        self: &Arc<Self>,
+        toolbox: &Toolbox,
+        turn: (&str, i64),
+        name: &str,
+        arguments: &str,
+        over: watch::Receiver<()>,
+    ) -> ToolResult {
+        let input: Value = serde_json::from_str(arguments).unwrap_or_default();
+        match name {
+            FIND => {
+                let query = input["query"].as_str().unwrap_or_default();
+                let text = command::describe(toolbox, query.trim()).unwrap_or_else(|_| {
+                    let found = toolbox.find(query);
+                    let names: Vec<_> = found.lines().filter_map(|line| line.split_once(':')).map(|(name, _)| name).collect();
+                    // Few enough to say everything at once.
+                    let all: Result<Vec<_>> = names.iter().take(6).map(|name| command::describe(toolbox, name)).collect();
+                    if names.len() <= 5 { all.map_or(found, |all| all.join("\n\n")) } else { found }
+                });
+                ToolResult { content: json!([{"type": "text", "text": text}]).to_string(), failed: false }
+            }
+            RUN => {
+                // Models sometimes write the arguments as text.
+                let arguments = input["arguments"].as_str().map_or_else(|| input["arguments"].to_string(), Into::into);
+                let arguments = if arguments == "null" { "{}" } else { &arguments };
+                self.call_tool(toolbox, turn, input["name"].as_str().unwrap_or_default(), arguments, over).await
+            }
+            _ => failure("there is no such tool"),
+        }
     }
 
     /// Runs a tool for an agent, after the user has allowed it where that is needed.
@@ -696,6 +796,7 @@ mod tests {
             }
         }
         let offer = |ask| Offer {
+            label: String::new(),
             spec: ToolSpec { name: "maisbot__read_history".into(), description: String::new(), schema: "{}".into() },
             name: "read_history".into(),
             ask,

@@ -45,7 +45,7 @@ Du öffnest Maisbot als App oder im Browser, legst aus einem Ordner ein Projekt 
 | Teil | Aufgabe | Sieht nicht |
 |---|---|---|
 | **Hub** | Anmeldung, Projekte, Verlauf, Warteschlange, Verteilung | Abo-Logins |
-| **Agents** | Führt Claude Code und Codex mit deinen Abos aus | Datenbank, andere Geräte |
+| **Agents** | Führt den eigenen Agenten sowie Claude Code und Codex mit deinen Abos aus | Datenbank, andere Geräte |
 | **Runner** | VMs verwalten, Ordner einlesen, Änderungen zurückschreiben | Abo-Logins |
 | **VM** | Befehle und Dateien einer Session | Logins, deine Ordner, andere VMs |
 | **App** | Anzeige und Bedienung | Abo-Logins |
@@ -180,7 +180,7 @@ maisbot/
 ├── crates/
 │   ├── protocol/   Nachrichten zwischen App, Hub, Runner und Brücke
 │   ├── hub/        Server mit Datenbank und Verteilung (axum, SQLite)
-│   ├── bridge/     Anbindung von Codex und Claude im Bereich "agents"
+│   ├── bridge/     Eigener Agent und Anbindung von Codex und Claude im Bereich "agents"
 │   ├── runner/     Programm auf jedem Gerät
 │   ├── vm/         Schnittstelle zu microsandbox
 │   └── ui/         GPUI-Oberfläche für App und Browser
@@ -276,13 +276,13 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 
 **Stand 2026-12-29:** umgesetzt und mit beiden KIs geprüft.
 
-- Der Hub ist die Mitte: Er spricht mit MCP-Servern, führt Plugins aus und bietet beides beiden KIs an. Diese kennen weder Adressen noch Schlüssel.
+- Der Hub ist die Mitte: Er spricht mit MCP-Servern, führt Plugins aus und bietet beides allen KIs an. Diese kennen weder Adressen noch Schlüssel.
 - MCP-Server mit Befehl starten in der VM der Session, nicht auf dem Server. Damit bleibt fremder Code dort, wo er hingehört.
 - Vor Werkzeugen, die etwas ändern, fragt die KI im Chat: erlauben, für diese Session erlauben, ablehnen. Ob ein Werkzeug nur liest, sagt sein Server selbst. Wer dem nicht traut, stellt „Immer fragen“ ein.
 - Plugins sind ExS-Skripte in einer WebAssembly-Umgebung, mit Grenzen für Zeit, Speicher und erreichbare Adressen. Sie bieten Werkzeuge an, reagieren auf das Ende einer Aufgabe oder laufen regelmäßig.
 - Maisbot ist selbst ein MCP-Server, für die eigenen KIs und mit einem eigenen Schlüssel für andere Programme.
 - Verlangt ein MCP-Server eine Anmeldung statt eines Schlüssels, läuft sie im Browser des Nutzers (OAuth mit PKCE). Der Hub behält und erneuert den Zugang. Er gilt nur für die Adresse, für die er geholt wurde.
-- Websuche ist eine feste Funktion, kein Plugin: Claude und Codex suchen bei ihrem Anbieter. Eigene Modelle haben über Codex keine Suche (am 29.12.2026 geprüft), deshalb sucht für sie Claude oder Codex in einer eigenen kleinen Aufgabe. Seiten liest der Server selbst und erreicht dabei nur öffentliche Adressen; Namen und Weiterleitungen werden geprüft.
+- Websuche ist eine feste Funktion, kein Plugin: Claude und Codex suchen bei ihrem Anbieter. Eigene Modelle haben keine Suche, deshalb sucht für sie Claude oder Codex in einer eigenen kleinen Aufgabe. Seiten liest der Server selbst und erreicht dabei nur öffentliche Adressen; Namen und Weiterleitungen werden geprüft.
 - Jedes Werkzeug hat einen Schalter: Standard, davon abweichend das Projekt, davon abweichend die Session. Ist das Internet eines Projekts eingeschränkt, bleibt die Websuche dort aus.
 - Offen: Anmeldung bei MCP-Servern, die eine vorher angelegte Kennung verlangen, Plugins mit eigener Oberfläche, eine Sammlung fertiger Plugins.
 
@@ -311,10 +311,23 @@ ihre Session sehen darf.
 
 - **Claude:** Die Bridge startet `claude auth login` unverändert. Maisbot zeigt die Ausgabe und reicht den Code weiter.
 - **Codex:** Anmeldung über den `app-server`, mit Gerätecode oder API-Schlüssel.
-- **Eigene KIs:** jeder Server mit OpenAI-Schnittstelle und `/v1/responses`. Codex arbeitet damit, also gilt derselbe
-  Schutz: Befehle laufen nur in der VM. `maisbot-bridge check` prüft das bei jedem Bau.
-- Zwischen Codex und eigenen Servern sitzt ein kleiner Vermittler in der Bridge. Viele Server kennen nur einfache
-  Funktionen und lassen die Werkzeuge des Hubs sonst wortlos weg. Der Schlüssel bleibt so auch aus Codex heraus.
+- **Eigene KIs:** jeder Server mit OpenAI-Schnittstelle (`/v1/chat/completions`). Damit arbeitet der eigene Agent, siehe
+  Abschnitt 17.
 - Der Schlüssel gehört zur Adresse: Ändert sie sich, muss er neu eingegeben werden.
 - Nur der Besitzer des Servers verwaltet KIs. Anmeldungen, Adressen und Schlüssel verlangen den Passkey erneut.
 - Offen: KIs je Nutzer, sobald es das Teilen gibt.
+
+## 17. Eigener Agent und der Befehl `maisbot`
+
+**Stand 2026-12-29:** umgesetzt und mit einem lokalen Modell (`qwen3-vl:8b` über Ollama) in einer VM geprüft.
+
+- Der Agent läuft in der Bridge und braucht weder Claude Code noch Codex. Er kennt vier Werkzeuge: Befehl ausführen, Lesen,
+  Schreiben, Ändern. Alles geschieht in der VM. `maisbot-bridge check` prüft ihn wie die beiden anderen.
+- Er hält den Verlauf selbst. Wird es eng, kürzt er erst alte Ausgaben und fasst dann zusammen. Der letzte Auftrag bleibt
+  dabei im Wortlaut.
+- Wiederholt ein Modell immer denselben Aufruf, bekommt es erst einen Hinweis, dann endet die Aufgabe.
+- `maisbot` in der VM ist nur ein Bote. Der Hub startet dort je Aufgabe ein kleines Programm, das die Wünsche weiterreicht.
+  Entschieden wird alles im Hub, die VM kennt keinen Schlüssel. Endet die Aufgabe, hört niemand mehr zu.
+- Dauert ein Werkzeug länger als 80 Sekunden, etwa weil der Nutzer erst zustimmen muss, bekommt die KI eine Nummer und wartet
+  mit `maisbot wait` weiter. So scheitert nichts an den Zeitgrenzen der Agenten.
+- Chats ohne VM haben stattdessen zwei Werkzeuge: suchen und ausführen.

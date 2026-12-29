@@ -12,7 +12,7 @@ use maisbot_protocol::{AccessKind, Call, Entry, NewProject, NewSession, Record, 
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use crate::{ApiError, Hub, auth::Caller, client};
+use crate::{ApiError, Hub, auth::Caller, client, connectors::cut};
 
 /// Longest answer in characters. The rest can be read in further calls.
 const ANSWER: usize = 60_000;
@@ -112,7 +112,8 @@ fn line(record: &Record) -> String {
     let text = match &record.entry {
         Entry::User { ai, text } => format!("user to {ai}: {text}"),
         Entry::Text { text } => format!("agent: {text}"),
-        Entry::Tool { name, detail } => format!("used {name} {detail}"),
+        Entry::Tool { name, detail, .. } => format!("used {name} {detail}"),
+        Entry::Output { text, failed, .. } => format!("{}: {}", if *failed { "failed" } else { "output" }, cut(text, 500)),
         Entry::Waiting { reason } => format!("waiting: {reason}"),
         Entry::Saved { number, files } => format!("{files} files changed, state {number}"),
         Entry::Note { text } => format!("note: {text}"),

@@ -5723,9 +5723,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "encoding_rs",
  "futures-util",
  "htmd",
+ "image",
  "maisbot-protocol",
  "rand 0.9.5",
  "reqwest 0.13.5",

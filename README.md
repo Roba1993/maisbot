@@ -2,8 +2,8 @@
 
 # Maisbot
 
-A self-hosted hub for AI coding agents. One server keeps all chats and runs Claude Code and Codex with
-your own subscriptions. Any number of devices connect to it and provide a separate microVM for every
+A self-hosted hub for AI coding agents. One server keeps all chats and runs its own small agent for
+your local models, and Claude Code and Codex with your own subscriptions. Any number of devices connect to it and provide a separate microVM for every
 session. The agents only ever act inside these VMs.
 
 **Status:** early development. The protection is new and nobody else has reviewed it yet.
@@ -60,8 +60,8 @@ offers.
 - **Claude:** Maisbot starts the login of the unchanged Claude Code on the server and shows what it says. Open the page,
   sign in and paste the code. A Claude subscription and the Anthropic Console, which is paid by use, both work.
 - **Codex:** with ChatGPT and a code that you enter on their page, or with an API key.
-- **Your own:** any server with an OpenAI interface that has `/v1/responses`, for example Ollama, LM Studio or
-  llama.cpp. Codex does the work, so its tools also run in the VM.
+- **Your own:** any server with an OpenAI interface, for example Ollama, LM Studio or llama.cpp. Maisbot's own agent
+  works with it. It needs neither Claude Code nor Codex.
 
 Only the owner of the server can change AIs, and logins and keys need the passkey again. If a model server runs on the
 same computer as the container, its address is `http://host.docker.internal:11434` instead of `localhost`, and it must
@@ -166,9 +166,12 @@ messages, answers and which tools were used, at most about 10,000 tokens of the 
 Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Hooks, skills and MCP servers from a project never
 run on the server.
 
-Claude Code and Codex run on the server, but only work in the VM, and in chats without a VM they reach no files and
-run no commands. `maisbot-bridge check` proves both for the installed
-versions without a login, and the build of the container stops if it fails. Run it whenever you change a version.
+The agent for your own models is part of Maisbot. It tells a model only a few lines and gives it four tools, for commands
+and for reading, writing and changing files, because small models have little room. If a chat grows too long, it shortens
+old outputs and then sums the chat up.
+
+All agents run on the server, but only work in the VM, and in chats without a VM they reach no files and
+run no commands. `maisbot-bridge check` proves both without a login, and the build of the container stops if it fails. Run it whenever you change a version.
 
 ## Voice
 
@@ -196,7 +199,10 @@ single chat can differ, with the button Tools next to the model.
 
 There you also give agents tools beyond their VM. The hub calls them itself, so agents never
 see addresses or keys. Before a tool that changes something runs, the agent asks you in the chat; you can
-change that for each source. Both agents can use all of them:
+change that for each source. All agents can use all of them. So that they do not fill the memory of a model, agents do
+not get the list with every message: in a VM they look things up with the command `maisbot`, and in chats without a VM with
+one tool that finds others and one that runs them. The command has no login of its own; it only works while an agent works in
+the session, and may do no more than that session.
 
 - **MCP server with an address.** It gets the key as `Authorization: Bearer`, or as another header if you write
   `Name: value`.

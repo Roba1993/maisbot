@@ -10,7 +10,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{Events, ONLY_CHAT, Settings, TOOL_TIMEOUT, short, web};
+use crate::{Events, MACHINE, ONLY_CHAT, Settings, TOOL_TIMEOUT, show, web};
 
 /// How long the program may take to start and answer.
 const START: Duration = Duration::from_secs(30);
@@ -44,16 +44,24 @@ fn events(message: &Value) -> Vec<AgentEvent> {
                     "text" if block["text"].as_str().is_some_and(is_no_login) => None,
                     "text" => Some(AgentEvent::Text { text: block["text"].as_str()?.into() }),
                     "tool_use" => {
-                        let input = &block["input"];
-                        let detail = input["command"].as_str().or(input["file_path"].as_str()).or(input["query"].as_str());
-                        let all = if input.is_object() { input.to_string() } else { String::new() };
-                        let detail = detail.unwrap_or(&all);
-                        let name = block["name"].as_str()?.trim_start_matches("mcp__vm__").trim_start_matches("mcp__hub__");
-                        Some(AgentEvent::Tool { name: name.into(), detail: short(detail) })
+                        Some(show::tool(block["id"].as_str().unwrap_or_default(), block["name"].as_str()?, &block["input"]))
                     }
                     _ => None,
                 })
                 .collect()
+        }
+        Some("stream_event") if message["parent_tool_use_id"].is_null() => {
+            let text = message["event"]["delta"]["text"].as_str().filter(|text| !is_no_login(text));
+            text.map(|text| AgentEvent::Delta { text: text.into() }).into_iter().collect()
+        }
+        Some("user") if message["parent_tool_use_id"].is_null() => {
+            let blocks = message["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let results = blocks.iter().filter(|block| block["type"] == "tool_result");
+            let output = |block: &Value| {
+                let id = block["tool_use_id"].as_str().unwrap_or_default();
+                show::output(id, &show::text_of(&block["content"]), block["is_error"] == true)
+            };
+            results.map(output).collect()
         }
         Some("result") => {
             let text = message["result"].as_str().or(message["errors"][0].as_str()).unwrap_or_default();
@@ -162,8 +170,7 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
     }
     let machine = format!(
         "The project is in {REPO_DIR} on a separate machine. You reach it only through the mcp__vm tools; \
-         their paths and commands refer to that machine. Its command `browser` controls a browser there (run `browser help`); the user watches the same browser live. \
-         Use it to check web pages that you build. Folders of the project may hold their own CLAUDE.md or AGENTS.md with rules \
+         their paths and commands refer to that machine. {MACHINE} Folders of the project may hold their own CLAUDE.md or AGENTS.md with rules \
          for the files in them; read these before you change files there."
     );
     let mut hint = vec![if turn.machine { machine } else { ONLY_CHAT.into() }];
@@ -174,7 +181,7 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
     command
         .args(["-p", "--tools", tools, "--allowedTools", allowed, "--setting-sources", "", "--strict-mcp-config"])
         .args(["--mcp-config", &mcp.to_string(), "--append-system-prompt", &hint.join("\n\n")])
-        .args(["--output-format", "stream-json", "--verbose"])
+        .args(["--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose"])
         .env("MAISBOT_SOCKET", &settings.socket)
         .env("MAISBOT_EXEC_TOKEN", &turn.token)
         .env("MAISBOT_OFFERS_KEY", offered.map_or("", |(_, key)| key))
@@ -197,7 +204,14 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
     }
     let mut child = command.spawn().context("Claude Code could not start")?;
     let mut stdin = child.stdin.take().context("no stdin")?;
-    let prompt = turn.prompt.clone();
+    let mut parts = vec![json!({"type": "text", "text": turn.prompt})];
+    parts.extend(
+        turn.pictures
+            .iter()
+            .map(|one| json!({"type": "image", "source": {"type": "base64", "media_type": one.kind, "data": one.data}})),
+    );
+    let prompt = format!("{}\n", json!({"type": "user", "message": {"role": "user", "content": parts}}));
+    // The end of the input tells Claude that nothing else comes.
     tokio::spawn(async move { stdin.write_all(prompt.as_bytes()).await });
     let mut stderr = child.stderr.take().context("no stderr")?.take(16 * 1024);
     let errors = tokio::spawn(async move {
@@ -263,7 +277,7 @@ mod tests {
     fn reads_claude_messages() {
         let tool = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
             {"type": "text", "text": "Hi"}, {"type": "tool_use", "name": "mcp__vm__Bash", "input": {"command": "ls"}}]}});
-        assert!(matches!(&events(&tool)[..], [AgentEvent::Text { text }, AgentEvent::Tool { name, detail }]
+        assert!(matches!(&events(&tool)[..], [AgentEvent::Text { text }, AgentEvent::Tool { name, detail, .. }]
             if text == "Hi" && name == "Bash" && detail == "ls"));
         let login = json!({"type": "assistant", "message": {"content": [
             {"type": "text", "text": "Not logged in · Please run /login"}]}});

@@ -12,8 +12,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use maisbot_protocol::{
-    Account, Agent, AgentEvent, AiLogin, ExecInput, ExecOutput, ExecSpec, Limit, LoginWay, Model, ModelServer, REPO_DIR, Turn,
-    Usage,
+    Account, Agent, AgentEvent, AiLogin, ExecInput, ExecOutput, ExecSpec, Limit, LoginWay, Model, Picture, REPO_DIR, Turn, Usage,
 };
 use serde_bytes::ByteBuf;
 use serde_json::{Value, json};
@@ -31,21 +30,20 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::{Events, ONLY_CHAT, Settings, TOOL_TIMEOUT, exec, models::Models, short, web};
+use crate::{Events, MACHINE, ONLY_CHAT, Settings, TOOL_TIMEOUT, exec, show, web};
 
 type Shared<T> = Arc<Mutex<T>>;
 
 pub struct Codex {
     settings: Settings,
-    models: Models,
     server: tokio::sync::Mutex<Option<Arc<Server>>>,
     endpoint: String,
     /// Tokens of turns in progress; only these may open the endpoint.
     tokens: Shared<HashSet<String>>,
 }
 
-/// Version of the hub's tools, the user's model server, whether there is a VM, and whether there is the web.
-type Setup = (Option<String>, Option<ModelServer>, bool, bool);
+/// Version of the hub's tools, whether there is a VM, and whether there is the web.
+type Setup = (Option<String>, bool, bool);
 
 struct Server {
     to: mpsc::UnboundedSender<Value>,
@@ -213,39 +211,55 @@ impl Drop for Grant {
     }
 }
 
-fn event(message: &Value) -> Option<AgentEvent> {
-    let item = &message["params"]["item"];
-    if message["method"] != "item/completed" {
-        return None;
-    }
-    Some(match item["type"].as_str()? {
-        "agentMessage" => AgentEvent::Text { text: item["text"].as_str()?.into() },
-        "commandExecution" => AgentEvent::Tool { name: "Bash".into(), detail: short(item["command"].as_str()?) },
-        "fileChange" => {
-            let paths: Vec<_> = item["changes"].as_array()?.iter().filter_map(|c| c["path"].as_str()).collect();
-            AgentEvent::Tool { name: "Edit".into(), detail: short(&paths.join(", ")) }
+/// What one message of Codex stands for. Tools show up when they start, and what they said when they end.
+fn events(message: &Value) -> Vec<AgentEvent> {
+    let params = &message["params"];
+    let item = &params["item"];
+    let id = item["id"].as_str().unwrap_or_default();
+    let ended = match message["method"].as_str() {
+        Some("item/agentMessage/delta") => {
+            return params["delta"].as_str().map(|text| AgentEvent::Delta { text: text.into() }).into_iter().collect();
         }
-        "webSearch" => {
+        Some("item/started") => false,
+        Some("item/completed") => true,
+        _ => return Vec::new(),
+    };
+    let tool = |name: &str, input: Value| show::tool(id, name, &input);
+    let failed = matches!(item["status"].as_str(), Some("failed" | "declined"));
+    match item["type"].as_str().unwrap_or_default() {
+        "agentMessage" if ended => item["text"].as_str().map(|text| AgentEvent::Text { text: text.into() }).into_iter().collect(),
+        "commandExecution" if ended => {
+            let mut text = item["aggregatedOutput"].as_str().unwrap_or_default().trim_end().to_owned();
+            if let Some(code) = item["exitCode"].as_i64().filter(|code| *code != 0) {
+                text.push_str(&format!("\n[exit code {code}]"));
+            }
+            vec![show::output(id, &text, failed)]
+        }
+        "commandExecution" => vec![tool("Bash", json!({"command": item["command"]}))],
+        "fileChange" if ended => {
+            let changes = item["changes"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let paths: Vec<_> = changes.iter().filter_map(|change| change["path"].as_str()).collect();
+            let more: Vec<_> = changes.iter().filter_map(|change| change["diff"].as_str()).collect();
+            let (name, detail) = ("Edit".into(), show::short(&paths.join(", ")));
+            let mut all = vec![AgentEvent::Tool { id: id.into(), name, detail, more: show::kept(&more.join("\n")) }];
+            all.extend(failed.then(|| show::output(id, "the change did not work", true)));
+            all
+        }
+        "webSearch" if ended => {
             // Nothing but the search itself says what it looked for; opening a result has an address.
             let action = &item["action"];
             let detail = [&item["query"], &action["query"], &action["url"]].into_iter().filter_map(Value::as_str);
-            AgentEvent::Tool { name: "WebSearch".into(), detail: short(detail.clone().find(|text| !text.is_empty())?) }
+            let detail = detail.into_iter().find(|text| !text.is_empty());
+            detail.map(|detail| tool("WebSearch", json!({"query": detail}))).into_iter().collect()
         }
-        "mcpToolCall" => {
-            let detail = if item["arguments"].is_null() { String::new() } else { item["arguments"].to_string() };
-            AgentEvent::Tool { name: item["tool"].as_str()?.into(), detail: short(&detail) }
+        "mcpToolCall" if ended => {
+            let error = item["error"]["message"].as_str();
+            let text = error.map_or_else(|| show::text_of(&item["result"]["content"]), Into::into);
+            vec![show::output(id, &text, failed || error.is_some())]
         }
-        _ => return None,
-    })
-}
-
-/// Name of the user's model server in the settings of Codex.
-const OWN: &str = "maisbot_own";
-
-fn provider(server: &ModelServer, address: &str) -> Value {
-    json!({"name": server.name, "base_url": address, "wire_api": "responses",
-        // A computer at home may first load the model and read a long chat before it says anything.
-        "stream_idle_timeout_ms": 15 * 60 * 1000, "request_max_retries": 1, "stream_max_retries": 1})
+        "mcpToolCall" => vec![tool(item["tool"].as_str().unwrap_or_default(), item["arguments"].clone())],
+        _ => Vec::new(),
+    }
 }
 
 /// Ends a login that nobody waits for any more.
@@ -359,8 +373,7 @@ impl Codex {
         let endpoint = format!("ws://{}", listener.local_addr()?);
         let tokens = Shared::<HashSet<String>>::default();
         tokio::spawn(accept(listener, settings.clone(), tokens.clone()));
-        let models = Models::new().await?;
-        Ok(Self { settings, models, server: Default::default(), endpoint, tokens })
+        Ok(Self { settings, server: Default::default(), endpoint, tokens })
     }
 
     async fn server(&self) -> Result<Arc<Server>> {
@@ -375,18 +388,18 @@ impl Codex {
         self.tokens.lock().unwrap().insert(turn.token.clone());
         let _grant = Grant(self.tokens.clone(), turn.token.clone());
         let mut server = self.server().await?;
-        let setup = (turn.tools.clone(), turn.server.clone(), turn.machine, turn.web);
+        let setup = (turn.tools.clone(), turn.machine, turn.web);
         let outdated = turn
             .thread
             .as_ref()
             .is_some_and(|thread| server.loaded.lock().unwrap().get(thread).is_some_and(|known| *known != setup));
         if outdated {
-            // Codex fixes tools and model server of a chat when it loads it.
+            // Codex fixes the tools of a chat when it loads it.
             self.renew().await;
             server = self.server().await?;
         }
         // Without a login Codex would repeat its request for a long time.
-        if turn.server.is_none() && account(&server.request("account/read", json!({})).await?) == Account::LoggedOut {
+        if account(&server.request("account/read", json!({})).await?) == Account::LoggedOut {
             // Only a new process knows of a login made meanwhile.
             self.renew().await;
             send.send(AgentEvent::Account { agent: turn.agent, account: Account::LoggedOut });
@@ -402,9 +415,8 @@ impl Codex {
         }
         // The VM is the sandbox, so Codex needs none of its own.
         let sandbox = if turn.machine { "danger-full-access" } else { "read-only" };
-        let machine = "The project machine has a command `browser` that controls a browser there (run `browser help`); the user \
-                    watches the same browser live. Use it to check web pages that you build.";
-        let mut hint = vec![if turn.machine { machine } else { ONLY_CHAT }];
+        let machine = format!("Your commands run on the project machine. {MACHINE}");
+        let mut hint = vec![if turn.machine { machine.as_str() } else { ONLY_CHAT }];
         hint.extend((turn.web && offered.is_some()).then_some(web::HINT));
         hint.extend(turn.rules.as_deref());
         let mut start = json!({"approvalPolicy": "never", "sandbox": sandbox, "developerInstructions": hint.join("\n\n")});
@@ -414,16 +426,9 @@ impl Codex {
                 "tool_timeout_sec": TOOL_TIMEOUT.as_secs(), "default_tools_approval_mode": "approve"});
             start["config"]["mcp_servers"] = json!({"hub": hub});
         }
-        if turn.web && turn.server.is_none() {
-            // It runs at the provider. Servers of the user have none.
+        if turn.web {
+            // It runs at the provider.
             start["config"]["web_search"] = json!("live");
-        }
-        if let Some(own) = &turn.server {
-            start["modelProvider"] = json!(OWN);
-            start["config"]["model_providers"] = json!({OWN: provider(own, &self.models.open(own))});
-            if let Some(context) = own.context {
-                start["config"]["model_context_window"] = json!(context);
-            }
         }
         if let Some(model) = &turn.model {
             start["model"] = json!(model);
@@ -449,18 +454,19 @@ impl Codex {
         let (tx, mut messages) = mpsc::unbounded_channel();
         server.routes.lock().unwrap().threads.insert(thread.clone(), tx);
         let mut running = Running { server: server.clone(), thread: thread.clone(), turn: None };
-        let mut input = json!({"threadId": thread, "environments": places, "input": [{"type": "text", "text": turn.prompt}]});
+        let mut parts = vec![json!({"type": "text", "text": turn.prompt})];
+        let picture = |one: &Picture| json!({"type": "image", "url": format!("data:{};base64,{}", one.kind, one.data)});
+        parts.extend(turn.pictures.iter().map(picture));
+        let mut input = json!({"threadId": thread, "environments": places, "input": parts});
         if let Some(model) = &turn.model {
             input["model"] = json!(model);
         }
         let answer = server.request("turn/start", input).await?;
         running.turn = answer["turn"]["id"].as_str().map(Into::into);
 
-        let (mut usage, turn_server) = (Usage::default(), &turn.server);
+        let mut usage = Usage::default();
         while let Some(message) = messages.recv().await {
-            if let Some(event) = event(&message) {
-                send.send(event);
-            }
+            events(&message).into_iter().for_each(|event| send.send(event));
             let params = &message["params"];
             match message["method"].as_str().unwrap_or_default() {
                 "thread/tokenUsage/updated" => {
@@ -476,9 +482,7 @@ impl Codex {
                         let status = turn["status"].as_str().unwrap_or("failed");
                         bail!("{}", turn["error"]["message"].as_str().unwrap_or(status));
                     }
-                    if turn_server.is_none()
-                        && let Ok(answer) = server.request("account/rateLimits/read", Value::Null).await
-                    {
+                    if let Ok(answer) = server.request("account/rateLimits/read", Value::Null).await {
                         send.send(AgentEvent::Limits { limits: limits(&answer) });
                     }
                     send.send(AgentEvent::Done { usage });

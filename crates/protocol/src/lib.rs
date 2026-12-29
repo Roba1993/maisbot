@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -201,7 +201,10 @@ pub struct Turn {
     /// The agent's own chat id from an earlier turn.
     pub thread: Option<String>,
     pub prompt: String,
-    /// What the project's own files tell every agent.
+    /// What the user attached to the message.
+    #[serde(default)]
+    pub pictures: Vec<Picture>,
+    /// What the hub and the project's own files tell every agent.
     pub rules: Option<String>,
     /// Set if the hub offers further tools. Another value means that the list is another one.
     pub tools: Option<String>,
@@ -237,9 +240,25 @@ pub enum AgentEvent {
     Text {
         text: String,
     },
+    /// The next part of a text that is still being written. The whole one follows as `Text`.
+    Delta {
+        text: String,
+    },
+    /// See `Entry::Tool`.
     Tool {
+        id: String,
         name: String,
         detail: String,
+        more: String,
+    },
+    /// What the tool with this id answered.
+    Output {
+        id: String,
+        text: String,
+        failed: bool,
+    },
+    Note {
+        text: String,
     },
     Done {
         usage: Usage,

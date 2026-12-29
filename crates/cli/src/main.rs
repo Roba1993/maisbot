@@ -136,7 +136,9 @@ fn print(record: &Record) {
     match &record.entry {
         Entry::User { ai, text } => println!("[{}] to {}: {}\n", record.seq, plain(ai), plain(text)),
         Entry::Text { text } => println!("{}\n", plain(text)),
-        Entry::Tool { name, detail } => println!("  > {} {}", plain(name), plain(detail)),
+        Entry::Tool { name, detail, .. } => println!("  > {} {}", plain(name), plain(detail)),
+        Entry::Output { text, failed: true, .. } => println!("  ! {}", plain(text)),
+        Entry::Output { .. } => {}
         Entry::Waiting { reason } => println!("[waiting] {}", plain(reason)),
         Entry::Saved { number, files } => println!("[saved] state {number}, {files} files changed"),
         Entry::Ask { tool, detail, .. } => {

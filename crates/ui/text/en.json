@@ -321,7 +321,7 @@
   "the login was not finished": "The login was not finished",
   "the server has no OpenAI interface at this address": "The server has no OpenAI interface at this address",
   "the server is not reachable": "the server is not reachable",
-  "the server lacks the Responses interface, which Codex needs": "The server lacks the Responses interface, which Codex needs. A newer version may have it.",
+  "the server has no OpenAI interface for chats": "The server has no OpenAI interface for chats at this address.",
   "the server needs a login": "The server needs a login",
   "the server offers no login": "The server offers no login",
   "the server refuses the key": "the server refuses the key",

@@ -11,9 +11,11 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64 = "0.22"
 encoding_rs = "0.8"
 futures-util.workspace = true
 htmd = "0.8"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 rand.workspace = true
 reqwest.workspace = true
 maisbot-protocol.workspace = true

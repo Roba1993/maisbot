@@ -1,11 +1,13 @@
-//! Runs Claude Code and Codex for the hub. All their commands go to the session's VM.
+//! Runs Claude Code, Codex and Maisbot's own agent for the hub. All their commands go to the session's VM.
 mod check;
 mod claude;
 mod codex;
 mod exec;
 mod login;
-mod models;
 mod offers;
+mod own;
+mod picture;
+mod show;
 mod tools;
 mod web;
 
@@ -32,6 +34,8 @@ pub struct Settings {
     work: PathBuf,
     codex_home: PathBuf,
     claude_home: PathBuf,
+    /// Chats of the own agent.
+    own_home: PathBuf,
     claude: PathBuf,
     codex: PathBuf,
     /// Further variables for the agents, only for the check.
@@ -63,7 +67,11 @@ impl Events {
 const ONLY_CHAT: &str = "This is only a chat: there is no machine, so you have no files and cannot run commands. Answer in \
     the chat itself. If a task needs files or commands, say that the user can turn them on in the settings of the project.";
 
-/// What Claude Code and Codex say when they no longer have a chat.
+/// What every agent should know about the machine of the project.
+const MACHINE: &str = "Its command `browser` controls a browser there (run `browser help`); the user watches the same browser \
+    live. Use it to check web pages that you build.";
+
+/// What the agents say when they no longer have a chat.
 fn is_thread_lost(error: &str) -> bool {
     error.contains("No conversation found with session ID") || error.contains("no rollout found for thread")
 }
@@ -72,20 +80,11 @@ fn no_login(agent: Agent) -> String {
     format!("{agent:?} is not logged in; log in under Settings, AIs")
 }
 
-/// First line, at most 160 characters.
-fn short(text: &str) -> String {
-    let mut lines = text.lines();
-    let mut line: String = lines.next().unwrap_or_default().chars().take(160).collect();
-    if line.len() < text.trim_end().len() {
-        line.push('…');
-    }
-    line
-}
-
-async fn run(settings: Settings, codex: Arc<codex::Codex>, offers: Offers, turn: Turn, events: Events) {
+async fn run(settings: Settings, codex: Arc<codex::Codex>, own: Arc<own::Own>, offers: Offers, turn: Turn, events: Events) {
     let access = offers.open(&turn);
     let offered = access.as_ref().map(|access| (offers.address.as_str(), access.key.as_str()));
     let result = match turn.agent {
+        _ if turn.server.is_some() => own.turn(&turn, &offers, access.as_ref(), &events).await,
         Agent::Claude => claude::turn(&settings, &turn, offered, &events).await,
         Agent::Codex => codex.turn(&turn, offered, &events).await,
     };
@@ -94,7 +93,7 @@ async fn run(settings: Settings, codex: Arc<codex::Codex>, offers: Offers, turn:
     }
 }
 
-async fn serve(settings: &Settings, codex: &Arc<codex::Codex>, offers: &Offers) -> Result<()> {
+async fn serve(settings: &Settings, codex: &Arc<codex::Codex>, own: &Arc<own::Own>, offers: &Offers) -> Result<()> {
     let stream = UnixStream::connect(&settings.socket).await.context("the hub is not reachable")?;
     let (mut tx, mut rx) = Local::new(stream).split();
     tx.send(&LocalHello::Bridge { version: VERSION }).await?;
@@ -115,7 +114,8 @@ async fn serve(settings: &Settings, codex: &Arc<codex::Codex>, offers: &Offers) 
             message = rx.next::<ToBridge>() => match message?.context("the hub closed the connection")? {
                 ToBridge::Turn(turn) => {
                     let (id, events) = (turn.id, Events { turn: turn.id, to: to.clone() });
-                    running.insert(id, tasks.spawn(run(settings.clone(), codex.clone(), offers.clone(), *turn, events)));
+                    let run = run(settings.clone(), codex.clone(), own.clone(), offers.clone(), *turn, events);
+                    running.insert(id, tasks.spawn(run));
                     running.retain(|_, task| !task.is_finished());
                 }
                 ToBridge::Cancel { turn } => {
@@ -157,6 +157,7 @@ async fn main() -> Result<()> {
         work: home.join("work"),
         codex_home: home.join("codex"),
         claude_home: home.join("claude"),
+        own_home: home.join("own"),
         claude,
         codex,
         env: Vec::new(),
@@ -164,8 +165,9 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&settings.work)?;
     let codex = Arc::new(codex::Codex::new(settings.clone()).await?);
     let offers = Offers::new(&settings, Web::new(settings.clone(), codex.clone())?).await?;
+    let own = Arc::new(own::Own::new(&settings)?);
     loop {
-        if let Err(error) = serve(&settings, &codex, &offers).await {
+        if let Err(error) = serve(&settings, &codex, &own, &offers).await {
             tracing::warn!("{error:#}");
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

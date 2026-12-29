@@ -321,7 +321,7 @@
   "the login was not finished": "Die Anmeldung wurde nicht abgeschlossen",
   "the server has no OpenAI interface at this address": "Unter dieser Adresse hat der Server keine OpenAI-Schnittstelle",
   "the server is not reachable": "Der Server ist nicht erreichbar",
-  "the server lacks the Responses interface, which Codex needs": "Dem Server fehlt die Responses-Schnittstelle, die Codex braucht. Vielleicht hat sie eine neuere Version.",
+  "the server has no OpenAI interface for chats": "Der Server hat an dieser Adresse keine OpenAI-Schnittstelle für Chats.",
   "the server needs a login": "Der Server verlangt eine Anmeldung",
   "the server offers no login": "Der Server bietet keine Anmeldung an",
   "the server refuses the key": "Der Server lehnt den Schlüssel ab",
