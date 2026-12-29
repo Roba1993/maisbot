@@ -451,7 +451,7 @@ impl Hub {
     }
 
     /// The files as the next task would find them, or those after a certain task.
-    async fn planned_files(&self, project: &str, task: Option<i64>) -> Result<Option<(Place, Snapshot)>> {
+    pub async fn planned_files(&self, project: &str, task: Option<i64>) -> Result<Option<(Place, Snapshot)>> {
         let session = match task {
             Some(id) => Some(self.db.task(project, id)?.session.context("this task has not run yet")?),
             None => {

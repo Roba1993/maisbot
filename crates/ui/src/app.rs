@@ -40,6 +40,7 @@ use crate::{
     platform::{self, Connection, Event, Settings},
     publish::{Publish, Step},
     services::{self, ServicesView},
+    skills::SkillsView,
     speech::Speech,
     start::Start,
     switches::Whose,
@@ -68,6 +69,7 @@ enum View {
     Tasks,
     Automations,
     Sessions,
+    Skills,
     Changes,
     Files,
     Browser,
@@ -87,8 +89,13 @@ const TABS: [(View, &str); 7] = [
 ];
 
 /// The page of a project: its planner with what belongs to it.
-const PROJECT_TABS: [(View, &str); 4] =
-    [(View::Chat, "planner"), (View::Tasks, "task_list"), (View::Automations, "automations"), (View::Sessions, "sessions")];
+const PROJECT_TABS: [(View, &str); 5] = [
+    (View::Chat, "planner"),
+    (View::Tasks, "task_list"),
+    (View::Automations, "automations"),
+    (View::Sessions, "sessions"),
+    (View::Skills, "skills"),
+];
 
 /// How often the browser page looks for servers in the VM.
 const PORTS_PAUSE: Duration = Duration::from_secs(3);
@@ -143,6 +150,10 @@ pub enum Pending {
     /// A task was saved; the fields for it are empty again.
     Task,
     Automation,
+    Skills {
+        project: String,
+        path: Option<String>,
+    },
     Publish {
         session: String,
         step: Step,
@@ -185,6 +196,7 @@ pub struct Maisbot {
     pub services: ServicesView,
     pub tasks: TasksView,
     pub find: FindView,
+    pub skills: SkillsView,
     /// Sessions with something that the user has not looked at.
     pub unseen: HashSet<String>,
     /// Whether the side bar and the page of the project show archived sessions.
@@ -285,6 +297,7 @@ impl Maisbot {
             services: ServicesView::new(window, cx),
             tasks: TasksView::new(window, cx),
             find: FindView::new(window, cx),
+            skills: SkillsView::default(),
             unseen: HashSet::new(),
             archive_open: false,
             automations: AutomationsView::new(window, cx),
@@ -604,6 +617,7 @@ impl Maisbot {
                         Ok(_) => {}
                     }
                 }
+                (Some(Pending::Skills { project, path }), result) => self.skills_answer(&project, path, result),
                 (Some(Pending::Publish { session, step, call }), result) => {
                     self.publish_answer((session, step, *call), result, window, cx);
                 }
@@ -1188,6 +1202,9 @@ impl Maisbot {
             self.reopen_console();
             self.console.focus(window, cx);
         }
+        if tab == View::Skills {
+            self.ask_skills();
+        }
         // Without the pause until the next regular question.
         self.ask_load();
         self.ask_services();
@@ -1337,6 +1354,7 @@ impl Maisbot {
             View::Tasks => self.render_tasks(cx).into_any_element(),
             View::Automations => self.render_automations(cx).into_any_element(),
             View::Sessions => self.render_sessions(cx).into_any_element(),
+            View::Skills => self.render_skills(cx).into_any_element(),
             View::Changes => {
                 let view = match (&self.plan, &self.publish) {
                     (_, Some(publish)) => self.render_publish(publish, cx),

@@ -21,6 +21,7 @@ mod pictures;
 mod platform;
 mod publish;
 mod services;
+mod skills;
 mod speech;
 mod start;
 mod switches;

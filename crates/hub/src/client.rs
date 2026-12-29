@@ -108,6 +108,8 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::Apply { .. }
                                 | Call::Undo { .. }
                                 | Call::SaveGitLogin { .. }
+                                | Call::Skills { .. }
+                                | Call::Skill { .. }
                                 | Call::PreparePush { .. }
                                 | Call::Push { .. }
                                 | Call::TestConnector { .. }
@@ -275,6 +277,14 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::Apply { session, commit } => {
             let (plan, commit) = hub.apply(who, &session, commit).await?;
             Reply::Plan { plan, commit }
+        }
+        Call::Skills { project } => {
+            hub.may_project(who, &project, Role::Viewer)?;
+            Reply::Skills(hub.project_skills(&project).await?)
+        }
+        Call::Skill { project, path } => {
+            hub.may_project(who, &project, Role::Viewer)?;
+            Reply::File(hub.read_skill(&project, &path).await?)
         }
         Call::SetGit { project, address } => {
             hub.set_git(who, &project, &address)?;

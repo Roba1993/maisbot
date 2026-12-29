@@ -827,6 +827,15 @@ pub struct Overview {
     pub git: Vec<GitLogin>,
 }
 
+/// Instructions for certain work that a project brings along.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skill {
+    pub name: String,
+    /// When an AI should use it.
+    pub about: String,
+    pub path: String,
+}
+
 /// Who commits and pushes on a Git server.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitLogin {
@@ -999,6 +1008,15 @@ pub enum Call {
     Apply {
         session: String,
         commit: Option<String>,
+    },
+    /// The skills in the files of the project.
+    Skills {
+        project: String,
+    },
+    /// The text of one of them. Answered with `File`.
+    Skill {
+        project: String,
+        path: String,
     },
     /// The address of the project's repository on a Git server. Empty for none.
     SetGit {
@@ -1309,6 +1327,7 @@ pub enum Reply {
         commit: String,
     },
     Undone(FolderPlan),
+    Skills(Vec<Skill>),
     Publish(PublishPlan),
     Published(Published),
     Usage(Vec<UsageRow>),

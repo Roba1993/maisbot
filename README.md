@@ -167,8 +167,9 @@ the last 10 minutes. The Performance tab of a session shows the same for its own
 You can change the AI or the model in the middle of a session. With your next message the other AI gets what it missed:
 messages, answers and which tools were used, at most about 10,000 tokens of the newest. This also goes to its provider.
 
-Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Hooks, skills and MCP servers from a project never
-run on the server.
+Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Every AI can use the skills in `.agents/skills` and
+`.claude/skills`: it knows their names and descriptions and reads the rest when it needs it. The Skills tab of a project
+shows them. Hooks and MCP servers from a project never run on the server.
 
 The agent for your own models is part of Maisbot. It tells a model only a few lines and gives it four tools, for commands
 and for reading, writing and changing files, because small models have little room. If a chat grows too long, it shortens

@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     Draft, Grant, Hub, command, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link,
-    tasks,
+    skills, tasks,
 };
 
 /// Tells an agent without a VM what it is there for.
@@ -210,7 +210,10 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     } else {
         tasks::task_rules(hub, &turn.session)?
     };
-    let notes: Vec<_> = own.into_iter().chain(hint).chain(rules(hub, turn, agent).await?).collect();
+    // Without them the agent can still work.
+    let skills = if machine || planner { hub.skills_of(&turn.session).await.unwrap_or_default() } else { Vec::new() };
+    let rules = rules(hub, turn, agent).await?;
+    let notes: Vec<_> = own.into_iter().chain(hint).chain(rules).chain(skills::hint(&skills)).collect();
     let message = Turn {
         id: turn.id,
         session: turn.session.clone(),

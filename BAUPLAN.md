@@ -73,7 +73,7 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen o
 
 - **Codex:** ein dauerhafter `codex app-server` für alle Sessions. Der Hub meldet jede VM mit `environment/add` an, Chats laufen über `thread/start` und `thread/resume`. In der VM läuft `codex exec-server`. Der lokale Ausführungsort bleibt abgeschaltet.
 - **Claude Code:** ein Prozess je aktiver Session, eigene Werkzeuge aus. Ersatz sind die MCP-Werkzeuge der Brücke: Befehl ausführen, Lesen, Schreiben, Ändern, dazu neu Suchen und Hintergrundbefehle. Fortsetzen über `--resume`.
-- **Projektregeln:** Codex liest `AGENTS.md` aus der VM, soweit Meilenstein 6 das bestätigt. Bei Claude liest Maisbot `CLAUDE.md` aus der VM und gibt sie als Text mit. Hooks, Skills und MCP-Server aus dem Repo werden in Version 1 **nicht** ausgeführt, weil sie sonst neben deinen Logins laufen würden.
+- **Projektregeln:** Codex liest `AGENTS.md` aus der VM, soweit Meilenstein 6 das bestätigt. Bei Claude liest Maisbot `CLAUDE.md` aus der VM und gibt sie als Text mit. Hooks und MCP-Server aus dem Repo werden in Version 1 **nicht** ausgeführt, weil sie sonst neben deinen Logins laufen würden.
 
 ## 4. Daten
 
@@ -413,3 +413,14 @@ und mit dem Passkey noch nicht ausprobiert.
 - **Pull Requests** gehen mit GitHub, Gitea und Forgejo. Bei anderen Servern zeigt Maisbot den Link, den der Server nennt.
 - Bei Projekten aus einem Ordner schlägt Maisbot die Adresse aus dessen Git-Einstellungen vor.
 - Noch nicht dabei: ein Projekt direkt aus einer Git-Adresse, Holen neuer Commits vom Server, Git LFS und SSH-Schlüssel.
+
+## 24. Skills
+
+**Stand 2026-12-29:** umgesetzt.
+
+- Skills liegen im Projekt unter `.agents/skills` oder `.claude/skills`, je Ordner eine `SKILL.md`. Gibt es einen Namen doppelt,
+  gilt der aus `.agents`.
+- Der Hub liest sie aus den gespeicherten Dateien und sagt jeder KI nur Name, Beschreibung und Pfad (höchstens 40 Skills mit je
+  300 Zeichen). Den Rest liest sie selbst in der VM. Das kostet wenig Kontext und geht mit lokalen KIs genauso.
+- Skripte eines Skills laufen nur in der VM, nie auf dem Server.
+- Auch der Planer kennt sie und kann sie in Aufgaben nennen. Die Seite des Projekts zeigt sie im Reiter „Skills".

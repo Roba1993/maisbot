@@ -22,6 +22,7 @@ mod plugins;
 mod preview;
 mod runner_link;
 mod services;
+mod skills;
 mod tasks;
 mod turns;
 mod voice;
