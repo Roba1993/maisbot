@@ -1072,7 +1072,17 @@ impl Robos {
                 .px_4()
                 .py_1()
                 .gap_2()
-                .child(div().flex_1().min_w_0().text_color(cx.theme().danger).child(error))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(cx.theme().danger)
+                        // The report of a compiler points at characters.
+                        .when(error.contains('\n'), |text| {
+                            text.text_sm().font_family(cx.theme().mono_font_family.clone()).max_h(px(200.)).overflow_hidden()
+                        })
+                        .child(error),
+                )
                 .child(close.on_click(cx.listener(|this, _, _, cx| {
                     this.error = None;
                     cx.notify();

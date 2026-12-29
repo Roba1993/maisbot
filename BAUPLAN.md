@@ -16,7 +16,7 @@ Du öffnest robos als App oder im Browser, legst aus einem Ordner ein Projekt an
 3. Nach einem Neustart von Hub, Gerät oder VM geht keine abgeschlossene Antwort und keine Änderung daraus verloren.
 4. Dein Ordner ändert sich nur, wenn du auf Übernehmen klickst.
 
-**Nicht in Version 1:** lokale KIs, Chats ohne Projekt, Linux- und Windows-Runner, Push zu GitHub, Haupt-KI, Start aus Git-Issues, Tasks, Plugins, Handy-App.
+**Nicht in Version 1:** lokale KIs, Chats ohne Projekt, Linux- und Windows-Runner, Push zu GitHub, Tasks, Handy-App. MCP und Plugins kamen am 29.12.2026 auf Wunsch dazu, siehe Abschnitt 13. Damit gehen auch eine einfache Haupt-KI und der Start aus Git-Issues.
 
 ## 2. Aufbau
 
@@ -265,3 +265,14 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 **Noch offen:**
 
 1. **Skalierung über einen Server hinaus:** Version 1 hat einen Hub mit SQLite, beliebig viele Geräte und einen Benutzer. Teilen zwischen Benutzern und der Abgleich zwischen Hubs sind vorbereitet, aber noch nicht im Einzelnen entworfen.
+
+## 13. Werkzeuge: MCP und Plugins
+
+**Stand 2026-12-29:** umgesetzt und mit beiden KIs geprüft.
+
+- Der Hub ist die Mitte: Er spricht mit MCP-Servern, führt Plugins aus und bietet beides beiden KIs an. Diese kennen weder Adressen noch Schlüssel.
+- MCP-Server mit Befehl starten in der VM der Session, nicht auf dem Server. Damit bleibt fremder Code dort, wo er hingehört.
+- Vor Werkzeugen, die etwas ändern, fragt die KI im Chat: erlauben, für diese Session erlauben, ablehnen. Ob ein Werkzeug nur liest, sagt sein Server selbst. Wer dem nicht traut, stellt „Immer fragen“ ein.
+- Plugins sind ExS-Skripte in einer WebAssembly-Umgebung, mit Grenzen für Zeit, Speicher und erreichbare Adressen. Sie bieten Werkzeuge an, reagieren auf das Ende einer Aufgabe oder laufen regelmäßig.
+- robos ist selbst ein MCP-Server, für die eigenen KIs und mit einem eigenen Schlüssel für andere Programme.
+- Offen: Anmeldung an MCP-Servern über den Browser (OAuth), Plugins mit eigener Oberfläche, eine Sammlung fertiger Plugins.

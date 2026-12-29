@@ -60,7 +60,7 @@ docker compose exec robos robos-login claude
 docker compose exec robos robos-login codex
 ```
 
-The volume `data` holds the history and the logins of the agents. Treat copies of it as secret.
+The volume `data` holds the history, the logins of the agents and the keys of tools. Treat copies of it as secret.
 
 | Variable of the container | Meaning | Default |
 |---|---|---|
@@ -70,7 +70,7 @@ The volume `data` holds the history and the logins of the agents. Treat copies o
 | `ROBOS_MAX_AGENTS` | Agents that may work at the same time; more tasks wait | 8 |
 | `ROBOS_PREVIEW_PORT` | Port under which browsers reach 8471, for previews of web pages in the VMs | 8471 |
 
-A backup contains history, files, passkeys and connected devices, but not the logins of the agents. It can run at any time:
+A backup contains history, files, passkeys, connected devices, plugins and the keys of tools, but not the logins of the agents. It can run at any time:
 
 ```bash
 docker compose exec -T robos robos-backup > robos.tar
@@ -130,6 +130,58 @@ next message restores the files in a new one. Files that `.gitignore` excludes a
 
 Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Hooks, skills and MCP servers from a project never
 run on the server.
+
+## More tools for the agents
+
+Under Tools in the interface you give agents tools beyond their VM. The hub calls them itself, so agents never
+see addresses or keys. Before a tool that changes something runs, the agent asks you in the chat; you can
+change that for each source. Both agents can use all of them:
+
+- **MCP server with an address.** It gets the key as `Authorization: Bearer`, or as another header if you write
+  `Name: value`. Servers that only allow a login in the browser (OAuth) do not work yet.
+- **MCP server as a command** such as `npx -y some-server`. It runs in the VM of the session, never on the
+  server. It gets the key as an environment variable, written as `NAME=value`. Programs in the VM can read it.
+- **robos itself.** The agent creates projects and sessions, gives tasks to other agents and reads their answers.
+- **Plugins**, see below.
+
+### Plugins
+
+A plugin is a script in [ExS](https://crates.io/crates/exs). It runs in a WebAssembly sandbox on the server with
+limits for time and memory. It offers tools, reacts when a task ends, or runs regularly:
+
+```exs
+fn main() -> Object {
+    ret {
+        tools: [{ name: "weather", description: "Weather of a city", input: { city: "string: Name" }, reads: true }],
+        hosts: ["wttr.in"],  // the only hosts that it reaches
+        // done: true,       calls on_done(event) after every task
+        // every: 10,        calls on_time() every 10 minutes
+    };
+}
+
+fn weather(input: Object) -> Any | Error {
+    ret http::get("https://wttr.in/" + url::encode(input.city) + "?format=3")?.text();
+}
+```
+
+`event` has the fields `session`, `title`, `project`, `agent`, `task`, `state` (`done`, `failed`, `stopped` or
+`interrupted`), `error` and `answer`. Besides `http`, `json`, `url` and `rand`, scripts can use:
+
+| Function | Effect |
+|---|---|
+| `robos::key()` | The key that you entered for the plugin |
+| `robos::load(name, otherwise)`, `robos::store(name, value)` | Values that stay, also after a restart |
+| `robos::run(command)` | Runs a command in the VM of the session; not in `on_time` |
+| `robos::call(tool, input)` | The hub's own tools, for example `create_session`; at most 30 changes per hour |
+| `robos::log(value)` | Writes to the log of the plugin, which the interface shows |
+
+Examples are in [plugins](plugins): a message when a task ends, and a session for every new GitHub issue.
+
+### robos as a tool for other programs
+
+Other programs can use the hub as an MCP server at `/mcp`. Create a key for each under Access and send it as
+`Authorization: Bearer`. It works in your name, but only for these tools: `overview`, `create_project`,
+`create_session`, `send_message`, `read_history`, `read_changes` and `stop`.
 
 ## Command line
 

@@ -169,7 +169,7 @@
   "without_history": "kein Git-Repository",
   "write_folder": "In den Ordner schreiben",
   "connectors": "Werkzeuge",
-  "connectors_hint": "Weitere Werkzeuge für die KIs aus MCP-Servern. Der Hub verbindet sich selbst; Adressen und Schlüssel bekommen die KIs nicht zu sehen.",
+  "connectors_hint": "Weitere Werkzeuge für die KIs, aus MCP-Servern oder eigenen Plugins. Der Hub ruft sie selbst auf; Adressen und Schlüssel bekommen die KIs nicht zu sehen.",
   "add_mcp": "MCP-Server hinzufügen",
   "add_mcp_vm": "MCP-Server in der VM starten",
   "all_projects": "Alle Projekte",
@@ -217,5 +217,12 @@
   "key_once": "Kopiere ihn jetzt, er wird nicht noch einmal gezeigt.",
   "new_key": "Schlüssel erstellen",
   "program_name": "Name des Programms",
-  "event_key_new": "Schlüssel erstellt"
+  "event_key_new": "Schlüssel erstellt",
+  "add_plugin": "Plugin hinzufügen",
+  "source": "Quelltext",
+  "source_hint": "Ein Skript in ExS. Es läuft abgeschottet auf dem Hub und erreicht nur, was es unter „hosts“ nennt. main beschreibt die Werkzeuge.",
+  "key_hint_plugin": "Das Skript liest ihn mit robos::key(). Er bleibt auf dem Hub.",
+  "log": "Protokoll",
+  "log_empty": "Noch nichts passiert.",
+  "reload": "Neu laden"
 }

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use robos_protocol::{Agent, AgentEvent, Entry, ToBridge, Turn};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{Grant, Hub, connectors::Toolbox, db::TurnRow, random_code, runner_link::Link};
+use crate::{Grant, Hub, connectors::Toolbox, db::TurnRow, plugins, random_code, runner_link::Link};
 
 /// A cancelled command gets 2 s to end; only then the files are final.
 const COMMANDS_END: Duration = Duration::from_secs(3);
@@ -54,6 +54,7 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
         save(&hub, &link, &turn.session, Some(turn.id)).await;
     }
     hub.state.lock().unwrap().working.remove(&turn.session);
+    plugins::task_ended(&hub, &turn, &end);
     if let Err(error) = start(&hub, &turn.session) {
         tracing::error!(session = turn.session, "could not start the next turn: {error:#}");
     }
@@ -126,7 +127,7 @@ async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
     }
     let bridge = hub.bridge.subscribe().wait_for(Option::is_some).await?.clone().context("no agents")?;
 
-    let (toolbox, problems) = Toolbox::open(hub.db.connectors_for(&turn.session)?, &link, &turn.session).await;
+    let (toolbox, problems) = Toolbox::open(hub.db.connectors_for(&turn.session)?, &link, &turn.session, &hub.plugins).await;
     for text in problems {
         record(Entry::Note { text })?;
     }

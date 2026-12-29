@@ -26,7 +26,15 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{ApiError, Hub, auth::Caller, bad_request, check_name, db::new_id, own, runner_link::Link};
+use crate::{
+    ApiError, Hub,
+    auth::Caller,
+    bad_request, check_name,
+    db::new_id,
+    own,
+    plugins::{self, Plugin, Plugins},
+    runner_link::Link,
+};
 
 /// A server that starts in a VM may have to download itself first.
 const CONNECT: Duration = Duration::from_secs(60);
@@ -54,6 +62,7 @@ enum Source {
     Mcp(Client),
     /// The hub itself, in the name of the connector's owner.
     Hub(Caller),
+    Plugin(Stored, Arc<Plugin>),
 }
 
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -122,12 +131,13 @@ fn check(connector: &Connector, secret: Option<&str>) -> Result<(), ApiError> {
         },
         ConnectorTarget::Command(line) if line.trim().is_empty() => return Err(bad_request("the command is empty")),
         ConnectorTarget::Hub => None,
+        ConnectorTarget::Plugin(source) => Some(plugins::check(source)),
         ConnectorTarget::Command(_) => secret.map(|s| variable(s).map(drop)),
     };
     result.unwrap_or(Ok(())).map_err(|error| bad_request(&format!("{error:#}")))
 }
 
-fn cut(text: &str, limit: usize) -> String {
+pub fn cut(text: &str, limit: usize) -> String {
     let mut chars = text.chars();
     let mut short: String = chars.by_ref().take(limit).collect();
     let rest = chars.count();
@@ -197,6 +207,9 @@ fn reason(error: &anyhow::Error) -> String {
         "the server is not reachable".into()
     } else if ["401", "403", "Unauthorized", "Auth required", "Forbidden"].iter().any(|sign| text.contains(sign)) {
         "the server refuses the key".into()
+    } else if text.contains('\n') {
+        // The report of a compiler.
+        cut(&text, 3000)
     } else {
         cut(text.rsplit("Client error: ").next().unwrap_or(&text), 300)
     }
@@ -275,7 +288,7 @@ fn own_tool(tool: own::OwnTool) -> Tool {
     Tool::new(tool.name, tool.description, schema).with_annotations(ToolAnnotations::new().read_only(tool.reads))
 }
 
-async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>) -> Result<(Arc<Source>, Vec<Tool>)> {
+async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>, loaded: &Plugins) -> Result<(Arc<Source>, Vec<Tool>)> {
     let secret = stored.secret.as_deref();
     let open = async {
         let client = match (&stored.connector.target, vm) {
@@ -284,6 +297,15 @@ async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>) -> Result<(Arc
             (ConnectorTarget::Hub, _) => {
                 let who = Caller { key: String::new(), user: stored.user.clone(), kind: AccessKind::Mcp, device: None };
                 return Ok((Arc::new(Source::Hub(who)), own::tools().into_iter().map(own_tool).collect()));
+            }
+            (ConnectorTarget::Plugin(_), _) => {
+                let plugin = loaded.load(stored).await?;
+                let tools = plugin.manifest.tools.iter().map(|tool| {
+                    Tool::new(tool.name.clone(), tool.description.clone(), tool.schema())
+                        .with_annotations(ToolAnnotations::new().read_only(tool.reads))
+                });
+                let tools = tools.collect();
+                return Ok((Arc::new(Source::Plugin(stored.clone(), plugin)), tools));
             }
             (ConnectorTarget::Command(_), None) => bail!("this server starts in the VM of a session; send a message there"),
         };
@@ -295,8 +317,8 @@ async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>) -> Result<(Arc
 
 impl Toolbox {
     /// Connects to all servers of the session. One that fails is only missing; the text says why.
-    pub async fn open(connectors: Vec<Stored>, link: &Arc<Link>, session: &str) -> (Self, Vec<String>) {
-        let results = join_all(connectors.iter().map(|stored| connect(stored, Some((link, session))))).await;
+    pub async fn open(connectors: Vec<Stored>, link: &Arc<Link>, session: &str, plugins: &Plugins) -> (Self, Vec<String>) {
+        let results = join_all(connectors.iter().map(|stored| connect(stored, Some((link, session)), plugins))).await;
         let (mut toolbox, mut problems, mut used) = (Self::default(), Vec::new(), HashSet::new());
         for (stored, result) in connectors.iter().zip(results) {
             let connector = &stored.connector;
@@ -377,6 +399,9 @@ impl Hub {
             }
             let client = match &*offer.source {
                 Source::Mcp(client) => client,
+                Source::Plugin(stored, plugin) => {
+                    return plugins::call_tool(self, stored, plugin, session, &offer.name, Value::Object(arguments)).await;
+                }
                 Source::Hub(who) => {
                     let arguments = Value::Object(arguments);
                     return match own::call(self, who, Some(session), &offer.name, &arguments).await {
@@ -446,7 +471,15 @@ impl Hub {
             Some(text) => Some(text.trim().to_owned()).filter(|text| !text.is_empty()),
             None => match old {
                 // Otherwise somebody could have the key sent to another place.
-                Some(old) if old.secret.is_some() && old.connector.target != new.target => {
+                // Whoever changes a plugin can read its key in any case.
+                Some(old)
+                    if old.secret.is_some()
+                        && old.connector.target != new.target
+                        && !matches!(
+                            (&old.connector.target, &new.target),
+                            (ConnectorTarget::Plugin(_), ConnectorTarget::Plugin(_))
+                        ) =>
+                {
                     return Err(bad_request("enter the key again, because the address has changed"));
                 }
                 old => old.and_then(|old| old.secret),
@@ -464,7 +497,7 @@ impl Hub {
 
     pub async fn test_connector(&self, who: &Caller, id: &str) -> Result<Vec<ToolInfo>, ApiError> {
         let stored = self.db.connector(&who.user, id)?.ok_or_else(|| bad_request("this connection no longer exists"))?;
-        let (_client, tools) = connect(&stored, None).await.map_err(|error| bad_request(&reason(&error)))?;
+        let (_client, tools) = connect(&stored, None, &self.plugins).await.map_err(|error| bad_request(&reason(&error)))?;
         let info = |tool: Tool| ToolInfo {
             asks: asks(stored.connector.ask, &tool),
             description: tool.description.map(|text| cut(&text, 200)).unwrap_or_default(),

@@ -9,6 +9,7 @@ mod files;
 mod folder;
 mod live;
 mod own;
+mod plugins;
 mod preview;
 mod runner_link;
 mod turns;
@@ -86,6 +87,7 @@ struct Hub {
     runners: watch::Sender<HashMap<String, Arc<Link>>>,
     bridge: watch::Sender<Option<mpsc::UnboundedSender<ToBridge>>>,
     state: Mutex<HubState>,
+    plugins: plugins::Plugins,
 }
 
 #[derive(Default)]
@@ -164,6 +166,7 @@ impl Hub {
             runners,
             bridge,
             state: Default::default(),
+            plugins: Default::default(),
         }))
     }
 
@@ -825,6 +828,7 @@ async fn main() -> Result<()> {
     for session in waiting {
         turns::start(&hub, &session)?;
     }
+    tokio::spawn(plugins::clock(hub.clone(), Duration::from_secs(15)));
     let web = env::var_os("ROBOS_WEB").map(PathBuf::from);
     let previews = preview::app(hub.clone());
     let app = interface(app(hub), web.as_deref());

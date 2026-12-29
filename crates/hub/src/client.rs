@@ -275,8 +275,14 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::Connectors => Reply::Connectors(hub.db.connectors(&who.user)?),
         Call::SaveConnector { connector, secret } => Reply::Created(hub.save_connector(who, connector, secret)?),
         Call::DeleteConnector { id } => {
-            hub.db.delete_connector(&who.user, &id)?;
+            if hub.db.delete_connector(&who.user, &id)? {
+                hub.plugins.forget(&id);
+            }
             Reply::Nothing
+        }
+        Call::PluginLog { id } => {
+            hub.db.connector(&who.user, &id)?.ok_or_else(|| bad_request("this connection no longer exists"))?;
+            Reply::PluginLog(hub.plugins.lines(&id))
         }
         Call::TestConnector { id } => Reply::Tools(hub.test_connector(who, &id).await?),
         _ => return Err(bad_request("this needs an open connection")),

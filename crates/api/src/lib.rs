@@ -291,6 +291,8 @@ pub enum ConnectorTarget {
     Command(String),
     /// The hub's own tools: the agent manages projects and other sessions.
     Hub,
+    /// Source of a plugin in ExS.
+    Plugin(String),
 }
 
 /// When the user is asked before a tool of a connector runs.
@@ -326,6 +328,13 @@ pub struct ToolInfo {
     pub asks: bool,
 }
 
+/// What a plugin wrote or why it failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLine {
+    pub at: i64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Permission {
     Once,
@@ -349,7 +358,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 2;
+pub const API_VERSION: u32 = 3;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -437,6 +446,9 @@ pub enum Call {
         id: String,
     },
     RemovePasskey {
+        id: String,
+    },
+    PluginLog {
         id: String,
     },
     /// Creates a key for another program that uses the hub's tools.
@@ -625,6 +637,7 @@ pub enum Reply {
     Recovery(Vec<String>),
     /// Shown once; the hub does not keep it.
     Key(String),
+    PluginLog(Vec<LogLine>),
     Connectors(Vec<Connector>),
     Tools(Vec<ToolInfo>),
     /// Port of the hub and path that open the preview.

@@ -188,8 +188,18 @@ DROP TABLE keys;
 ALTER TABLE new_keys RENAME TO keys;
 ";
 
+/// What plugins keep for themselves, as JSON.
+const PLUGIN_VALUES: &str = "
+CREATE TABLE plugin_values (
+    connector TEXT NOT NULL REFERENCES connectors ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (connector, name)
+) STRICT;
+";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 2] = [CONNECTORS, MCP_KEYS];
+const UPDATES: [&str; 3] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES];
 
 pub struct Db {
     connection: Mutex<Connection>,
@@ -260,7 +270,7 @@ pub struct NewKey<'a> {
     pub device: Option<&'a str>,
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -853,7 +863,8 @@ impl Db {
         let info = serde_json::to_string(&new.connector)?;
         self.write(|tx| {
             tx.execute(
-                "INSERT OR REPLACE INTO connectors VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO connectors VALUES (?1, ?2, ?3, ?4, ?5)
+                    ON CONFLICT (id) DO UPDATE SET project = ?3, info = ?4, secret = ?5",
                 params![new.connector.id, new.user, new.connector.project, info, new.secret],
             )?;
             Ok(())
@@ -862,6 +873,53 @@ impl Db {
 
     pub fn delete_connector(&self, user: &str, id: &str) -> Result<bool> {
         self.write(|tx| Ok(tx.execute("DELETE FROM connectors WHERE id = ?1 AND user = ?2", [id, user])? == 1))
+    }
+
+    pub fn plugins(&self) -> Result<Vec<Stored>> {
+        self.read_connectors("WHERE info ->> 'enabled' AND info -> 'target' ->> 'plugin' IS NOT NULL", &[])
+    }
+
+    pub fn plugin_value(&self, connector: &str, name: &str) -> Result<Option<serde_json::Value>> {
+        self.read(|connection| {
+            let sql = "SELECT value FROM plugin_values WHERE connector = ?1 AND name = ?2";
+            let value: Option<String> = connection.query_row(sql, [connector, name], |row| row.get(0)).optional()?;
+            Ok(value.map(|value| serde_json::from_str(&value)).transpose()?)
+        })
+    }
+
+    pub fn set_plugin_value(&self, connector: &str, name: &str, value: Option<&str>, limit: i64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM plugin_values WHERE connector = ?1 AND name = ?2", [connector, name])?;
+            if let Some(value) = value {
+                let sql = "SELECT count(*) FROM plugin_values WHERE connector = ?1";
+                let count: i64 = tx.query_row(sql, [connector], |row| row.get(0))?;
+                anyhow::ensure!(count < limit, "a plugin may keep at most {limit} values");
+                tx.execute("INSERT INTO plugin_values VALUES (?1, ?2, ?3)", [connector, name, value])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Title of a session and name of its project.
+    pub fn names_of(&self, session: &str) -> Result<(String, String)> {
+        self.read(|connection| {
+            let sql = "SELECT s.title, p.name FROM sessions s JOIN projects p ON p.id = s.project WHERE s.id = ?1";
+            Ok(connection.query_row(sql, [session], |row| Ok((row.get(0)?, row.get(1)?)))?)
+        })
+    }
+
+    /// The last text that the agent wrote in a turn.
+    pub fn last_answer(&self, turn: i64) -> Result<Option<String>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare("SELECT entry FROM events WHERE turn = ?1 ORDER BY seq DESC")?;
+            let mut rows = statement.query([turn])?;
+            while let Some(row) = rows.next()? {
+                if let Entry::Text { text } = serde_json::from_str(&row.get::<_, String>(0)?)? {
+                    return Ok(Some(text));
+                }
+            }
+            Ok(None)
+        })
     }
 
     /// Whether a turn runs or waits.

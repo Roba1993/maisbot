@@ -3,13 +3,16 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::{Editor, EditorState, Input, InputState},
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{AskWhen, Call, Connector, ConnectorTarget, Reply, Role, ToolInfo};
+use robos_api::{AskWhen, Call, Connector, ConnectorTarget, LogLine, Reply, Role, ToolInfo};
 
-use crate::app::{Pending, Robos};
+use crate::{
+    access::ago,
+    app::{Pending, Robos},
+};
 
 const ASK: [(AskWhen, &str); 3] =
     [(AskWhen::Changes, "ask_changes"), (AskWhen::Always, "ask_always"), (AskWhen::Never, "ask_never")];
@@ -25,6 +28,9 @@ struct Edit {
     name: Entity<InputState>,
     target: Entity<InputState>,
     secret: Entity<InputState>,
+    /// Source of a plugin.
+    source: Option<Entity<EditorState>>,
+    log: Vec<LogLine>,
     /// What the server answered when it was tried.
     tools: Option<Vec<ToolInfo>>,
     busy: bool,
@@ -38,6 +44,7 @@ pub enum Wanted {
     Saved,
     Deleted,
     Tools(String),
+    Log(String),
 }
 
 impl Robos {
@@ -51,16 +58,36 @@ impl Robos {
     }
 
     fn edit_connector(&mut self, connector: Connector, window: &mut Window, cx: &mut Context<Self>) {
-        let mut input = |text: &str| cx.new(|cx| InputState::new(window, cx).default_value(text.to_owned()));
         let target = match &connector.target {
             ConnectorTarget::Http(target) | ConnectorTarget::Command(target) => target.as_str(),
-            ConnectorTarget::Hub => "",
+            ConnectorTarget::Hub | ConnectorTarget::Plugin(_) => "",
         };
+        let source = match &connector.target {
+            ConnectorTarget::Plugin(source) => Some(cx.new(|cx| {
+                // ExS looks enough like Rust for its colors.
+                EditorState::new(window, cx).language("rust").default_value(source.clone())
+            })),
+            _ => None,
+        };
+        let mut input = |text: &str| cx.new(|cx| InputState::new(window, cx).default_value(text.to_owned()));
         let (name, target, secret) = (input(&connector.name), input(target), input(""));
         secret.update(cx, |state, cx| state.set_masked(true, window, cx));
         self.error = None;
-        self.connectors.edit = Some(Edit { name, target, secret, connector, tools: None, busy: false, confirm: false });
+        self.connectors.edit =
+            Some(Edit { name, target, secret, source, log: Vec::new(), connector, tools: None, busy: false, confirm: false });
+        self.load_log();
         cx.notify();
+    }
+
+    /// Asks for the log of the open plugin.
+    fn load_log(&mut self) {
+        if let Some(edit) = &self.connectors.edit
+            && matches!(edit.connector.target, ConnectorTarget::Plugin(_))
+            && !edit.connector.id.is_empty()
+        {
+            let id = edit.connector.id.clone();
+            self.call(Call::PluginLog { id: id.clone() }, Pending::Connectors(Wanted::Log(id)));
+        }
     }
 
     fn change_connector(&mut self, change: impl FnOnce(&mut Connector), cx: &mut Context<Self>) {
@@ -79,6 +106,9 @@ impl Robos {
             ConnectorTarget::Http(_) => ConnectorTarget::Http(target),
             ConnectorTarget::Command(_) => ConnectorTarget::Command(target),
             ConnectorTarget::Hub => ConnectorTarget::Hub,
+            ConnectorTarget::Plugin(_) => ConnectorTarget::Plugin(
+                edit.source.as_ref().map(|source| source.read(cx).value().to_string()).unwrap_or_default(),
+            ),
         };
         let secret = Some(read(&edit.secret)).filter(|secret| !secret.is_empty());
         (edit.busy, edit.tools) = (true, None);
@@ -126,6 +156,12 @@ impl Robos {
                 if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
                     (edit.busy, edit.tools) = (false, Some(tools));
                 }
+                self.load_log();
+            }
+            (Wanted::Log(id), Ok(Reply::PluginLog(lines))) => {
+                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
+                    edit.log = lines;
+                }
             }
             (_, Err(error)) => {
                 if let Some(edit) = edit {
@@ -156,6 +192,7 @@ impl Robos {
                 ConnectorTarget::Http(_) => "MCP",
                 ConnectorTarget::Command(_) => "MCP · VM",
                 ConnectorTarget::Hub => "robos",
+                ConnectorTarget::Plugin(_) => "Plugin",
             };
             let state = if connector.enabled { String::new() } else { format!(" · {}", text("off")) };
             let edit = Button::new(("connector", ix)).small().label(text("edit"));
@@ -190,6 +227,7 @@ impl Robos {
         let buttons = [
             add("add_mcp", ConnectorTarget::Http(String::new()), cx),
             add("add_mcp_vm", ConnectorTarget::Command(String::new()), cx),
+            add("add_plugin", ConnectorTarget::Plugin(include_str!("../../../plugins/example.exs").into()), cx),
             add("add_hub", ConnectorTarget::Hub, cx),
         ];
         page.child(
@@ -219,13 +257,24 @@ impl Robos {
             (ConnectorTarget::Hub, _) => None,
             (_, true) => Some("key_kept"),
             (ConnectorTarget::Http(_), _) => Some("key_hint"),
+            (ConnectorTarget::Plugin(_), _) => Some("key_hint_plugin"),
             (ConnectorTarget::Command(_), _) => Some("key_hint_vm"),
         };
         match connector.target {
             ConnectorTarget::Http(_) => fields.push(field(&edit.target, "address", None)),
             ConnectorTarget::Command(_) => fields.push(field(&edit.target, "command", Some("command_hint"))),
             ConnectorTarget::Hub => fields.push(self.hint(text("hub_hint"), cx)),
+            ConnectorTarget::Plugin(_) => {}
         }
+        fields.extend(edit.source.as_ref().map(|source| {
+            let editor = Editor::new(source).aria_label(text("source")).w_full().h(px(420.));
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(text("source"))
+                .child(div().w_full().text_sm().font_family(cx.theme().mono_font_family.clone()).child(editor))
+                .child(self.hint(text("source_hint"), cx))
+        }));
         fields.extend(hint.map(|hint| field(&edit.secret, "key", Some(hint))));
         let choice = |id: (&'static str, usize), on: bool, label: SharedString| Button::new(id).small().selected(on).label(label);
         let mut scopes = vec![
@@ -286,16 +335,34 @@ impl Robos {
                         .child(self.hint(format!("{}{asks}", tool.description).into(), cx))
                 }))
         });
+        let log = (edit.source.is_some() && !connector.id.is_empty()).then(|| {
+            let reload = Button::new("log-reload").xsmall().label(text("reload"));
+            let reload = reload.on_click(cx.listener(|this, _, _, _| this.load_log()));
+            let lines = edit.log.iter().rev().map(|line| {
+                v_flex()
+                    .w_full()
+                    .child(self.hint(ago(line.at, self.language).into(), cx))
+                    .child(div().text_sm().font_family(cx.theme().mono_font_family.clone()).child(line.text.clone()))
+            });
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(h_flex().gap_2().child(text("log")).child(reload))
+                .when(edit.log.is_empty(), |log| log.child(self.hint(text("log_empty"), cx)))
+                .children(lines)
+        });
+        let width = if edit.source.is_some() { 960. } else { 640. };
         page.child(
             v_flex()
                 .w_full()
-                .max_w(px(640.))
+                .max_w(px(width))
                 .gap_4()
                 .children(fields)
                 .children(rows)
                 .child(h_flex().gap_2().child(save).child(back).child(div().flex_1()).children(delete))
                 .when(edit.busy, |page| page.child(self.hint(text("trying"), cx)))
-                .children(tools),
+                .children(tools)
+                .children(log),
         )
     }
 }

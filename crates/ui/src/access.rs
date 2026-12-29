@@ -314,7 +314,8 @@ impl Robos {
             let id = key.id.clone();
             let name = if key.name.is_empty() { kind(key.kind, language).to_string() } else { key.name.clone() };
             let seen = if key.current { text("this_one") } else { ago(key.seen, language) };
-            let detail = [kind(key.kind, language), key.address.as_str(), &seen];
+            let kind = kind(key.kind, language);
+            let detail = [&*kind, key.address.as_str(), &seen];
             let detail = detail.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
             let block =
                 Button::new(("block", ix)).small().ghost().label(text("block")).on_click(cx.listener(move |this, _, _, cx| {
@@ -401,7 +402,7 @@ fn kind(kind: AccessKind, language: Language) -> SharedString {
     })
 }
 
-fn ago(time: i64, language: Language) -> SharedString {
+pub fn ago(time: i64, language: Language) -> SharedString {
     let minutes = (platform::now() - time) / 60_000;
     language.get("ago").replace("{}", &length(minutes)).into()
 }
