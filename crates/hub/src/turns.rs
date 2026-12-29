@@ -112,7 +112,10 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         record(Entry::Waiting { reason })?;
     }
     // First the device, so a missing one does not take a place from others.
-    hub.device(&turn.session).await?;
+    let machine = hub.db.has_machine(&turn.session)?;
+    if machine {
+        hub.device(&turn.session).await?;
+    }
     let _place = match hub.places.clone().try_acquire_owned() {
         Ok(place) => place,
         Err(_) => {
@@ -120,15 +123,17 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
             hub.places.clone().acquire_owned().await?
         }
     };
-    let link = hub.machine(&turn.session, true).await?;
-    // Changes without a state yet, for example of a turn that was cut off, get their own state.
-    save(hub, &link, &turn.session, None).await;
+    let link = if machine { Some(hub.machine(&turn.session, true).await?) } else { None };
+    if let Some(link) = &link {
+        // Changes without a state yet, for example of a turn that was cut off, get their own state.
+        save(hub, link, &turn.session, None).await;
+    }
     if hub.bridge.borrow().is_none() {
         record(Entry::Waiting { reason: "the agents are starting".into() })?;
     }
     let bridge = hub.bridge.subscribe().wait_for(Option::is_some).await?.clone().context("no agents")?;
 
-    let (toolbox, problems) = Toolbox::open(hub, &link, &turn.session).await?;
+    let (toolbox, problems) = Toolbox::open(hub, link.as_ref(), &turn.session).await?;
     for text in problems {
         record(Entry::Note { text })?;
     }
@@ -147,6 +152,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         session: turn.session.clone(),
         token,
         agent,
+        machine,
         server,
         model: turn.model.clone(),
         thread: hub.db.thread(&turn.session, &turn.ai)?,
@@ -157,7 +163,12 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     if bridge.send(ToBridge::Turn(Box::new(message))).is_err() {
         return Ok(Entry::Interrupted);
     }
-    let follow = hub.follow_files(&link, &turn.session);
+    let follow = async {
+        match &link {
+            Some(link) => hub.follow_files(link, &turn.session).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::pin!(follow);
     loop {
         let event = tokio::select! {

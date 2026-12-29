@@ -366,9 +366,12 @@ async fn connect(hub: &Arc<Hub>, stored: &Stored, vm: Option<(&Arc<Link>, &str)>
 
 impl Toolbox {
     /// Connects to all servers of the session. One that fails is only missing; the text says why.
-    pub async fn open(hub: &Arc<Hub>, link: &Arc<Link>, session: &str) -> Result<(Self, Vec<String>)> {
-        let connectors = hub.db.connectors_for(session)?;
-        let results = join_all(connectors.iter().map(|stored| connect(hub, stored, Some((link, session))))).await;
+    pub async fn open(hub: &Arc<Hub>, link: Option<&Arc<Link>>, session: &str) -> Result<(Self, Vec<String>)> {
+        let mut connectors = hub.db.connectors_for(session)?;
+        // Without a VM there is no place for servers that start in it.
+        connectors.retain(|stored| link.is_some() || !matches!(stored.connector.target, ConnectorTarget::Command(_)));
+        let vm = link.map(|link| (link, session));
+        let results = join_all(connectors.iter().map(|stored| connect(hub, stored, vm))).await;
         let (mut toolbox, mut problems, mut used, mut size) = (Self::default(), Vec::new(), HashSet::new(), 0);
         for (stored, result) in connectors.iter().zip(results) {
             let connector = &stored.connector;
@@ -497,8 +500,8 @@ impl Hub {
     ) -> Result<Arc<Client>> {
         let mut client = client.lock().await;
         if client.is_transport_closed() {
-            let link = self.machine_now(session).await?;
-            let (source, _) = connect(self, stored, Some((&link, session))).await?;
+            let link = if self.db.has_machine(session)? { Some(self.machine_now(session).await?) } else { None };
+            let (source, _) = connect(self, stored, link.as_ref().map(|link| (link, session))).await?;
             if let Some(Source::Mcp(_, new)) = Arc::into_inner(source) {
                 *client = new.into_inner();
             }

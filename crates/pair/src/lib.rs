@@ -55,8 +55,14 @@ pub fn socket_url(hub: &str, path: &str) -> String {
     }
 }
 
-/// Asks the hub for a key. `show` gets the code that the user types into a browser that is logged in.
-pub fn pair(hub: &str, request: &PairRequest, show: impl Fn(&str)) -> Result<Login> {
+/// Tells the user in a terminal how to go on.
+pub fn show(code: &str, link: &str) {
+    println!("Open this page where you are logged in to robos and allow it there:\n\n  {link}\n");
+    println!("Or go to Settings, Access and enter the code {code}");
+}
+
+/// Asks the hub for a key. `show` gets the code and the page that takes it, for a browser that is logged in.
+pub fn pair(hub: &str, request: &PairRequest, show: impl Fn(&str, &str)) -> Result<Login> {
     let (mut socket, _) = tungstenite::connect(socket_url(hub, "/pair")).context("the hub does not answer")?;
     match socket.get_ref() {
         MaybeTlsStream::Plain(stream) => stream.set_read_timeout(Some(SILENCE))?,
@@ -73,7 +79,7 @@ pub fn pair(hub: &str, request: &PairRequest, show: impl Fn(&str)) -> Result<Log
             continue;
         };
         match serde_json::from_str(&text)? {
-            PairAnswer::Code(code) => show(&code),
+            PairAnswer::Code { code, link } => show(&code, &link),
             PairAnswer::Key(key) => {
                 socket.close(None).ok();
                 return Ok(Login { hub: hub.trim().trim_end_matches('/').into(), key });

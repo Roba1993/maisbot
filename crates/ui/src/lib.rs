@@ -11,6 +11,7 @@ mod files;
 mod folders;
 mod load;
 mod look;
+mod network;
 mod panels;
 mod platform;
 mod speech;

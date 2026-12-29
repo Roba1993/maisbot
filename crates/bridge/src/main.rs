@@ -57,6 +57,10 @@ impl Events {
     }
 }
 
+/// Tells an agent without a VM what it is there for.
+const ONLY_CHAT: &str = "This is only a chat: there is no machine, so you have no files and cannot run commands. Answer in \
+    the chat itself. If a task needs files or commands, say that the user can turn them on in the settings of the project.";
+
 /// What Claude Code and Codex say when they no longer have a chat.
 fn is_thread_lost(error: &str) -> bool {
     error.contains("No conversation found with session ID") || error.contains("no rollout found for thread")

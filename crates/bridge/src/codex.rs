@@ -30,7 +30,7 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::{Events, Settings, TOOL_TIMEOUT, exec, models::Models, short};
+use crate::{Events, ONLY_CHAT, Settings, TOOL_TIMEOUT, exec, models::Models, short};
 
 type Shared<T> = Arc<Mutex<T>>;
 
@@ -43,8 +43,8 @@ pub struct Codex {
     tokens: Shared<HashSet<String>>,
 }
 
-/// Version of the hub's tools, and the user's model server.
-type Setup = (Option<String>, Option<ModelServer>);
+/// Version of the hub's tools, the user's model server, and whether there is a VM.
+type Setup = (Option<String>, Option<ModelServer>, bool);
 
 struct Server {
     to: mpsc::UnboundedSender<Value>,
@@ -362,7 +362,7 @@ impl Codex {
         self.tokens.lock().unwrap().insert(turn.token.clone());
         let _grant = Grant(self.tokens.clone(), turn.token.clone());
         let mut server = self.server().await?;
-        let setup = (turn.tools.clone(), turn.server.clone());
+        let setup = (turn.tools.clone(), turn.server.clone(), turn.machine);
         let outdated = turn
             .thread
             .as_ref()
@@ -379,20 +379,21 @@ impl Codex {
             send.send(AgentEvent::Account { agent: turn.agent, account: Account::LoggedOut });
             bail!(crate::no_login(turn.agent));
         }
-        // A chat keeps using the connection it knows under an id, so every turn needs a new one.
-        let environment = format!("vm-{}", &turn.token[..16]);
-        let add = json!({"environmentId": environment, "execServerUrl": self.endpoint, "authBearerToken": turn.token});
-        server.request("environment/add", add).await?;
-
-        let places = json!([{"environmentId": environment, "cwd": REPO_DIR}]);
+        let mut places = json!([]);
+        if turn.machine {
+            // A chat keeps using the connection it knows under an id, so every turn needs a new one.
+            let environment = format!("vm-{}", &turn.token[..16]);
+            let add = json!({"environmentId": environment, "execServerUrl": self.endpoint, "authBearerToken": turn.token});
+            server.request("environment/add", add).await?;
+            places = json!([{"environmentId": environment, "cwd": REPO_DIR}]);
+        }
         // The VM is the sandbox, so Codex needs none of its own.
-        let mut hint = vec![
-            "The project machine has a command `browser` that controls a browser there (run `browser help`); the user \
-                    watches the same browser live. Use it to check web pages that you build.",
-        ];
+        let sandbox = if turn.machine { "danger-full-access" } else { "read-only" };
+        let machine = "The project machine has a command `browser` that controls a browser there (run `browser help`); the user \
+                    watches the same browser live. Use it to check web pages that you build.";
+        let mut hint = vec![if turn.machine { machine } else { ONLY_CHAT }];
         hint.extend(turn.rules.as_deref());
-        let mut start =
-            json!({"approvalPolicy": "never", "sandbox": "danger-full-access", "developerInstructions": hint.join("\n\n")});
+        let mut start = json!({"approvalPolicy": "never", "sandbox": sandbox, "developerInstructions": hint.join("\n\n")});
         if let Some((address, key)) = offered {
             // The hub asks the user itself.
             let hub = json!({"url": address, "http_headers": {"Authorization": format!("Bearer {key}")},

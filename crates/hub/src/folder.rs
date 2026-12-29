@@ -2,7 +2,8 @@
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
 use robos_protocol::{
-    Entry, FileState, FolderCall, FolderInfo, FolderList, FolderPlace, FolderPlan, FolderState, LastState, NewSession, Role,
+    Entry, FileState, FolderCall, FolderInfo, FolderList, FolderPlace, FolderPlan, FolderState, LastState, NewProject,
+    NewSession, Role,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -10,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::{
     ApiError, Hub,
     auth::Caller,
-    bad_request, check_name,
+    bad_request, check_name, check_network,
     db::{Snapshot, new_id},
     files::Place,
 };
@@ -45,16 +46,20 @@ impl Hub {
         self.folder(who, &place.device, FolderCall::Scan { path: place.path }, &[][..]).await
     }
 
-    pub async fn create_project(&self, who: &Caller, name: &str, folder: Option<&FolderPlace>) -> Result<String, ApiError> {
-        check_name(name)?;
-        let Some(folder) = folder else { return Ok(self.db.create_project(&who.user, name)?) };
+    pub async fn create_project(&self, who: &Caller, new: &NewProject) -> Result<String, ApiError> {
+        check_name(&new.name)?;
+        check_network(&new.network)?;
+        let Some(folder) = &new.folder else { return Ok(self.db.create_project(&who.user, new, None)?) };
+        if !new.machine {
+            return Err(bad_request("a project with a folder needs its files"));
+        }
         if !self.db.owns_device(&who.user, &folder.device)? {
             return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
         }
         // The project appears only after its files have arrived.
         let project = new_id();
         let state = self.read_folder(&project, folder, None).await?;
-        self.db.create_project_from(&who.user, &project, name, folder, &snapshot(&state))?;
+        self.db.create_project(&who.user, new, Some((&project, folder, &snapshot(&state))))?;
         Ok(project)
     }
 

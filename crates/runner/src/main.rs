@@ -19,7 +19,7 @@ use futures_util::{SinkExt, StreamExt};
 use load::{Meter, Rates};
 use robos_pair::{Login, pair, socket_url};
 use robos_protocol::{
-    AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, Internet, PairRequest, ToRunner, VERSION, VmError, decode,
+    AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, Network, PairRequest, ToRunner, VERSION, VmError, decode,
     encode,
 };
 use robos_vm::{Limits, Microsandbox, VmRuntime};
@@ -77,7 +77,7 @@ impl Drop for InUse {
 
 impl Runner {
     /// Returns whether the VM is new.
-    async fn ensure(&self, session: &str, internet: &Internet) -> Result<bool, VmError> {
+    async fn ensure(&self, session: &str, network: &Network) -> Result<bool, VmError> {
         let other = |error: anyhow::Error| VmError::Other(format!("{error:#}"));
         let _guard = self.changes.lock().await;
         let mut running = self.vms.running().await.map_err(other)?;
@@ -92,7 +92,7 @@ impl Runner {
             tracing::info!(session = idle, "stopping an unused VM to make room");
             self.vms.stop(&idle).await.map_err(other)?;
         }
-        let new = self.vms.ensure(session, internet).await.map_err(other)?;
+        let new = self.vms.ensure(session, network).await.map_err(other)?;
         self.usage.lock().unwrap().entry(session.into()).or_insert((Instant::now(), 0)).0 = Instant::now();
         Ok(new)
     }
@@ -326,10 +326,10 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device, lost_since:
                             }
                         });
                     }
-                    ToRunner::EnsureVm { request, session, internet } => {
+                    ToRunner::EnsureVm { request, session, network } => {
                         let (runner, to) = (runner.clone(), to.clone());
                         tokio::spawn(async move {
-                            let result = runner.ensure(&session, &internet).await;
+                            let result = runner.ensure(&session, &network).await;
                             to.send(FromRunner::VmReady { request, result }).await.ok();
                         });
                     }
@@ -430,9 +430,8 @@ async fn main() -> Result<()> {
         ["connect", hub] => {
             let device = Device::load(&data)?;
             let request = PairRequest { kind: AccessKind::Runner, name: device.name, device: Some(device.id) };
-            let show = |code: &str| println!("Open robos in your browser, choose \"Connect a device\" and enter: {code}");
             // Asking the hub blocks, but nothing else runs yet.
-            tokio::task::block_in_place(|| pair(hub, &request, show))?.save(&data.join("hub.json"))?;
+            tokio::task::block_in_place(|| pair(hub, &request, robos_pair::show))?.save(&data.join("hub.json"))?;
             println!("Connected. Start the runner with: robos-runner");
             return Ok(());
         }

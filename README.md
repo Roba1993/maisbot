@@ -96,7 +96,10 @@ docker compose run --rm -T robos sh -c 'mkdir -p /data/hub && tar -x -C /data/hu
 Needs [microsandbox](https://github.com/superradcompany/microsandbox) and Rust. So far tested on macOS
 with Apple silicon.
 
-Install the runner and connect it once. It shows a code; enter it in the browser under *Settings, Access*:
+Only projects with files need a device; *Only chat* works without one.
+
+Install the runner and connect it once. It shows a link; open it in a browser that is logged in to robos and confirm
+with your passkey. Or enter the code that it also shows under *Settings, Access*:
 
 ```bash
 cargo install --path crates/runner
@@ -133,13 +136,15 @@ stay out. Every session works on its own copy. Nothing changes in the folder unt
 a session back: you see the list first, your own changes in other places are kept, and with a conflict
 nothing is written. The last write can be taken back.
 
-A new session goes to the connected device with the fewest sessions and stays there. Its files are in its
+A new session goes to the device that you choose, otherwise to the connected one with the fewest sessions, and stays there. Its files are in its
 VM; the server copies changes shortly after they happen, also in the middle of a task. If a VM is lost, the
 next message restores the files in a new one. Files that `.gitignore` excludes are not copied.
 
-VMs reach the internet, but never the local network, the device or other VMs. In the settings of a project you can
-block the internet or allow only certain sites, for example `github.com *.githubusercontent.com registry.npmjs.org`.
-This applies to VMs that are created afterwards. The agent itself still reaches its model. A site that shares its
+VMs reach the internet, but not the local network of their device. For each project you can block the internet or
+allow only certain sites, for example `github.com *.githubusercontent.com registry.npmjs.org`, and you can allow the
+local network. The device itself and other VMs always stay blocked. Allow the local network only where you need it:
+texts from the internet could lead an agent to change something there. All of this applies to VMs that are created
+afterwards. The agent itself still reaches its model. A site that shares its
 servers with others can be used to get around such a list, so it lowers the risk but does not remove it.
 
 Under Load the interface shows what each device and each running VM uses: processor, memory, disk and network, with
@@ -148,7 +153,8 @@ the last 10 minutes. The bar at the bottom shows the VM of the open session.
 Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Hooks, skills and MCP servers from a project never
 run on the server.
 
-Claude Code and Codex run on the server, but only work in the VM. `robos-bridge check` proves this for the installed
+Claude Code and Codex run on the server, but only work in the VM, and in chats without a VM they reach no files and
+run no commands. `robos-bridge check` proves both for the installed
 versions without a login, and the build of the container stops if it fails. Run it whenever you change a version.
 
 ## Voice

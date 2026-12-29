@@ -43,11 +43,19 @@ pub fn tools() -> Vec<OwnTool> {
             &[],
             json!({}),
         ),
-        tool("create_project", false, "Creates an empty project.", &["name"], json!({"name": text("Name")})),
+        tool(
+            "create_project",
+            false,
+            "Creates an empty project.",
+            &["name"],
+            json!({"name": text("Name"), "only_chat": {"type": "boolean",
+                "description": "True if its sessions need no files, commands and VMs. They then work without a device."}}),
+        ),
         tool(
             "create_session",
             false,
-            "Creates a session in a project. It has its own VM with a copy of the project's files and its own chat.",
+            "Creates a session in a project. It has its own chat and, unless the project is only for chats, its own VM with a copy of \
+             the project's files.",
             &["project", "title"],
             json!({"project": text("Id of the project"), "title": text("Short title"), "device": text("Id of a device, only if a certain one is wanted")}),
         ),
@@ -197,7 +205,10 @@ pub async fn call(
             return Ok(serde_json::to_string(&all)?);
         }
         "create_project" if limit.is_some() => return inside(None).map(|()| String::new()),
-        "create_project" => ask(Call::CreateProject(NewProject { name: text(args, "name")?, folder: None })).await?,
+        "create_project" => {
+            let (name, machine) = (text(args, "name")?, args["only_chat"] != true);
+            ask(Call::CreateProject(NewProject { name, folder: None, network: Default::default(), machine })).await?
+        }
         "create_session" => {
             let (project, title) = (text(args, "project")?, text(args, "title")?);
             inside(Some(&project))?;

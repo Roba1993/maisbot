@@ -15,7 +15,7 @@ pub const WEB: bool = cfg!(target_family = "wasm");
 /// How far the app is with getting its key.
 #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "browsers log in with a passkey"))]
 pub enum Paired {
-    Code(String),
+    Code { code: String, link: String },
     Key(String),
     Failed(String),
 }
@@ -96,7 +96,9 @@ mod native {
         let (hub, name) = (hub.to_owned(), format!("robos, {}", gethostname::gethostname().to_string_lossy()));
         std::thread::spawn(move || {
             let request = PairRequest { kind: AccessKind::App, name, device: None };
-            let show = |code: &str| drop(send.unbounded_send(Paired::Code(code.into())));
+            let show = |code: &str, link: &str| {
+                drop(send.unbounded_send(Paired::Code { code: code.into(), link: link.into() }));
+            };
             let result = robos_pair::pair(&hub, &request, show);
             let result = result.map_or_else(|error| Paired::Failed(format!("{error:#}")), |login| Paired::Key(login.key));
             send.unbounded_send(result).ok();
@@ -117,7 +119,7 @@ mod native {
         let text = path().and_then(|path| fs::read_to_string(path).ok());
         let mut settings: Settings = text.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         if settings.hub.is_empty() {
-            settings.hub = "http://127.0.0.1:8470".into();
+            settings.hub = "http://localhost:8470".into();
         }
         if settings.language.is_empty() {
             settings.language = env::var("LANG").unwrap_or_default();

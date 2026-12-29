@@ -391,7 +391,7 @@ mod tests {
     async fn messages_go_to_the_chosen_ai() {
         let (_, hub) = start().await;
         let (who, _) = login(&hub, AccessKind::Browser, None);
-        let project = hub.db.create_project(&who.user, "p").unwrap();
+        let project = hub.db.create_project(&who.user, &robos_protocol::NewProject::named("p"), None).unwrap();
         let session = hub.db.create_session(&project, "s", None, None).unwrap();
         let ask = |ai: &str, model: Option<&str>| {
             hub.queue(&TurnRequest { session: session.clone(), ai: ai.into(), model: model.map(Into::into), prompt: "x".into() })

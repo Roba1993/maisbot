@@ -48,8 +48,8 @@ use axum::{
 use futures_util::{SinkExt, StreamExt, stream};
 use robos_protocol::{
     AccessKind, Account, Agent, AgentEvent, AiLogin, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec,
-    FromBridge, FromRunner, Limit, Local, LocalHello, NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo, ToBridge,
-    ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
+    FromBridge, FromRunner, Limit, Local, LocalHello, Network, NewProject, NewSession, ProjectInfo, Reply, Role, SessionInfo,
+    ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
 };
 use serde::Deserialize;
 use tokio::{
@@ -149,6 +149,13 @@ fn check_name(name: &str) -> Result<(), ApiError> {
     if ok { Ok(()) } else { Err(bad_request("a name has 1 to 100 characters")) }
 }
 
+fn check_network(network: &Network) -> Result<(), ApiError> {
+    if network.internet.is_valid() {
+        return Ok(());
+    }
+    Err(bad_request("write 1 to 50 names such as example.com or *.example.com, no numeric addresses"))
+}
+
 fn check_model(model: &str) -> Result<(), ApiError> {
     let ok = model.len() <= 200
         && model.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -183,6 +190,9 @@ impl Hub {
 
     /// Why the session cannot work right now, if its device is missing.
     fn missing_device(&self, session: &str) -> Result<Option<String>> {
+        if !self.db.has_machine(session)? {
+            return Ok(None);
+        }
         let runners = self.runners.borrow();
         Ok(match self.db.device_of(session)? {
             Some((id, name)) => (!runners.contains_key(&id)).then(|| format!("the device {name} is not connected")),
@@ -192,6 +202,9 @@ impl Hub {
 
     /// Waits for the session's device. A new session gets one of the connected devices.
     async fn device(&self, session: &str) -> Result<Arc<Link>> {
+        if !self.db.has_machine(session)? {
+            bail!("the sessions of this project are only chats, without files and VMs");
+        }
         let mut runners = self.runners.subscribe();
         loop {
             if let Some((id, _)) = self.db.device_of(session)? {
@@ -216,7 +229,7 @@ impl Hub {
             if *ready && !wake {
                 return Ok(link.clone());
             }
-            match link.ensure_vm(session, self.db.internet(session)?).await {
+            match link.ensure_vm(session, self.db.network(session)?).await {
                 Ok(None) => {
                     drop(ready);
                     if !std::mem::replace(&mut told, true) {
@@ -686,7 +699,7 @@ async fn create_project(
     Extension(who): Extension<Caller>,
     Json(request): Json<NewProject>,
 ) -> Result<Json<Created>, ApiError> {
-    Ok(Json(Created { id: hub.create_project(&who, &request.name, request.folder.as_ref()).await? }))
+    Ok(Json(Created { id: hub.create_project(&who, &request).await? }))
 }
 
 async fn sessions(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Result<Json<Vec<SessionInfo>>, ApiError> {
@@ -957,7 +970,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stopped_turn_ends_its_token_and_frees_the_session() {
         let (_, hub) = start().await;
-        let project = hub.db.create_project(&hub.db.first_user().unwrap(), "p").unwrap();
+        let project = hub.db.create_project(&hub.db.first_user().unwrap(), &NewProject::named("p"), None).unwrap();
         let id = hub.db.create_session(&project, "a", None, None).unwrap();
         let a = id.as_str();
         hub.db.queue_turn(a, ("claude", "Claude"), None, "x").unwrap();
@@ -990,7 +1003,7 @@ mod tests {
         assert!(matches!(serde_json::from_slice(&answer).unwrap(), ServerMessage::Refused(_)));
 
         let mut socket = connect(login(&hub, AccessKind::App, None).1).await;
-        let project = hub.db.create_project(&hub.db.first_user().unwrap(), "p").unwrap();
+        let project = hub.db.create_project(&hub.db.first_user().unwrap(), &NewProject::named("p"), None).unwrap();
         let session = hub.db.create_session(&project, "s", None, None).unwrap();
         for (id, call) in [
             Call::Follow { session: session.clone(), after: 0 },

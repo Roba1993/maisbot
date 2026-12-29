@@ -16,7 +16,7 @@ Du öffnest robos als App oder im Browser, legst aus einem Ordner ein Projekt an
 3. Nach einem Neustart von Hub, Gerät oder VM geht keine abgeschlossene Antwort und keine Änderung daraus verloren.
 4. Dein Ordner ändert sich nur, wenn du auf Übernehmen klickst.
 
-**Nicht in Version 1:** Chats ohne Projekt, Linux- und Windows-Runner, Push zu GitHub, Tasks, Handy-App. MCP, Plugins und eigene, auch lokale KIs kamen am 29.12.2026 auf Wunsch dazu, siehe Abschnitte 13 und 16. Damit gehen auch eine einfache Haupt-KI und der Start aus Git-Issues.
+**Nicht in Version 1:** Linux- und Windows-Runner, Push zu GitHub, Tasks, Handy-App. MCP, Plugins und eigene, auch lokale KIs kamen am 29.12.2026 auf Wunsch dazu, siehe Abschnitte 13 und 16. Damit gehen auch eine einfache Haupt-KI und der Start aus Git-Issues.
 
 ## 2. Aufbau
 
@@ -52,7 +52,7 @@ Du öffnest robos als App oder im Browser, legst aus einem Ordner ein Projekt an
 
 Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen offenen Port.
 
-**Mehrere Geräte:** An einem Server hängen beliebig viele Runner. Eine neue Session bekommt das verbundene Gerät mit den wenigsten Sessions oder das gewählte. Danach bleibt sie dort.
+**Mehrere Geräte:** An einem Server hängen beliebig viele Runner. Eine neue Session bekommt das verbundene Gerät mit den wenigsten Sessions oder das, das du beim Anlegen wählst. Danach bleibt sie dort. Projekte vom Typ „Nur Chat“ haben keine Dateien und keine VM und brauchen deshalb kein Gerät.
 
 **Mehrere Benutzer:** Projekte und Geräte gehören einem Benutzer. Rechte hängen an der Mitgliedschaft im Projekt und werden bei jeder Anfrage geprüft. Teilen von Projekten und Geräten baut später darauf auf.
 
@@ -118,7 +118,7 @@ robos committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar nic
 - **Vorschlag, Standardwerte:** 2 CPUs und 2 GB RAM je VM, höchstens 4 laufende VMs je Gerät, 8 gleichzeitige Agenten auf dem Hub. Alles einstellbar.
 - **Vorschlag:** Nach 15 Minuten Ruhe wird die VM angehalten und bei der nächsten Nachricht geweckt.
 - Verliert der Runner den Hub länger als 5 Minuten (**Vorschlag**), hält er seine VMs an.
-- **Internet:** in den VMs offen, pro Projekt abschaltbar oder auf bestimmte Adressen begrenzbar. Das lokale Netz, das Gerät selbst und andere VMs sind immer gesperrt. Folge: Bösartiger Code in einem Projekt könnte dessen Dateien ins Internet schicken. Deine Logins und Ordner erreicht er nicht. Bevor später fremde Git-Issues Läufe starten, wird der Zugang für diese Läufe wieder enger.
+- **Internet:** in den VMs offen, pro Projekt abschaltbar oder auf bestimmte Adressen begrenzbar. Das lokale Netz ist gesperrt und lässt sich pro Projekt freigeben. Das Gerät selbst und andere VMs sind immer gesperrt. Folge: Bösartiger Code in einem Projekt könnte dessen Dateien ins Internet schicken. Deine Logins und Ordner erreicht er nicht. Bevor später fremde Git-Issues Läufe starten, wird der Zugang für diese Läufe wieder enger.
 - **Browser:** Jede VM hat einen eigenen Browser. Die KI bedient ihn über Werkzeuge, du siehst ihn in der Oberfläche und kannst selbst klicken und tippen.
 - **Port-Vorschau:** Ein Webserver in der VM ist über den Hub erreichbar. Sein Inhalt gilt als fremd und läuft deshalb unter einem anderen Ursprung als die Oberfläche, ohne Zugriff auf deren Anmeldung.
 - microsandbox steckt hinter einer eigenen Schnittstelle und bleibt austauschbar.
@@ -205,7 +205,7 @@ Jeder Meilenstein endet mit etwas, das du selbst ausprobieren kannst. Die Reihen
 | **4b. Browser** | Browser je VM, Ansicht und Bedienung, Port-Vorschau | Die KI startet eine Webseite in der VM, prüft sie selbst, und du bedienst sie in der Oberfläche. |
 | **5. Ordner** | Einlesen, Übernehmen, Konflikte, Rückgängig | Eigene Änderungen im Ordner gehen in keinem Testfall verloren. |
 | **6. Alltag** | Grenzen, Warteschlange, Verbrauch, Fehlermeldungen, Sicherung, Autostart, Projektregeln | Du arbeitest eine Woche damit im lokalen Netz an einem echten Projekt. |
-| **7. Schutz** | Passkey, Kopplung, Reverse Proxy, Netzregeln, Sitzungsschlüssel | Tests belegen: Ohne Anmeldung ist nur die Anmeldeseite erreichbar. Ein Agent liest keine Logins. Eine VM erreicht weder das lokale Netz noch andere VMs. |
+| **7. Schutz** | Passkey, Kopplung, Reverse Proxy, Netzregeln, Sitzungsschlüssel | Tests belegen: Ohne Anmeldung ist nur die Anmeldeseite erreichbar. Ein Agent liest keine Logins. Eine VM erreicht weder andere VMs noch ohne Freigabe das lokale Netz. |
 
 Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein 7 fertig ist, läuft robos nur im lokalen Netz und mit einem einfachen Gerätecode als Übergangsschutz. Bis Meilenstein 6 nur mit Testprojekten.
 
@@ -233,7 +233,7 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 
 **Stand Meilenstein 7 (2026-12-29):** Der Schutz ist gebaut und mit einem simulierten Passkey getestet, aber noch nicht unter einer echten HTTPS-Adresse.
 - Anmeldung nur mit Passkey. Der erste entsteht mit dem Einmalcode aus dem Protokoll, weitere angemeldet oder mit einem Wiederherstellungscode.
-- Runner, App und Kommandozeile zeigen einen kurzen Code, den du im Browser unter „Zugang“ einträgst. Danach hat jedes Gerät seinen eigenen Schlüssel, der sich einzeln sperren lässt. Den gemeinsamen Gerätecode gibt es nicht mehr.
+- Runner, App und Kommandozeile zeigen einen Link, den du im Browser mit deinem Passkey bestätigst. Alternativ trägst du dort unter „Zugang“ den kurzen Code ein. Danach hat jedes Gerät seinen eigenen Schlüssel, der sich einzeln sperren lässt. Den gemeinsamen Gerätecode gibt es nicht mehr.
 - Geräte zulassen, Passkeys ändern und neue Wiederherstellungscodes brauchen den Passkey erneut. Fehlversuche werden gebremst, Anmeldungen protokolliert.
 - Der Schlüssel eines Runners öffnet nur die Verbindung des Runners, sonst nichts.
 - `robos-runner autostart` startet den Runner mit der Anmeldung am Gerät.

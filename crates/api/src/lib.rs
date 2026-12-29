@@ -225,7 +225,16 @@ pub enum Role {
     Owner,
 }
 
-/// Where the VMs of a project may connect to. Local networks are always out of reach.
+/// What the VMs of a project reach. The device's own loopback addresses are always out of reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Network {
+    pub internet: Internet,
+    /// Whether they also reach the private network of their device, and with it the device itself.
+    #[serde(default)]
+    pub local: bool,
+}
+
+/// Which sites on the internet.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Internet {
@@ -276,7 +285,9 @@ pub struct ProjectInfo {
     pub role: Role,
     pub folder: Option<FolderPlace>,
     /// For new VMs of the project.
-    pub internet: Internet,
+    pub network: Network,
+    /// Whether sessions have files and a VM. Without them they are only chats and need no device.
+    pub machine: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +321,22 @@ pub struct NewProject {
     pub name: String,
     #[serde(default)]
     pub folder: Option<FolderPlace>,
+    #[serde(default)]
+    pub network: Network,
+    /// See `ProjectInfo::machine`.
+    #[serde(default = "yes")]
+    pub machine: bool,
+}
+
+impl NewProject {
+    /// An empty project with the usual settings.
+    pub fn named(name: impl Into<String>) -> Self {
+        Self { name: name.into(), folder: None, network: Network::default(), machine: true }
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A folder on a device.
@@ -402,8 +429,11 @@ pub struct PairRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PairAnswer {
-    /// The user types this code into a browser that is logged in.
-    Code(String),
+    /// The user opens the link in a browser that is logged in, or types the code there.
+    Code {
+        code: String,
+        link: String,
+    },
     /// The key. Whoever has it can use the hub, so it is stored like a password.
     Key(String),
     Refused(String),
@@ -555,7 +585,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 8;
+pub const API_VERSION: u32 = 9;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -614,7 +644,8 @@ pub enum Call {
     ChangeProject {
         project: String,
         name: String,
-        internet: Internet,
+        network: Network,
+        machine: bool,
     },
     RenameSession {
         session: String,

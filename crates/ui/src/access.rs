@@ -3,8 +3,10 @@ use futures_util::StreamExt;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    clipboard::Clipboard,
     h_flex,
     input::{Input, InputState},
+    label::Label,
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
@@ -29,8 +31,8 @@ pub enum Step {
     Ask,
     /// The setup code or a recovery code, for a new passkey.
     Code { setup: bool },
-    /// The app waits until this code was typed into a browser.
-    Pairing(SharedString),
+    /// The app waits until somebody confirms it in a browser, with the link or the code.
+    Pairing { code: SharedString, link: SharedString },
     /// Shown only once, right after the first passkey.
     Recovery(Vec<String>),
 }
@@ -167,7 +169,10 @@ impl Robos {
             while let Some(step) = paired.next().await {
                 let going = this.update_in(cx, |this, window, cx| {
                     match step {
-                        Paired::Code(code) => this.access.step = Step::Pairing(code.into()),
+                        Paired::Code { code, link } => {
+                            cx.open_url(&link);
+                            this.access.step = Step::Pairing { code: code.into(), link: link.into() };
+                        }
                         Paired::Key(key) => {
                             this.settings.key = key;
                             this.connect(window, cx);
@@ -260,6 +265,7 @@ impl Robos {
         let text = |key| self.language.get(key);
         let link = proof.link.clone();
         let open = Button::new("proof-open").small().label(text("open_again")).on_click(move |_, _, cx| cx.open_url(&link));
+        let copy = Clipboard::new("proof-link").label(text("copy_link")).value(proof.link.clone()).small();
         let cancel = Button::new("proof-cancel").small().ghost().label(text("cancel"));
         let cancel = cancel.on_click(cx.listener(|this, _, _, cx| {
             this.drop_proof();
@@ -276,6 +282,7 @@ impl Robos {
             .child(div().font_weight(FontWeight::BOLD).child(proof.code.clone()))
             .child(div().flex_1())
             .child(open)
+            .child(copy)
             .child(cancel)
     }
 
@@ -316,9 +323,22 @@ impl Robos {
                 .child(
                     main("register", "create_passkey").on_click(cx.listener(|this, _, window, cx| this.submit_code(window, cx))),
                 ),
-            Step::Pairing(code) => form
-                .child(self.hint(text("pairing_hint"), cx))
-                .child(div().text_xl().font_weight(FontWeight::BOLD).child(code.clone())),
+            Step::Pairing { code, link } => {
+                let open = link.clone();
+                let open =
+                    Button::new("pairing-open").primary().label(text("open_again")).on_click(move |_, _, cx| cx.open_url(&open));
+                let copy = |id: &'static str, label, value: &SharedString| {
+                    Clipboard::new(id).label(text(label)).value(value.clone()).small()
+                };
+                form.child(self.hint(text("pairing_hint"), cx))
+                    .child(open)
+                    .child(Label::new(code.clone()).text_xl().font_weight(FontWeight::BOLD).selectable(true))
+                    .child(h_flex().gap_2().flex_wrap().child(copy("pairing-link", "copy_link", link)).child(copy(
+                        "pairing-code",
+                        "copy_code",
+                        code,
+                    )))
+            }
             Step::Recovery(codes) => form
                 .child(self.render_codes(codes, cx))
                 .child(main("recovery-kept", "codes_kept").on_click(cx.listener(|this, _, window, cx| this.connect(window, cx)))),
@@ -326,7 +346,7 @@ impl Robos {
         let switch = match &self.access.step {
             Step::Ask if WEB => Some(("use_code", Step::Code { setup: false })),
             Step::Code { setup: false } => Some(("back", Step::Ask)),
-            Step::Pairing(_) => Some(("cancel", Step::Ask)),
+            Step::Pairing { .. } => Some(("cancel", Step::Ask)),
             _ => None,
         };
         let switch = switch.map(|(label, step)| {
@@ -351,12 +371,7 @@ impl Robos {
             .items_start()
             .child(self.hint(self.language.get("codes_hint"), cx))
             .child(v_flex().font_family(cx.theme().mono_font_family.clone()).children(codes.iter().cloned()))
-            .child(
-                Button::new("copy-codes")
-                    .small()
-                    .label(self.language.get("copy"))
-                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(all.clone()))),
-            )
+            .child(Clipboard::new("copy-codes").small().label(self.language.get("copy")).value(all))
     }
 
     pub fn render_access(&self, page: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -475,7 +490,9 @@ impl Robos {
         let programs = programs.children(self.access.key.as_ref().map(|key| {
             v_flex()
                 .gap_1()
+                .items_start()
                 .child(Input::new(key).aria_label(text("key")).w(px(480.)).max_w_full())
+                .child(Clipboard::new("key-copy").small().label(text("copy")).value(key.read(cx).value()))
                 .child(self.hint(text("key_once"), cx))
         }));
         let create = Button::new("key-new").small().disabled(busy).label(text("new_key"));

@@ -1,27 +1,44 @@
 //! Projects from a folder of a device, and writing changes back into it.
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    clipboard::Clipboard,
     h_flex,
     input::{Input, InputState},
+    label::Label,
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{DeviceInfo, FileState, FolderInfo, FolderList, FolderPlace, FolderPlan};
+use robos_api::{DeviceInfo, FileState, FolderInfo, FolderList, FolderPlace, FolderPlan, Network, NewProject};
 
-use crate::{app::Robos, text::Language};
+use crate::{
+    app::Robos,
+    network::{Find, NetworkForm},
+    text::Language,
+};
 
 /// More names than this only make the list longer.
 const SHOWN: usize = 200;
 
-/// Choosing the folder for a new project.
+/// What the sessions of a new project start with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Files {
+    /// Neither files nor a VM.
+    Chat,
+    Empty,
+    Folder,
+}
+
+/// Everything about a new project.
 pub struct Picker {
+    pub name: Entity<InputState>,
+    pub files: Files,
+    pub network: NetworkForm,
     pub device: Option<String>,
     pub list: Option<FolderList>,
     /// The chosen folder with what it holds.
     pub chosen: Option<(String, FolderInfo)>,
     pub busy: bool,
-    pub name: Entity<InputState>,
 }
 
 /// What writing to the folder would do or did.
@@ -49,22 +66,99 @@ fn page() -> Stateful<Div> {
 }
 
 impl Picker {
-    pub fn new(window: &mut Window, cx: &mut Context<Robos>) -> Self {
+    pub fn new(files: Files, window: &mut Window, cx: &mut Context<Robos>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx));
-        Self { device: None, list: None, chosen: None, busy: false, name }
+        name.update(cx, |state, cx| state.focus(window, cx));
+        let network = NetworkForm::new(Network::default(), window, cx);
+        Self { name, files, network, device: None, list: None, chosen: None, busy: false }
     }
 
-    pub fn render(&self, devices: &[DeviceInfo], language: Language, cx: &mut Context<Robos>) -> AnyElement {
+    /// The project as it was described, or the text that says what is missing.
+    pub fn read(&self, cx: &App) -> Result<NewProject, &'static str> {
+        let name = self.name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return Err("a name has 1 to 100 characters");
+        }
+        let folder = match (self.files, &self.device, &self.chosen) {
+            (Files::Folder, Some(device), Some((path, _))) => Some(FolderPlace { device: device.clone(), path: path.clone() }),
+            (Files::Folder, ..) => return Err("choose_folder"),
+            _ => None,
+        };
+        if self.files == Files::Chat {
+            return Ok(NewProject { machine: false, ..NewProject::named(name) });
+        }
+        let network = self.network.read(cx).ok_or("internet_hosts_wrong")?;
+        Ok(NewProject { folder, network, ..NewProject::named(name) })
+    }
+
+    pub fn render(&self, devices: &[DeviceInfo], hub: &str, language: Language, cx: &mut Context<Robos>) -> AnyElement {
+        let text = |key| language.get(key);
+        let muted = cx.theme().muted_foreground;
+        let hint = |text: SharedString| div().w_full().text_sm().text_color(muted).child(text);
+        let section = |title| v_flex().w_full().gap_2().items_start().child(text(title));
+        let files = [(Files::Chat, "files_chat"), (Files::Empty, "files_empty"), (Files::Folder, "files_folder")];
+        let about = match self.files {
+            Files::Chat => "files_chat_hint",
+            Files::Empty => "files_empty_hint",
+            Files::Folder => "files_folder_hint",
+        };
+        let files = files.map(|(files, key)| {
+            let button = Button::new(key).small().selected(self.files == files).label(text(key));
+            button.on_click(cx.listener(move |this, _, _, cx| this.choose_files(files, cx)))
+        });
+        let online = devices.iter().any(|device| device.online);
+        let missing = self.files != Files::Chat && !online;
+        let missing = missing.then(|| {
+            let command = format!("robos-runner connect {hub}");
+            let copy = Clipboard::new("runner-copy").small().value(command.clone()).tooltip(text("copy"));
+            let line = Label::new(command).text_sm().font_family(cx.theme().mono_font_family.clone()).selectable(true);
+            v_flex()
+                .w_full()
+                .gap_1()
+                .items_start()
+                .child(hint(text("connect_runner")))
+                .child(h_flex().max_w_full().gap_1().child(line).child(copy))
+        });
+        let folder = (self.files == Files::Folder && online).then(|| self.render_folder(devices, language, cx));
+        let network = (self.files != Files::Chat).then(|| {
+            let find: Find = |this| this.picker.as_mut().map(|picker| &mut picker.network);
+            self.network.render(true, find, language, cx)
+        });
+        let label = if self.busy && self.files == Files::Folder { text("copying") } else { text("create_project") };
+        let create = Button::new("picker-create").small().primary().disabled(self.busy).label(label);
+        let create = create.on_click(cx.listener(|this, _, _, cx| this.create_project(cx)));
+        let cancel = Button::new("picker-close").small().ghost().label(text("cancel"));
+        let cancel = cancel.on_click(cx.listener(|this, _, _, cx| {
+            (this.picker, this.error) = (None, None);
+            cx.notify();
+        }));
+        let name = Input::new(&self.name).aria_label(text("project_name"));
+        let form = v_flex()
+            .w_full()
+            .max_w(px(640.))
+            .gap_5()
+            .items_start()
+            .child(div().text_lg().child(text("new_project")))
+            .child(section("name").child(div().w(px(320.)).max_w_full().child(name)))
+            .child(
+                section("files")
+                    .child(h_flex().gap_2().flex_wrap().children(files))
+                    .child(hint(text(about)))
+                    .children(missing)
+                    .children(folder),
+            )
+            .children(network)
+            .child(h_flex().gap_2().child(create).child(cancel));
+        page().child(form).into_any_element()
+    }
+
+    /// The chosen folder, or the way to it.
+    fn render_folder(&self, devices: &[DeviceInfo], language: Language, cx: &mut Context<Robos>) -> Div {
         let text = |key| language.get(key);
         let muted = cx.theme().muted_foreground;
         let hint = |text: SharedString| div().text_sm().text_color(muted).child(text);
-        let head = h_flex().w_full().gap_2().child(div().flex_1().text_lg().child(text("project_from_folder"))).child(
-            Button::new("picker-close").small().ghost().label(text("cancel")).on_click(cx.listener(|this, _, _, cx| {
-                this.picker = None;
-                cx.notify();
-            })),
-        );
-        let view = page().child(head);
+        let theme = cx.theme();
+        let view = v_flex().w_full().p_3().gap_2().items_start().border_1().border_color(theme.border).rounded_md();
         if let Some((path, info)) = &self.chosen {
             let names = |title: SharedString, names: &[String]| {
                 (!names.is_empty()).then(|| {
@@ -77,55 +171,41 @@ impl Picker {
                 })
             };
             let git = if info.git { text("with_history") } else { text("without_history") };
+            let other = Button::new("picker-back").small().ghost().disabled(self.busy).label(text("other_folder"));
+            let other = other.on_click(cx.listener(|this, _, _, cx| {
+                if let Some(picker) = &mut this.picker {
+                    picker.chosen = None;
+                }
+                cx.notify();
+            }));
             return view
-                .child(div().child(path.clone()))
+                .child(h_flex().w_full().gap_2().child(div().flex_1().min_w_0().child(path.clone())).child(other))
                 .child(hint(format!("{} {} · {} · {git}", info.files, text("files_count"), size(info.bytes)).into()))
                 .children(names(text("left_out_secrets"), &info.secrets))
                 .children(names(text("known_secrets"), &info.known_secrets))
-                .children(names(text("left_out_other"), &info.skipped))
-                .child(div().w(px(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("project_name"))))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("picker-create")
-                                .primary()
-                                .disabled(self.busy)
-                                .label(if self.busy { text("copying") } else { text("create_project") })
-                                .on_click(cx.listener(|this, _, _, cx| this.create_from_folder(cx))),
-                        )
-                        .child(Button::new("picker-back").ghost().label(text("back")).on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(picker) = &mut this.picker {
-                                picker.chosen = None;
-                            }
-                            cx.notify();
-                        }))),
-                )
-                .into_any_element();
+                .children(names(text("left_out_other"), &info.skipped));
         }
-        if devices.len() > 1 || self.device.is_none() {
-            let buttons = devices.iter().enumerate().map(|(ix, device)| {
-                let id = device.id.clone();
-                let label = if device.online { device.name.clone() } else { format!("{} ({})", device.name, text("offline")) };
-                let button = Button::new(("picker-device", ix)).small().label(label).disabled(!device.online);
-                button.on_click(cx.listener(move |this, _, _, cx| this.browse_folders(id.clone(), None, cx)))
-            });
-            let buttons: Vec<_> = buttons.collect();
-            let view = view.child(h_flex().flex_wrap().gap_2().children(buttons));
-            if self.device.is_none() {
-                return view.when(devices.is_empty(), |view| view.child(hint(text("no_device")))).into_any_element();
-            }
-            return self.render_list(view, language, cx);
+        let buttons = devices.iter().enumerate().map(|(ix, device)| {
+            let id = device.id.clone();
+            let label = if device.online { device.name.clone() } else { format!("{} ({})", device.name, text("offline")) };
+            let button = Button::new(("picker-device", ix)).small().label(label).disabled(!device.online);
+            let button = button.selected(self.device.as_ref() == Some(&device.id));
+            button.on_click(cx.listener(move |this, _, _, cx| this.browse_folders(id.clone(), None, cx)))
+        });
+        let buttons: Vec<_> = buttons.collect();
+        let view = view.child(h_flex().flex_wrap().gap_2().children(buttons));
+        if self.device.is_none() {
+            return view;
         }
         self.render_list(view, language, cx)
     }
 
-    fn render_list(&self, view: Stateful<Div>, language: Language, cx: &mut Context<Robos>) -> AnyElement {
+    fn render_list(&self, view: Div, language: Language, cx: &mut Context<Robos>) -> Div {
         let text = |key| language.get(key);
         let muted = cx.theme().muted_foreground;
         let hint = |text: SharedString| div().text_sm().text_color(muted).child(text);
         let (Some(list), Some(device)) = (&self.list, &self.device) else {
-            return view.child(hint(text("loading"))).into_any_element();
+            return view.child(hint(text("loading")));
         };
         let go = |button: Button, path: Option<String>, cx: &mut Context<Robos>| {
             let device = device.clone();
@@ -154,7 +234,7 @@ impl Picker {
                 )
             }
         };
-        view.child(v_flex().gap_1().items_start().children(rows)).into_any_element()
+        view.child(v_flex().gap_1().items_start().children(rows))
     }
 }
 

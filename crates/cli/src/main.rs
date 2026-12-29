@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use robos_pair::{Login, pair};
 use robos_protocol::{
     AccessKind, Call, DeviceLoad, Entry, ExecResult, ExecSpec, FolderPlace, FolderPlan, Internet, Load, NewProject, NewSession,
-    Overview, PairRequest, Permission, Record, Reply, TurnRequest, TurnStarted, preview_url,
+    Overview, PairRequest, Permission, ProjectInfo, Record, Reply, TurnRequest, TurnStarted, preview_url,
 };
 
 use crate::{
@@ -34,8 +34,11 @@ robos usage [days]                                tokens by project and AI, usua
 Projects
 robos projects                                    list them
 robos project new <name> [<device> <folder>]      create one, if wanted from a folder of a device
+robos project new <name> --chat                   create one without files and VMs, which needs no device
 robos project rename <project> <name>
 robos project internet <project> all|none|<names> where its new VMs may connect to, such as example.com
+robos project local <project> on|off              whether its new VMs reach the network of their device
+robos project files <project> on|off              whether its sessions have files and a VM, or are only chats
 robos project delete <project>                    with all its sessions
 robos folders <device> [folder]                   list folders that the device allows
 robos scan <device> <folder>                      show what a project from this folder would copy
@@ -282,36 +285,57 @@ fn sessions(hub: &Hub) -> Result<()> {
 fn projects(hub: &Hub) -> Result<()> {
     for project in hub.overview()?.projects {
         let folder = project.folder.map_or(String::new(), |folder| format!("folder {}", folder.path));
-        let internet = match &project.internet {
+        let internet = match &project.network.internet {
             Internet::All => "internet".into(),
             Internet::None => "no internet".into(),
             Internet::Only(hosts) => format!("only {}", hosts.join(" ")),
         };
         let role = format!("{:?}", project.role).to_lowercase();
-        println!("{}: {}\n  id {}", plain(&project.name), line([&role, &folder, &internet]), project.id);
+        let local = if project.network.local { "local network" } else { "" };
+        let parts = if project.machine { [&*role, &folder, &internet, local] } else { [&*role, "only chats", "", ""] };
+        println!("{}: {}\n  id {}", plain(&project.name), line(parts), project.id);
     }
     Ok(())
 }
 
 fn change_project(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
+    let save = |project: ProjectInfo| {
+        let ProjectInfo { id, name, network, machine, .. } = project;
+        hub.call(&Call::ChangeProject { project: id, name, network, machine })
+    };
+    let on = |word: &str| match word {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => bail!("write on or off"),
+    };
     match words {
-        ["new", name] => hub.create(&Call::CreateProject(NewProject { name: (*name).into(), folder: None }))?,
+        ["new", name, "--chat"] | ["new", "--chat", name] => {
+            hub.create(&Call::CreateProject(NewProject { machine: false, ..NewProject::named(*name) }))?;
+        }
+        ["new", name] => hub.create(&Call::CreateProject(NewProject::named(*name)))?,
         ["new", name, device, path] => {
             let folder = Some(FolderPlace { device: hub.device(device)?, path: (*path).into() });
-            hub.create(&Call::CreateProject(NewProject { name: (*name).into(), folder }))?;
+            hub.create(&Call::CreateProject(NewProject { folder, ..NewProject::named(*name) }))?;
         }
         ["rename", project, name] => {
-            let project = hub.project(project)?;
-            hub.call(&Call::ChangeProject { project: project.id, name: (*name).into(), internet: project.internet })?;
+            save(ProjectInfo { name: (*name).into(), ..hub.project(project)? })?;
         }
         ["internet", project, hosts @ ..] if !hosts.is_empty() => {
-            let project = hub.project(project)?;
-            let internet = match hosts {
+            let mut project = hub.project(project)?;
+            project.network.internet = match hosts {
                 ["all"] => Internet::All,
                 ["none"] => Internet::None,
                 hosts => Internet::only(&hosts.join(" ")),
             };
-            hub.call(&Call::ChangeProject { project: project.id, name: project.name, internet })?;
+            save(project)?;
+        }
+        ["local", project, word] => {
+            let mut project = hub.project(project)?;
+            project.network.local = on(word)?;
+            save(project)?;
+        }
+        ["files", project, word] => {
+            save(ProjectInfo { machine: on(word)?, ..hub.project(project)? })?;
         }
         ["delete", project] => {
             let project = hub.project(project)?;
@@ -380,8 +404,7 @@ fn main() -> Result<()> {
     if let ["login", hub] = words[..] {
         let name = format!("robos, {}", gethostname::gethostname().to_string_lossy());
         let request = PairRequest { kind: AccessKind::App, name, device: None };
-        let show = |code: &str| println!("Open robos in your browser, choose \"Connect a device\" and enter: {code}");
-        pair(hub, &request, show)?.save(&file)?;
+        pair(hub, &request, robos_pair::show)?.save(&file)?;
         println!("Connected");
         return Ok(());
     }

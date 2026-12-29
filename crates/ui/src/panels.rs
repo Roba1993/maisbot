@@ -7,9 +7,15 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Internet, Overview, Role, Usage, UsageRow};
+use robos_api::{Overview, ProjectInfo, Role, Usage, UsageRow};
 
-use crate::{app::Robos, look::LOOKS, platform, text::Language};
+use crate::{
+    app::Robos,
+    look::LOOKS,
+    network::{Find, NetworkForm},
+    platform,
+    text::Language,
+};
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 /// Days that the usage is added up for.
@@ -33,9 +39,9 @@ pub const TABS: [(Kind, &str); 4] =
 pub struct Panel {
     pub kind: Kind,
     pub name: Entity<InputState>,
-    pub internet: Internet,
-    /// The hosts for `Internet::Only`, as typed.
-    pub hosts: Entity<InputState>,
+    /// These two are only used for a project.
+    pub network: NetworkForm,
+    pub machine: bool,
     /// Deleting needs a second click.
     pub confirm: bool,
     pub busy: bool,
@@ -65,11 +71,12 @@ pub fn length(minutes: i64) -> String {
 }
 
 impl Panel {
-    pub fn new(kind: Kind, name: &str, internet: Internet, window: &mut Window, cx: &mut Context<Robos>) -> Self {
+    pub fn new(kind: Kind, name: &str, project: Option<&ProjectInfo>, window: &mut Window, cx: &mut Context<Robos>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
-        let hosts = if let Internet::Only(hosts) = &internet { hosts.join(" ") } else { String::new() };
-        let hosts = cx.new(|cx| InputState::new(window, cx).placeholder("github.com *.npmjs.org").default_value(hosts));
-        Self { kind, name, internet, hosts, confirm: false, busy: false, usage: Default::default() }
+        let network = project.map(|project| project.network.clone()).unwrap_or_default();
+        let network = NetworkForm::new(network, window, cx);
+        let machine = project.is_none_or(|project| project.machine);
+        Self { kind, name, network, machine, confirm: false, busy: false, usage: Default::default() }
     }
 
     /// The empty page with its title.
@@ -116,17 +123,25 @@ impl Panel {
                     return page.into_any_element();
                 };
                 let owner = project.role >= Role::Owner;
-                let only = matches!(self.internet, Internet::Only(_));
-                let internet = |id, to: Internet, key, cx: &mut Context<Robos>| {
-                    let same = std::mem::discriminant(&self.internet) == std::mem::discriminant(&to);
-                    let button = Button::new(id).small().selected(same).label(text(key)).disabled(!owner);
-                    button.on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(panel) = &mut this.panel {
-                            panel.internet = to.clone();
-                        }
-                        cx.notify();
-                    }))
-                };
+                // A project from a folder is nothing without its files.
+                let machine = project.folder.is_none().then(|| {
+                    let buttons = [("machine-on", "on", true), ("machine-off", "files_chat", false)].map(|(id, key, to)| {
+                        let button = Button::new(id).small().selected(self.machine == to).label(text(key)).disabled(!owner);
+                        button.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(panel) = &mut this.panel {
+                                panel.machine = to;
+                            }
+                            cx.notify();
+                        }))
+                    });
+                    let hint = div().w_full().text_sm().text_color(cx.theme().muted_foreground).child(text("machine_hint"));
+                    let title = v_flex().w_full().items_start().gap_1().child(text("machine"));
+                    title.child(h_flex().gap_2().children(buttons)).child(hint)
+                });
+                let network = self.machine.then(|| {
+                    let find: Find = |this| this.panel.as_mut().map(|panel| &mut panel.network);
+                    self.network.render(owner, find, language, cx)
+                });
                 let muted = cx.theme().muted_foreground;
                 page.child(div().w(px(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("project_name"))))
                     .children(
@@ -134,34 +149,20 @@ impl Panel {
                             div().text_sm().text_color(muted).child(format!("{}: {}", text("folder"), folder.path))
                         }),
                     )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .items_start()
-                            .gap_1()
-                            .child(text("internet"))
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(internet("internet-on", Internet::All, "internet_on", cx))
-                                    .child(internet("internet-only", Internet::Only(Vec::new()), "internet_only", cx))
-                                    .child(internet("internet-off", Internet::None, "internet_off", cx)),
-                            )
-                            .when(only, |list| {
-                                let input = Input::new(&self.hosts).disabled(!owner).aria_label(text("internet_hosts"));
-                                list.child(div().w(px(480.)).max_w_full().child(input))
-                                    .child(div().w_full().text_sm().text_color(muted).child(text("internet_hosts_hint")))
-                            })
-                            .child(div().w_full().text_sm().text_color(muted).child(text("internet_hint"))),
-                    )
+                    .children(machine)
+                    .children(network)
                     .when(owner, |page| {
                         page.child(self.save(language, cx)).child(self.delete("delete_project_hint", language, error, cx))
                     })
                     .into_any_element()
             }
-            Kind::Session(_) => page
+            Kind::Session(id) => page
                 .child(div().w(px(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("session_name"))))
+                .children(overview.sessions.iter().find(|session| session.id == *id).and_then(|session| {
+                    let device = session.device.as_ref()?;
+                    let muted = cx.theme().muted_foreground;
+                    Some(div().text_sm().text_color(muted).child(format!("{}: {device}", text("device"))))
+                }))
                 .child(self.save(language, cx))
                 .child(self.delete("delete_session_hint", language, error, cx))
                 .into_any_element(),

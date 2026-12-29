@@ -9,7 +9,7 @@ use tokio::{
     process::Command,
 };
 
-use crate::{Events, Settings, TOOL_TIMEOUT, short};
+use crate::{Events, ONLY_CHAT, Settings, TOOL_TIMEOUT, short};
 
 /// Claude's own message names a command of its terminal, which nobody sees here.
 fn is_no_login(text: &str) -> bool {
@@ -88,21 +88,23 @@ pub fn command(settings: &Settings) -> Command {
 }
 
 pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)>, send: &Events) -> Result<()> {
-    let mut mcp = json!({"mcpServers": {"vm": {
-        "command": std::env::current_exe()?, "args": ["tools"],
-        // Claude fills these in from its environment, so the token is not visible in the process list.
-        "env": {"ROBOS_SOCKET": "${ROBOS_SOCKET}", "ROBOS_EXEC_TOKEN": "${ROBOS_EXEC_TOKEN}"},
-    }}});
+    let mut mcp = json!({"mcpServers": {}});
+    if turn.machine {
+        mcp["mcpServers"]["vm"] = json!({"command": std::env::current_exe()?, "args": ["tools"],
+            // Claude fills these in from its environment, so the token is not visible in the process list.
+            "env": {"ROBOS_SOCKET": "${ROBOS_SOCKET}", "ROBOS_EXEC_TOKEN": "${ROBOS_EXEC_TOKEN}"}});
+    }
     if let Some((address, _)) = offered {
         mcp["mcpServers"]["hub"] =
             json!({"type": "http", "url": address, "headers": {"Authorization": "Bearer ${ROBOS_OFFERS_KEY}"}});
     }
-    let mut hint = vec![format!(
+    let machine = format!(
         "The project is in {REPO_DIR} on a separate machine. You reach it only through the mcp__vm tools; \
          their paths and commands refer to that machine. Its command `browser` controls a browser there (run `browser help`); the user watches the same browser live. \
          Use it to check web pages that you build. Folders of the project may hold their own CLAUDE.md or AGENTS.md with rules \
          for the files in them; read these before you change files there."
-    )];
+    );
+    let mut hint = vec![if turn.machine { machine } else { ONLY_CHAT.into() }];
     hint.extend(turn.rules.clone());
     let mut command = command(settings);
     command

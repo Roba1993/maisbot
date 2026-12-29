@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::{Result, bail};
 use robos_protocol::{
-    Access, AccessKind, CLAUDE, CODEX, Connector, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, PasskeyInfo, ProjectInfo,
-    Record, Role, SessionInfo, Usage, UsageRow,
+    Access, AccessKind, CLAUDE, CODEX, Connector, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, Network, NewProject,
+    PasskeyInfo, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow,
 };
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use tokio::sync::watch;
@@ -214,8 +214,14 @@ CREATE TABLE ais (
 ) STRICT;
 ";
 
+/// Whether VMs reach the local network of their device, and whether there are VMs at all.
+const MACHINES: &str = "
+ALTER TABLE projects ADD COLUMN local INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN machine INTEGER NOT NULL DEFAULT 1;
+";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 6] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS];
+const UPDATES: [&str; 7] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES];
 
 pub struct Db {
     connection: Mutex<Connection>,
@@ -308,6 +314,13 @@ fn add_project(tx: &Transaction, user: &str, id: &str, name: &str) -> Result<()>
         params![id, name, now()],
     )?;
     tx.execute("INSERT INTO members VALUES (?1, ?2, 'owner')", [id, user])?;
+    Ok(())
+}
+
+fn change_project(tx: &Transaction, project: &str, name: &str, network: &Network, machine: bool) -> Result<()> {
+    let hosts = if let Internet::Only(hosts) = &network.internet { Some(hosts.join("\n")) } else { None };
+    let sql = "UPDATE projects SET name = ?2, internet = ?3, hosts = ?4, local = ?5, machine = ?6 WHERE id = ?1";
+    tx.execute(sql, params![project, name, network.internet != Internet::None, hosts, network.local, machine])?;
     Ok(())
 }
 
@@ -681,10 +694,18 @@ impl Db {
         })
     }
 
-    pub fn create_project(&self, user: &str, name: &str) -> Result<String> {
+    /// `files`: an id for the project, the folder that it comes from and the files there.
+    pub fn create_project(&self, user: &str, new: &NewProject, files: Option<(&str, &FolderPlace, &Snapshot)>) -> Result<String> {
         self.write(|tx| {
-            let id = new_id();
-            add_project(tx, user, &id, name)?;
+            let id = files.map_or_else(new_id, |(id, ..)| id.into());
+            add_project(tx, user, &id, &new.name)?;
+            change_project(tx, &id, &new.name, &new.network, new.machine)?;
+            if let Some((_, folder, Snapshot { commit, head, branch, .. })) = files {
+                tx.execute(
+                    "INSERT INTO folders VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![id, folder.device, folder.path, now(), commit, head, branch],
+                )?;
+            }
             Ok(id)
         })
     }
@@ -693,7 +714,7 @@ impl Db {
     pub fn projects(&self, user: &str) -> Result<Vec<ProjectInfo>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts
+                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine
                  FROM projects p JOIN members m ON m.project = p.id LEFT JOIN folders f ON f.project = p.id
                  WHERE m.user = ?1 ORDER BY p.created, p.id",
             )?;
@@ -708,7 +729,8 @@ impl Db {
                     name: row.get(1)?,
                     role,
                     folder,
-                    internet: internet(row.get(5)?, row.get(6)?),
+                    network: Network { internet: internet(row.get(5)?, row.get(6)?), local: row.get(7)? },
+                    machine: row.get(8)?,
                 });
             }
             Ok(all)
@@ -748,18 +770,6 @@ impl Db {
                 set_live(tx, &id, files)?;
             }
             Ok(id)
-        })
-    }
-
-    pub fn create_project_from(&self, user: &str, id: &str, name: &str, folder: &FolderPlace, files: &Snapshot) -> Result<()> {
-        self.write(|tx| {
-            add_project(tx, user, id, name)?;
-            let Snapshot { commit, head, branch, .. } = files;
-            tx.execute(
-                "INSERT INTO folders VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, folder.device, folder.path, now(), commit, head, branch],
-            )?;
-            Ok(())
         })
     }
 
@@ -808,13 +818,8 @@ impl Db {
         })
     }
 
-    pub fn change_project(&self, project: &str, name: &str, internet: &Internet) -> Result<()> {
-        let hosts = if let Internet::Only(hosts) = internet { Some(hosts.join("\n")) } else { None };
-        self.write(|tx| {
-            let sql = "UPDATE projects SET name = ?2, internet = ?3, hosts = ?4 WHERE id = ?1";
-            tx.execute(sql, params![project, name, *internet != Internet::None, hosts])?;
-            Ok(())
-        })
+    pub fn change_project(&self, project: &str, name: &str, network: &Network, machine: bool) -> Result<()> {
+        self.write(|tx| change_project(tx, project, name, network, machine))
     }
 
     pub fn rename_session(&self, session: &str, title: &str) -> Result<()> {
@@ -1061,10 +1066,19 @@ impl Db {
     }
 
     /// What VMs of the session reach.
-    pub fn internet(&self, session: &str) -> Result<Internet> {
+    pub fn network(&self, session: &str) -> Result<Network> {
         self.read(|connection| {
-            let sql = "SELECT p.internet, p.hosts FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
-            Ok(connection.query_row(sql, [session], |row| Ok(internet(row.get(0)?, row.get(1)?)))?)
+            let sql = "SELECT p.internet, p.hosts, p.local FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
+            let read = |row: &rusqlite::Row| Ok(Network { internet: internet(row.get(0)?, row.get(1)?), local: row.get(2)? });
+            Ok(connection.query_row(sql, [session], read)?)
+        })
+    }
+
+    /// Whether the session has files and a VM.
+    pub fn has_machine(&self, session: &str) -> Result<bool> {
+        self.read(|connection| {
+            let sql = "SELECT p.machine FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
+            Ok(connection.query_row(sql, [session], |row| row.get(0))?)
         })
     }
 
@@ -1248,7 +1262,7 @@ mod tests {
     /// A database with a user and sessions of the given names.
     fn fill(db: Db, sessions: &[&str]) -> (Db, String, String) {
         let user = db.first_user().unwrap();
-        let project = db.create_project(&user, "p").unwrap();
+        let project = db.create_project(&user, &NewProject::named("p"), None).unwrap();
         for id in sessions {
             db.write(|tx| {
                 tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?1, 0, NULL, '')", [*id, &project])?;
@@ -1263,12 +1277,20 @@ mod tests {
     fn projects_keep_their_network() {
         let db = Db::memory();
         let user = db.first_user().unwrap();
-        let project = db.create_project(&user, "a").unwrap();
-        let network = || db.projects(&user).unwrap()[0].internet.clone();
-        assert_eq!(network(), Internet::All);
-        for internet in [Internet::only("a.example *.b.example"), Internet::None, Internet::All] {
-            db.change_project(&project, "a", &internet).unwrap();
-            assert_eq!(network(), internet);
+        let project = db.create_project(&user, &NewProject::named("a"), None).unwrap();
+        let session = db.create_session(&project, "s", None, None).unwrap();
+        let known = || db.projects(&user).unwrap().remove(0);
+        assert_eq!((known().network, known().machine), (Network::default(), true));
+        for (internet, local) in [
+            (Internet::only("a.example *.b.example"), true),
+            (Internet::None, false),
+            (Internet::None, true),
+            (Internet::All, false),
+        ] {
+            let network = Network { internet, local };
+            db.change_project(&project, "a", &network, local).unwrap();
+            assert_eq!((known().network, known().machine), (network.clone(), local));
+            assert_eq!((db.network(&session).unwrap(), db.has_machine(&session).unwrap()), (network, local));
         }
     }
 
@@ -1358,7 +1380,7 @@ mod tests {
         let db = Db::memory();
         let user = db.first_user().unwrap();
         db.see_device("d", &user, "alpha").unwrap();
-        let project = db.create_project(&user, "p").unwrap();
+        let project = db.create_project(&user, &NewProject::named("p"), None).unwrap();
         let session = db.create_session(&project, "s", Some("d"), None).unwrap();
         let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi").unwrap();
         db.start_next(&session).unwrap();

@@ -160,6 +160,11 @@ impl Auth {
         &self.origin
     }
 
+    /// The page where a logged-in user confirms this code.
+    pub fn confirm_link(&self, code: &str) -> String {
+        format!("{}/#confirm={code}", self.origin)
+    }
+
     pub fn address(&self, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
         // The last entry is from the proxy itself; everything before it can be made up.
         let given = headers.get_all("x-forwarded-for").iter().next_back().and_then(|value| value.to_str().ok());
@@ -664,7 +669,8 @@ async fn serve_pair(hub: &Hub, mut socket: WebSocket, address: IpAddr) -> Result
     if full {
         return Ok(socket.send(text(&PairAnswer::Refused("too many programs are waiting".into()))).await?);
     }
-    socket.send(text(&PairAnswer::Code(shown))).await?;
+    let link = hub.auth.confirm_link(&shown);
+    socket.send(text(&PairAnswer::Code { code: shown, link })).await?;
     let mut ping = tokio::time::interval(crate::PING);
     let end = tokio::time::sleep(PAIR_LIFE);
     tokio::pin!(end);
@@ -899,7 +905,8 @@ mod tests {
                 return serde_json::from_slice::<PairAnswer>(&message.into_data()).unwrap();
             }
         };
-        let PairAnswer::Code(code) = next().await else { panic!("no code") };
+        let PairAnswer::Code { code, link } = next().await else { panic!("no code") };
+        assert!(link.ends_with(&format!("/#confirm={code}")), "{link}");
         let refused = |result: Result<_, ApiError>| assert_eq!(result.err().unwrap().1, PROOF_NEEDED);
         hub.db.age_proof(&who.key);
         assert_eq!(hub.find_pair(&who, &code).ok().unwrap().name, "alpha");

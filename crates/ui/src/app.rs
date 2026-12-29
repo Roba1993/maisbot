@@ -14,9 +14,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use robos_api::{
-    API_VERSION, Ai, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace, Internet,
-    LOGIN_NEEDED, Login, NewProject, NewSession, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo,
-    TurnRequest, preview_url,
+    API_VERSION, Account, Ai, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace,
+    LOGIN_NEEDED, Login, NewSession, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
+    preview_url,
 };
 
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
     connectors::{ConnectorsView, Wanted},
     console::Console,
     files::Files,
-    folders::{Picker, Plan, last_name},
+    folders::{self, Picker, Plan, last_name},
     look,
     panels::{self, Kind, Panel, SPANS, since},
     platform::{self, Connection, Event, Settings},
@@ -63,7 +63,6 @@ const TABS: [(View, &str); 5] = [
 
 /// What to do with the answer to a call.
 pub enum Pending {
-    OpenProject,
     OpenSession,
     Diff {
         session: String,
@@ -80,7 +79,7 @@ pub enum Pending {
     Folder {
         path: String,
     },
-    FolderProject,
+    NewProject,
     Apply {
         session: String,
     },
@@ -110,12 +109,6 @@ pub enum State {
     Connected,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Form {
-    Project,
-    Session,
-}
-
 pub struct Robos {
     pub settings: Settings,
     pub language: Language,
@@ -133,7 +126,7 @@ pub struct Robos {
     pub files: Files,
     pub browser: Browser,
     pub console: Console,
-    /// Open while the folder for a new project is chosen.
+    /// Open while a new project is described.
     pub picker: Option<Picker>,
     /// Settings, shown instead of the session.
     pub panel: Option<Panel>,
@@ -150,8 +143,11 @@ pub struct Robos {
     tabs: HashMap<String, View>,
     /// Whether a narrow window shows the side bar.
     menu: bool,
-    form: Option<Form>,
+    /// Whether the line for a new session is open.
+    form: bool,
     name: Entity<InputState>,
+    /// The device for a new session. Without one the hub chooses.
+    device: Option<String>,
     pub hub: Entity<InputState>,
     pub message: Entity<TextareaState>,
     pub speech: Speech,
@@ -226,8 +222,9 @@ impl Robos {
             models: HashMap::new(),
             tabs: HashMap::new(),
             menu: true,
-            form: None,
+            form: false,
             name,
+            device: None,
             hub,
             message,
             speech: Speech::default(),
@@ -328,6 +325,7 @@ impl Robos {
             }
             ServerMessage::Overview(overview) => {
                 self.overview = overview;
+                self.open_login_page(cx);
                 if !matches!(self.state, State::Connected) {
                     // The first message after the login.
                     self.state = State::Connected;
@@ -370,10 +368,6 @@ impl Robos {
                 self.console.closed = Some(reason.into());
             }
             ServerMessage::Answer { id, result } => match (self.pending.remove(&id), result) {
-                (Some(Pending::OpenProject), Ok(Reply::Created(id))) => {
-                    self.project = Some(id);
-                    self.form = Some(Form::Session);
-                }
                 (Some(Pending::OpenSession), Ok(Reply::Created(id))) => self.open(id, window, cx),
                 (Some(Pending::Diff { session }), result) => {
                     let again = self.loading.take() == Some(true);
@@ -412,8 +406,10 @@ impl Robos {
                 }
                 (Some(Pending::Folder { path }), Ok(Reply::Folder(info))) => {
                     if let Some(picker) = &mut self.picker {
-                        let name = last_name(&path).to_owned();
-                        picker.name.update(cx, |state, cx| state.set_value(name, window, cx));
+                        if picker.name.read(cx).value().trim().is_empty() {
+                            let name = last_name(&path).to_owned();
+                            picker.name.update(cx, |state, cx| state.set_value(name, window, cx));
+                        }
                         (picker.busy, picker.chosen) = (false, Some((path, info)));
                     }
                 }
@@ -450,11 +446,12 @@ impl Robos {
                 (Some(Pending::Connectors(wanted)), result) => self.connectors_answer(wanted, result, window, cx),
                 (Some(Pending::Ais(wanted, call)), result) => self.ais_answer(wanted, *call, result, window, cx),
                 (Some(Pending::Panel), Ok(_)) => self.panel = None,
-                (Some(Pending::FolderProject), Ok(Reply::Created(id))) => {
+                (Some(Pending::NewProject), Ok(Reply::Created(id))) => {
                     self.picker = None;
                     self.menu = true;
                     self.project = Some(id);
-                    self.open_form(Form::Session, window, cx);
+                    self.form = false;
+                    self.open_form(window, cx);
                 }
                 (Some(Pending::Apply { session }), result) => {
                     self.writing = false;
@@ -556,19 +553,16 @@ impl Robos {
         if name.is_empty() {
             return;
         }
-        match (self.form.take(), self.project.clone()) {
-            (Some(Form::Project), _) => self.call(Call::CreateProject(NewProject { name, folder: None }), Pending::OpenProject),
-            (Some(Form::Session), Some(project)) => {
-                self.call(Call::CreateSession(NewSession { project, title: name, device: None }), Pending::OpenSession)
-            }
-            _ => {}
+        if let (true, Some(project)) = (std::mem::take(&mut self.form), self.project.clone()) {
+            let device = self.device.clone().filter(|_| self.has_machine(&project));
+            self.call(Call::CreateSession(NewSession { project, title: name, device }), Pending::OpenSession);
         }
         self.name.update(cx, |state, cx| state.set_value("", window, cx));
         cx.notify();
     }
 
-    fn open_form(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
-        self.form = if self.form == Some(form) { None } else { Some(form) };
+    fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.form, self.device) = (!self.form, None);
         self.name.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus(window, cx);
@@ -670,6 +664,44 @@ impl Robos {
         button.on_click(cx.listener(|this, _, window, cx| this.set_language(this.language.next(), window, cx)))
     }
 
+    /// Whether sessions of the project have files and a VM.
+    fn has_machine(&self, project: &str) -> bool {
+        self.overview.projects.iter().any(|known| known.id == project && known.machine)
+    }
+
+    /// Lets the user choose where the VM of a new session runs.
+    fn device_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.project.as_ref().filter(|project| self.has_machine(project))?;
+        let auto = self.language.get("device_auto");
+        let devices: Vec<_> = self
+            .overview
+            .devices
+            .iter()
+            .map(|device| {
+                let offline = if device.online { String::new() } else { format!(" ({})", self.language.get("offline")) };
+                (device.id.clone(), SharedString::from(format!("{}{offline}", device.name)))
+            })
+            .collect();
+        let chosen = self.device.clone();
+        let name = devices.iter().find(|(id, _)| Some(id) == chosen.as_ref()).map_or(auto.clone(), |(_, name)| name.clone());
+        let robos = cx.entity().downgrade();
+        let label = format!("{}: {name}", self.language.get("device"));
+        let button = Button::new("session-device").small().ghost().label(label).dropdown_caret(true);
+        Some(button.dropdown_menu(move |menu, _, _| {
+            let all =
+                std::iter::once((None, auto.clone())).chain(devices.iter().map(|(id, name)| (Some(id.clone()), name.clone())));
+            all.fold(menu, |menu, (id, name)| {
+                let (robos, checked) = (robos.clone(), id == chosen);
+                menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| {
+                    _ = robos.update(cx, |this, cx| {
+                        this.device = id.clone();
+                        cx.notify();
+                    });
+                }))
+            })
+        }))
+    }
+
     fn more_button(&self, id: impl Into<ElementId>, name: &str, kind: Kind, cx: &mut Context<Self>) -> Button {
         // With the name, because screen readers only have this text.
         let hint = format!("{}: {name}", self.language.get("settings"));
@@ -699,23 +731,19 @@ impl Robos {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let text = |key| self.language.get(key);
-        let form = |form: Form, cx: &mut Context<Self>| {
-            let (hint, shown) = match form {
-                Form::Project => (text("project_name"), self.form == Some(form)),
-                Form::Session => (text("session_name"), self.form == Some(form)),
-            };
-            shown.then(|| {
-                let submit = cx.listener(|this, _, window, cx| this.submit_form(window, cx));
-                h_flex()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.name).small().aria_label(hint)))
-                    .child(Button::new("add").small().primary().label(text("add")).on_click(submit))
-            })
+        let form = |cx: &mut Context<Self>| {
+            let submit = cx.listener(|this, _, window, cx| this.submit_form(window, cx));
+            let name = Input::new(&self.name).small().aria_label(text("session_name"));
+            let add = Button::new("add").small().primary().label(text("add")).on_click(submit);
+            v_flex()
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_1()
+                .items_start()
+                .child(h_flex().w_full().gap_2().child(div().flex_1().min_w_0().child(name)).child(add))
+                .children(self.device_button(cx))
         };
-        let (project_form, session_form) = (form(Form::Project, cx), form(Form::Session, cx));
         let mut rows = Vec::new();
         for (ix, project) in self.overview.projects.iter().enumerate() {
             let id = project.id.clone();
@@ -753,17 +781,16 @@ impl Robos {
             }
             if project.role >= Role::Editor {
                 let button = Button::new("new-session");
-                let button = button.on_click(cx.listener(|this, _, window, cx| this.open_form(Form::Session, window, cx)));
+                let button = button.on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx)));
                 rows.push(self.tree_row(button, Row::new(Some(IconName::Plus), text("new_session"), 28.), None, cx));
-                rows.extend(form(Form::Session, cx));
+                if self.form {
+                    rows.push(form(cx));
+                }
             }
         }
-        // Without an open project the form would have no place in the tree.
-        let session_form = session_form.filter(|_| self.project.is_none());
+        let look = Row { selected: self.picker.is_some(), ..Row::new(Some(IconName::Plus), text("new_project"), 8.) };
         let new = Button::new("new-project");
-        let new = new.on_click(cx.listener(|this, _, window, cx| this.open_form(Form::Project, window, cx)));
-        let from_folder = Button::new("folder-project");
-        let from_folder = from_folder.on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)));
+        let new = new.on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)));
         let head = self.bar(cx).px_3().child(self.hint(text("projects"), cx));
         v_flex().size_full().bg(cx.theme().sidebar).child(head).child(
             v_flex()
@@ -775,11 +802,8 @@ impl Robos {
                 .overflow_y_scroll()
                 .when(rows.is_empty(), |list| list.child(self.hint(text("no_projects"), cx).px_3().py_1()))
                 .children(rows)
-                .children(session_form)
                 .child(div().h_2())
-                .child(self.tree_row(new, Row::new(Some(IconName::Plus), text("new_project"), 8.), None, cx))
-                .children(project_form)
-                .child(self.tree_row(from_folder, Row::new(Some(IconName::Plus), text("project_from_folder"), 8.), None, cx)),
+                .child(self.tree_row(new, look, None, cx)),
         )
     }
 
@@ -844,30 +868,29 @@ impl Robos {
         }
     }
 
-    pub fn create_from_folder(&mut self, cx: &mut Context<Self>) {
+    pub fn create_project(&mut self, cx: &mut Context<Self>) {
         let Some(picker) = &mut self.picker else { return };
-        let (Some(device), Some((path, _))) = (picker.device.clone(), &picker.chosen) else { return };
-        let name = picker.name.read(cx).value().trim().to_owned();
-        if name.is_empty() {
-            return;
+        match picker.read(cx) {
+            Ok(new) => {
+                picker.busy = true;
+                self.error = None;
+                self.call(Call::CreateProject(new), Pending::NewProject);
+            }
+            Err(missing) => self.error = Some(self.language.get(missing)),
         }
-        let folder = Some(FolderPlace { device, path: path.clone() });
-        picker.busy = true;
-        self.error = None;
-        self.call(Call::CreateProject(NewProject { name, folder }), Pending::FolderProject);
         cx.notify();
     }
 
     pub fn open_panel(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        let (name, internet) = match &kind {
-            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load => (String::new(), Internet::All),
+        let (name, project) = match &kind {
+            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load => (String::new(), None),
             Kind::Project(id) => {
                 let project = self.overview.projects.iter().find(|project| project.id == *id);
-                project.map(|project| (project.name.clone(), project.internet.clone())).unwrap_or_default()
+                (project.map(|project| project.name.clone()).unwrap_or_default(), project.cloned())
             }
             Kind::Session(id) => {
                 let session = self.overview.sessions.iter().find(|session| session.id == *id);
-                (session.map(|session| session.title.clone()).unwrap_or_default(), Internet::All)
+                (session.map(|session| session.title.clone()).unwrap_or_default(), None)
             }
         };
         if kind == Kind::Settings {
@@ -886,9 +909,9 @@ impl Robos {
         if kind == Kind::Connectors {
             self.open_connectors();
         }
-        self.panel = Some(Panel::new(kind, &name, internet, window, cx));
+        self.panel = Some(Panel::new(kind, &name, project.as_ref(), window, cx));
         self.ask_load();
-        (self.menu, self.form, self.picker, self.error) = (false, None, None, None);
+        (self.menu, self.form, self.picker, self.error) = (false, false, None, None);
         cx.notify();
     }
 
@@ -898,15 +921,11 @@ impl Robos {
         let call = match panel.kind.clone() {
             Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load => return,
             Kind::Project(project) => {
-                let internet = match &panel.internet {
-                    Internet::Only(_) => Internet::only(&panel.hosts.read(cx).value()),
-                    other => other.clone(),
-                };
-                if !internet.is_valid() {
+                let Some(network) = panel.network.read(cx) else {
                     self.error = Some(self.language.get("internet_hosts_wrong"));
                     return cx.notify();
-                }
-                Call::ChangeProject { project, name, internet }
+                };
+                Call::ChangeProject { project, name, network, machine: panel.machine }
             }
             Kind::Session(session) => Call::RenameSession { session, title: name },
         };
@@ -930,46 +949,69 @@ impl Robos {
         self.call(call, Pending::Panel);
     }
 
-    /// Lets the user choose a model of the current AI.
+    /// Lets the user choose the AI and its model in one menu.
     fn model_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let ai = self.chosen_ai()?;
-        let models: Vec<_> = ai.models.iter().filter(|model| model.shown).map(|model| model.name.clone()).collect();
-        let (chosen, id) = (self.chosen_model(ai), ai.id.clone());
-        let standard = match &ai.standard {
-            Some(name) => SharedString::from(format!("{} ({name})", self.language.get("standard_model"))),
-            None => self.language.get("standard_model"),
+        let current = self.chosen_ai()?;
+        let model = self.chosen_model(current);
+        let standard = |ai: &Ai| match &ai.standard {
+            Some(name) => format!("{} ({name})", self.language.get("standard_model")),
+            None => self.language.get("standard_model").to_string(),
         };
-        // An own server cannot choose by itself.
-        let usual = !ai.is_own() || ai.standard.is_some();
-        if models.is_empty() && !usual {
-            return None;
+        let mut groups = Vec::new();
+        for ai in self.overview.ais.iter().filter(|ai| ai.enabled) {
+            let models = ai.models.iter().filter(|model| model.shown).map(|model| Some(model.name.clone()));
+            // An own server cannot choose by itself.
+            let usual = !ai.is_own() || ai.standard.is_some() || !ai.models.iter().any(|model| model.shown);
+            let models = std::iter::once(None).filter(|_| usual).chain(models).map(|name| {
+                let label = name.clone().unwrap_or_else(|| standard(ai));
+                let checked = ai.id == current.id && name == model;
+                (name, SharedString::from(label), checked)
+            });
+            let models: Vec<_> = models.collect();
+            let state = match ai.account {
+                Account::LoggedOut => format!(" ({})", self.language.get("not_logged_in")),
+                _ => String::new(),
+            };
+            groups.push((ai.id.clone(), SharedString::from(format!("{}{state}", ai.name)), models));
         }
-        let label = chosen.clone().map_or(standard.clone(), SharedString::from);
+        let label = format!("{} · {}", current.name, model.unwrap_or_else(|| standard(current)));
         let robos = cx.entity().downgrade();
         let button = Button::new("model").small().ghost().label(label).dropdown_caret(true);
         Some(button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-            let all = std::iter::once(None).filter(|_| usual).chain(models.iter().cloned().map(Some));
-            all.fold(menu, |menu, model| {
-                let (robos, id) = (robos.clone(), id.clone());
-                let label = model.clone().map_or(standard.clone(), SharedString::from);
-                menu.item(PopupMenuItem::new(label).checked(model == chosen).on_click(move |_, _, cx| {
-                    _ = robos.update(cx, |this, cx| {
-                        match &model {
-                            Some(model) => this.models.insert(id.clone(), model.clone()),
-                            None => this.models.remove(&id),
-                        };
-                        cx.notify();
-                    });
-                }))
+            let menu = menu.scrollable(true).max_h(px(420.));
+            groups.iter().enumerate().fold(menu, |menu, (ix, (ai, name, models))| {
+                let menu = if ix > 0 { menu.separator() } else { menu };
+                models.iter().fold(menu.label(name.clone()), |menu, (model, label, checked)| {
+                    let (robos, ai, model) = (robos.clone(), ai.clone(), model.clone());
+                    menu.item(PopupMenuItem::new(label.clone()).checked(*checked).on_click(move |_, _, cx| {
+                        _ = robos.update(cx, |this, cx| {
+                            this.ai = Some(ai.clone());
+                            match &model {
+                                Some(model) => this.models.insert(ai.clone(), model.clone()),
+                                None => this.models.remove(&ai),
+                            };
+                            cx.notify();
+                        });
+                    }))
+                })
             })
         }))
     }
 
     fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker = Some(Picker::new(window, cx));
-        (self.menu, self.form, self.panel, self.error) = (false, None, None, None);
+        // Without a device only a chat can start right away.
+        let files =
+            if self.overview.devices.iter().any(|device| device.online) { folders::Files::Empty } else { folders::Files::Chat };
+        self.picker = Some(Picker::new(files, window, cx));
+        (self.menu, self.form, self.panel, self.error) = (false, false, None, None);
+        cx.notify();
+    }
+
+    pub fn choose_files(&mut self, files: folders::Files, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.picker else { return };
+        picker.files = files;
         let online: Vec<_> = self.overview.devices.iter().filter(|device| device.online).map(|d| d.id.clone()).collect();
-        if let [device] = &online[..] {
+        if let (folders::Files::Folder, None, [device]) = (files, &picker.device, &online[..]) {
             self.browse_folders(device.clone(), None, cx);
         }
         cx.notify();
@@ -1104,7 +1146,15 @@ impl Robos {
         self.tell(Call::CloseConsole);
     }
 
+    /// Whether the open session has more than its chat.
+    fn shows_files(&self) -> bool {
+        self.current().is_none_or(|info| self.has_machine(&info.project))
+    }
+
     fn tab(&self) -> View {
+        if !self.shows_files() {
+            return View::Chat;
+        }
         self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)).copied().unwrap_or_default()
     }
 
@@ -1117,9 +1167,10 @@ impl Robos {
     /// The tabs of the session and the view of the open one.
     fn render_session(&self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let open = self.tab();
+        let shown = if self.shows_files() { &TABS[..] } else { &TABS[..1] };
         let tabs = TabBar::new("tabs")
-            .selected_index(TABS.iter().position(|(tab, _)| *tab == open).unwrap_or_default())
-            .children(TABS.iter().map(|(_, key)| Tab::new().label(self.language.get(key))))
+            .selected_index(shown.iter().position(|(tab, _)| *tab == open).unwrap_or_default())
+            .children(shown.iter().map(|(_, key)| Tab::new().label(self.language.get(key))))
             .on_click(cx.listener(|this, ix: &usize, window, cx| {
                 this.show_tab(TABS[*ix].0);
                 this.show_view(window, cx);
@@ -1132,11 +1183,16 @@ impl Robos {
                 cx.notify();
             }))
         });
+        let device = self.current().filter(|_| !narrow && self.shows_files() && self.picker.is_none() && self.panel.is_none());
+        let device = device.and_then(|info| info.device.clone());
+        let device = device
+            .map(|name| div().flex_none().self_center().px_3().text_xs().text_color(cx.theme().muted_foreground).child(name));
         let shows_tabs = self.chat.is_some() && self.picker.is_none() && self.panel.is_none();
         let bar = self
             .bar(cx)
             .children(menu)
-            .when(shows_tabs, |bar| bar.items_start().child(div().h(px(TAB_HEIGHT)).flex_1().min_w_0().child(tabs)));
+            .when(shows_tabs, |bar| bar.items_start().child(div().h(px(TAB_HEIGHT)).flex_1().min_w_0().child(tabs)))
+            .children(device);
         let view = match open {
             _ if self.panel.is_some() => {
                 let render = |panel: &Panel| match panel.kind {
@@ -1149,7 +1205,10 @@ impl Robos {
                 div().size_full().children(self.panel.as_ref().map(render)).into_any_element()
             }
             _ if self.picker.is_some() => {
-                let picker = self.picker.as_ref().map(|picker| picker.render(&self.overview.devices, self.language, cx));
+                let picker = self
+                    .picker
+                    .as_ref()
+                    .map(|picker| picker.render(&self.overview.devices, &self.settings.hub, self.language, cx));
                 div().size_full().children(picker).into_any_element()
             }
             View::Chat => self.render_chat(cx).into_any_element(),
@@ -1200,21 +1259,16 @@ impl Robos {
             let none = self.overview.manages_ais && self.overview.agents && !ais.iter().any(Ai::is_ready);
             let missing = none.then(|| self.render_missing_login(None, cx)).flatten();
             let page = v_flex().size_full().p_4().gap_3().items_center().justify_center();
-            return page.child(self.hint(text("pick_session"), cx)).children(missing);
+            let new = self.overview.projects.is_empty().then(|| {
+                let button = Button::new("first-project").small().label(text("new_project"));
+                button.on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)))
+            });
+            let hint = text(if new.is_some() { "no_projects" } else { "pick_session" });
+            return page.child(self.hint(hint, cx)).children(new).children(missing);
         };
         let info = self.current();
         let busy = info.is_some_and(|info| info.working || info.waiting > 0);
-        let chosen = self.chosen_ai();
-        let ais = self.overview.ais.iter().filter(|ai| ai.enabled).enumerate().map(|(ix, ai)| {
-            let id = ai.id.clone();
-            let button = Button::new(("ai", ix)).small().label(ai.name.clone()).selected(chosen == Some(ai));
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                this.ai = Some(id.clone());
-                cx.notify();
-            }))
-        });
-        let ais: Vec<_> = ais.collect();
-        let missing = self.render_missing_login(chosen, cx);
+        let missing = self.render_missing_login(self.chosen_ai(), cx);
         v_flex().size_full().min_w_0().child(chat.render(self.language, self.may_edit(), self.speech.reading(), cx)).when(
             self.may_edit(),
             |view| {
@@ -1232,7 +1286,6 @@ impl Robos {
                             h_flex()
                                 .gap_2()
                                 .flex_wrap()
-                                .children(ais)
                                 .children(self.model_button(cx))
                                 .child(div().flex_1())
                                 .when(busy, |row| {

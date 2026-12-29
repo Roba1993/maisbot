@@ -2,8 +2,11 @@
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    clipboard::Clipboard,
     h_flex,
     input::{Input, InputState},
+    label::Label,
+    menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
@@ -28,6 +31,8 @@ pub struct AisView {
     key: Option<Entity<InputState>>,
     /// The AI whose logout was clicked once.
     leaving: Option<String>,
+    /// The AI whose login was started here; its page opens as soon as the address is known.
+    opening: Option<String>,
 }
 
 struct Edit {
@@ -61,7 +66,7 @@ fn limit_line(limit: &Limit) -> String {
 impl AisView {
     pub fn new(window: &mut Window, cx: &mut Context<Robos>) -> Self {
         let code = cx.new(|cx| InputState::new(window, cx));
-        Self { edit: None, code, key: None, leaving: None }
+        Self { edit: None, code, key: None, leaving: None, opening: None }
     }
 
     pub fn close(&mut self) {
@@ -216,8 +221,18 @@ impl Robos {
     }
 
     fn log_in_ai(&mut self, id: &str, way: LoginWay, cx: &mut Context<Self>) {
-        self.ais.key = None;
+        (self.ais.key, self.ais.opening) = (None, Some(id.into()));
         self.manage(Call::LogInAi { id: id.into(), way }, Wanted::Nothing, cx);
+    }
+
+    /// Opens the page of a login that was started here. A browser may refuse; then the button does it.
+    pub fn open_login_page(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = &self.ais.opening else { return };
+        let login = self.overview().ais.iter().find(|ai| ai.id == *id).and_then(|ai| ai.login.as_ref());
+        if let Some(link) = login.and_then(|login| login.link.clone()) {
+            self.ais.opening = None;
+            cx.open_url(&link);
+        }
     }
 
     /// Passes the code from the provider's page on.
@@ -264,7 +279,7 @@ impl Robos {
     }
 
     /// One AI with its login and limits.
-    fn render_card(&self, ai: &Ai, manages: bool, cx: &mut Context<Self>) -> Div {
+    fn render_card(&self, ai: &Ai, manages: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let text = |key| self.language.get(key);
         let name = |part: &str| SharedString::from(format!("ai-{part}-{}", ai.id));
         let state = match &ai.account {
@@ -315,6 +330,8 @@ impl Robos {
         let limits = self.overview().limits.iter().filter(|limit| Some(limit.agent) == agent && ai.is_ready());
         let limits: Vec<_> = limits.map(|limit| self.render_limit(limit, cx)).collect();
         v_flex()
+            // Two logins can be open at once, and their buttons must not be taken for each other.
+            .id(name("card"))
             .w_full()
             .p_3()
             .gap_3()
@@ -400,16 +417,14 @@ impl Robos {
         let open = login.link.clone().map(|link| {
             Button::new("login-open").small().primary().label(text("open_login")).on_click(move |_, _, cx| cx.open_url(&link))
         });
-        let code = login.code.clone().map(|code| {
-            let copied = code.clone();
-            let copy = Button::new("login-copy").small().label(text("copy"));
-            let copy = copy.on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())));
-            v_flex()
-                .w_full()
-                .gap_1()
-                .child(self.hint(text("login_code_there"), cx))
-                .child(h_flex().gap_2().child(div().text_xl().font_family(mono.clone()).child(code)).child(copy))
-        });
+        let link = login.link.clone().map(|link| Clipboard::new("login-link").small().label(text("copy_link")).value(link));
+        let code =
+            login.code.clone().map(|code| {
+                let copy = Clipboard::new("login-copy").small().label(text("copy_code")).value(code.clone());
+                v_flex().w_full().gap_1().child(self.hint(text("login_code_there"), cx)).child(
+                    h_flex().gap_2().child(Label::new(code).text_xl().font_family(mono.clone()).selectable(true)).child(copy),
+                )
+            });
         let input = login.input.then(|| {
             let send = Button::new("login-send").small().label(text("login_do"));
             let send = send.on_click(cx.listener(|this, _, window, cx| this.send_login_code(window, cx)));
@@ -428,7 +443,7 @@ impl Robos {
                 .bg(cx.theme().muted)
                 .text_xs()
                 .font_family(mono)
-                .child(SharedString::from(login.text.trim().to_owned()))
+                .child(Label::new(login.text.trim().to_owned()).selectable(true))
         });
         let id = ai.id.clone();
         let cancel = Button::new("login-cancel").small().ghost().label(text(if login.failed { "back" } else { "cancel" }));
@@ -445,7 +460,7 @@ impl Robos {
             .children(said)
             .children(waiting)
             .children(code)
-            .child(h_flex().gap_2().children(open).child(cancel))
+            .child(h_flex().gap_2().flex_wrap().children(open).children(link).child(cancel))
             .children(input)
     }
 
@@ -512,19 +527,26 @@ impl Robos {
             .child(self.hint(text("add_model"), cx));
 
         let shown = ai.models.iter().filter(|model| model.shown).map(|model| Some(model.name.clone()));
-        let standard = std::iter::once(None).filter(|_| !own).chain(shown).enumerate().map(|(ix, name)| {
-            let label = name.clone().map_or_else(|| text("ai_decides"), SharedString::from);
-            let button = Button::new(("ai-standard", ix)).small().selected(ai.standard == name).label(label);
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                let name = name.clone();
-                this.change_ai(|ai| ai.standard = name, cx);
-            }))
-        });
+        let label = |name: &Option<String>| name.clone().map_or_else(|| text("ai_decides"), SharedString::from);
+        let standard = std::iter::once(None).filter(|_| !own).chain(shown).map(|name| (label(&name), name));
         let standard: Vec<_> = standard.collect();
         let row = |label, buttons: Vec<Button>| {
             v_flex().w_full().gap_1().child(text(label)).child(h_flex().gap_2().flex_wrap().children(buttons))
         };
-        let standard = (!standard.is_empty()).then(|| row("standard_model", standard));
+        let standard = (!standard.is_empty()).then(|| {
+            let (chosen, robos) = (ai.standard.clone(), cx.entity().downgrade());
+            let button = Button::new("ai-standard").small().label(label(&chosen)).dropdown_caret(true);
+            let menu = button.dropdown_menu(move |menu, _, _| {
+                let menu = menu.scrollable(true).max_h(px(320.));
+                standard.iter().fold(menu, |menu, (label, name)| {
+                    let (robos, name) = (robos.clone(), name.clone());
+                    menu.item(PopupMenuItem::new(label.clone()).checked(name == chosen).on_click(move |_, _, cx| {
+                        _ = robos.update(cx, |this, cx| this.change_ai(|ai| ai.standard = name.clone(), cx));
+                    }))
+                })
+            });
+            v_flex().w_full().items_start().gap_1().child(text("standard_model")).child(menu)
+        });
 
         let save = Button::new("ai-save").small().primary().disabled(edit.busy).label(text("save"));
         let save = save.on_click(cx.listener(|this, _, _, cx| this.save_ai(cx)));

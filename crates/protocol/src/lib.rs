@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -111,7 +111,7 @@ pub enum ToRunner {
     EnsureVm {
         request: u32,
         session: String,
-        internet: Internet,
+        network: Network,
     },
     /// Deletes the VM of a deleted session. Answered by `VmRemoved`.
     RemoveVm {
@@ -193,6 +193,8 @@ pub struct Turn {
     pub session: String,
     pub token: String,
     pub agent: Agent,
+    /// Whether there is a VM to work in. Otherwise it is only a chat.
+    pub machine: bool,
     /// Instead of the provider of the agent.
     pub server: Option<ModelServer>,
     pub model: Option<String>,

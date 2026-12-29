@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FolderCall, FromRunner, Internet, ToRunner, VmError};
+use robos_protocol::{CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FolderCall, FromRunner, Network, ToRunner, VmError};
 use serde_bytes::ByteBuf;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -66,7 +66,7 @@ impl Link {
     }
 
     /// Returns whether the VM is new, or nothing if the device has no place for it right now.
-    pub async fn ensure_vm(&self, session: &str, internet: Internet) -> Result<Option<bool>> {
+    pub async fn ensure_vm(&self, session: &str, network: Network) -> Result<Option<bool>> {
         let request = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -76,7 +76,7 @@ impl Link {
             }
             waiting.vms.insert(request, tx);
         }
-        self.to.send(ToRunner::EnsureVm { request, session: session.into(), internet }).await.context("the runner is gone")?;
+        self.to.send(ToRunner::EnsureVm { request, session: session.into(), network }).await.context("the runner is gone")?;
         match rx.await.context("the runner is gone")? {
             Ok(new) => Ok(Some(new)),
             Err(VmError::Full) => Ok(None),
@@ -235,7 +235,7 @@ mod tests {
         link.close();
         assert!(matches!(exec.next().await, ExecOutput::Failed(_)));
         assert!(link.open("a", ExecSpec::new(["true"])).await.is_err());
-        assert!(link.ensure_vm("a", Internet::All).await.is_err());
+        assert!(link.ensure_vm("a", Network::default()).await.is_err());
     }
 
     #[tokio::test]

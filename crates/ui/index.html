@@ -36,6 +36,8 @@ window.robos = (() => {
   addEventListener("error", event => {
     if (event.error instanceof WebAssembly.RuntimeError && Date.now() - started > 10000) location.reload();
   });
+  // A link with a code can also be opened in a page that is already here.
+  addEventListener("hashchange", () => { if (location.hash.startsWith("#confirm=")) location.reload(); });
   return {
     state: () => ask("state"),
     logout: () => ask("logout", {}),

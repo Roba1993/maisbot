@@ -15,7 +15,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{ApiError, Hub, PING, auth::Caller, bad_request, check_name, live, plugins, preview, turns};
+use crate::{ApiError, Hub, PING, auth::Caller, bad_request, check_name, check_network, live, plugins, preview, turns};
 
 /// Changes that come close together are sent as one.
 const GATHER: Duration = Duration::from_millis(100);
@@ -180,7 +180,7 @@ impl Views {
 
 pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, ApiError> {
     Ok(match call {
-        Call::CreateProject(new) => Reply::Created(hub.create_project(who, &new.name, new.folder.as_ref()).await?),
+        Call::CreateProject(new) => Reply::Created(hub.create_project(who, &new).await?),
         Call::CreateSession(new) => Reply::Created(hub.create_session(who, &new).await?),
         Call::Send(new) => {
             hub.may_session(who, &new.session, Role::Editor)?;
@@ -220,14 +220,14 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
                 None => None,
             })
         }
-        Call::ChangeProject { project, name, internet } => {
+        Call::ChangeProject { project, name, network, machine } => {
             hub.may_project(who, &project, Role::Owner)?;
             check_name(&name)?;
-            if !internet.is_valid() {
-                let text = "write 1 to 50 names such as example.com or *.example.com, no numeric addresses";
-                return Err(bad_request(text));
+            check_network(&network)?;
+            if !machine && hub.db.folder(&project)?.is_some() {
+                return Err(bad_request("a project with a folder needs its files"));
             }
-            hub.db.change_project(&project, name.trim(), &internet)?;
+            hub.db.change_project(&project, name.trim(), &network, machine)?;
             Reply::Nothing
         }
         Call::RenameSession { session, title } => {
@@ -264,7 +264,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             Reply::Nothing
         }
         Call::AskProof => match hub.ask_proof(who)? {
-            Some(code) => Reply::Proof { link: format!("{}/#confirm={code}", hub.auth.origin()), code },
+            Some(code) => Reply::Proof { link: hub.auth.confirm_link(&code), code },
             None => Reply::Nothing,
         },
         Call::AwaitProof => Reply::Proven(hub.await_proof(who).await?),

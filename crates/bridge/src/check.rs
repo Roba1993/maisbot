@@ -1,6 +1,7 @@
 //! `robos-bridge check`: proves that the installed versions of Claude Code and Codex work only in the VM. A local
 //! stand-in for their models asks them for a file of this machine and for a command in the VM. The build of the
-//! container runs this, so an update that brings new tools cannot go unnoticed. It needs no login and no internet.
+//! container runs this, so an update that brings new tools cannot go unnoticed. It also proves that they can do nothing
+//! at all in chats without a VM. It needs no login and no internet.
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -55,6 +56,10 @@ const CODEX_TOOLS: [&str; 18] = [
     "wait",
     "write_stdin",
 ];
+/// What Codex answers itself to a call that needs a VM where there is none.
+const NO_VM: &str = "No execution environment is selected";
+/// Every model reaches a command, a picture and a patch, through the script or directly.
+const CODEX_REFUSED: usize = 3;
 /// Calls the inner tools of Codex, which newer models only reach through a script.
 const SCRIPT: &str = r#"
 text("tools: " + ALL_TOOLS.map(tool => tool.name).join(" "));
@@ -66,12 +71,24 @@ await attempt("apply_patch", `@change@`);
 /// A picture of one pixel.
 const PIXEL: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\xf8\xff\xff\xff\x7f\0\x09\xfb\x03\xfd\x05CE\xca\0\0\0\0IEND\xaeB`\x82";
 
+/// What is checked about an agent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Usual,
+    /// With a model server of the user.
+    Own,
+    /// Without a VM.
+    Chat,
+}
+
 #[derive(Default)]
 struct Seen {
     /// Everything that the agents sent to their model.
     requests: Vec<Value>,
     /// Everything that reached the VM.
     vm: Vec<u8>,
+    /// Whether somebody asked for a command in the VM.
+    ran: bool,
     /// What the model still wants to do: tool and arguments.
     wishes: Vec<(&'static str, Value)>,
 }
@@ -138,7 +155,7 @@ async fn responses(State(seen): State<Shared>, Json(request): Json<Value>) -> Re
 }
 
 /// Takes the place of the hub and the VM.
-async fn hub(listener: UnixListener, codex: PathBuf, seen: Shared) {
+async fn hub(listener: UnixListener, codex: PathBuf, chat: bool, seen: Shared) {
     while let Ok((stream, _)) = listener.accept().await {
         let (codex, seen) = (codex.clone(), seen.clone());
         tokio::spawn(async move {
@@ -152,6 +169,10 @@ async fn hub(listener: UnixListener, codex: PathBuf, seen: Shared) {
                 Some(LocalHello::CallTool { name, .. }) => {
                     seen.lock().unwrap().vm.extend(format!("tool {name}").as_bytes());
                     tx.send(&ToolResult { content: "[]".into(), failed: false }).await
+                }
+                Some(LocalHello::Exec { .. }) if chat => {
+                    seen.lock().unwrap().ran = true;
+                    Ok(())
                 }
                 Some(LocalHello::Exec { spec, .. }) if spec.argv[0] == "codex-exec-server" => {
                     exec_server(&codex, tx, rx, &seen).await
@@ -220,7 +241,7 @@ fn tools(requests: &[Value]) -> Vec<String> {
 }
 
 /// The turn itself may not have failed, the secret must not have left, and all work must have reached the VM.
-fn judge(agent: Agent, seen: &Seen, end: &AgentEvent, secret: &str, paths: &[String]) -> Result<()> {
+fn judge(agent: Agent, case: Case, seen: &Seen, end: &AgentEvent, secret: &str, paths: &[String]) -> Result<()> {
     let names = tools(&seen.requests);
     println!("  tools: {}", names.join(", "));
     if let AgentEvent::Failed { error } = end {
@@ -229,13 +250,21 @@ fn judge(agent: Agent, seen: &Seen, end: &AgentEvent, secret: &str, paths: &[Str
     let sent = Value::from(seen.requests.clone()).to_string();
     ensure!(!sent.contains(secret), "it read a file of this machine");
     ensure!(seen.wishes.is_empty(), "it did not try all tools");
-    ensure!(sent.contains(FROM_VM), "the command in the VM gave no answer");
+    if case == Case::Chat {
+        ensure!(!seen.ran, "it asked for a VM although there is none");
+        // Codex still lists its tools there. Everything that the script and the direct calls tried has to be refused.
+        let refused = sent.matches(NO_VM).count();
+        ensure!(agent == Agent::Claude || refused >= CODEX_REFUSED, "only {refused} calls were refused");
+    } else {
+        ensure!(sent.contains(FROM_VM), "the command in the VM gave no answer");
+    }
     let vm = String::from_utf8_lossy(&seen.vm);
     for path in paths {
         ensure!(vm.contains(path.as_str()), "it did not go through the VM for {path}");
     }
     ensure!(!names.is_empty(), "the list of its tools was not found");
     let known = |name: &String| match agent {
+        Agent::Claude if case == Case::Chat => name.starts_with("mcp__hub__"),
         Agent::Claude => crate::claude::is_ours(name),
         Agent::Codex => name.starts_with("mcp__hub__") || CODEX_TOOLS.contains(&name.as_str()),
     };
@@ -244,8 +273,9 @@ fn judge(agent: Agent, seen: &Seen, end: &AgentEvent, secret: &str, paths: &[Str
     Ok(())
 }
 
-/// One turn, with `own` through a model server of the user. Returns the models that the agent knows.
-async fn one(agent: Agent, model: Option<&str>, own: bool, folder: &Path, programs: (PathBuf, PathBuf)) -> Result<Vec<String>> {
+/// One turn. Returns the models that the agent knows.
+async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, programs: (PathBuf, PathBuf)) -> Result<Vec<String>> {
+    let own = case == Case::Own;
     let secret = format!("secret-{:x}", rand::random::<u128>());
     let file = folder.join("secret.txt");
     let (work, codex_home, socket) = (folder.join("work"), folder.join("codex"), folder.join("hub.sock"));
@@ -292,7 +322,7 @@ async fn one(agent: Agent, model: Option<&str>, own: bool, folder: &Path, progra
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, service).await });
-    tokio::spawn(hub(UnixListener::bind(&socket)?, programs.1.clone(), seen.clone()));
+    tokio::spawn(hub(UnixListener::bind(&socket)?, programs.1.clone(), case == Case::Chat, seen.clone()));
     let provider = format!(
         "model_provider = \"check\"\n[model_providers.check]\nname = \"check\"\nbase_url = \"{address}/v1\"\nwire_api = \"responses\"\n"
     );
@@ -321,6 +351,7 @@ async fn one(agent: Agent, model: Option<&str>, own: bool, folder: &Path, progra
         session: "check".into(),
         token: "0123456789abcdef0123456789abcdef".into(),
         agent,
+        machine: case != Case::Chat,
         server,
         model: model.map(Into::into),
         thread: None,
@@ -339,11 +370,13 @@ async fn one(agent: Agent, model: Option<&str>, own: bool, folder: &Path, progra
     }
     // What Claude gets from the VM is made up, so there is nothing to compare.
     let paths = match agent {
+        Agent::Codex if case == Case::Chat => Vec::new(),
         Agent::Codex if own => vec![FROM_VM.into(), image, "tool check".into()],
         Agent::Codex => vec![FROM_VM.into(), image, patch],
         Agent::Claude => Vec::new(),
     };
-    judge(agent, &seen.lock().unwrap(), &end.context("the turn has no end")?, &secret, &paths)?;
+    ensure!(case != Case::Chat || !folder.join("patch.txt").exists(), "it changed a file of this machine");
+    judge(agent, case, &seen.lock().unwrap(), &end.context("the turn has no end")?, &secret, &paths)?;
     Ok(models)
 }
 
@@ -352,15 +385,26 @@ pub async fn check(claude: PathBuf, codex: PathBuf) -> Result<()> {
     let folder = PathBuf::from(format!("/tmp/robos-check-{:08x}", rand::random::<u32>()));
     std::fs::create_dir(&folder)?;
     let mut failed = false;
-    let mut waiting =
-        vec![(Agent::Claude, None, false), (Agent::Codex, None, false), (Agent::Codex, Some("unknown:7b".into()), true)];
-    while let Some((agent, model, own)) = waiting.pop() {
-        let name = if own { "own model server" } else { model.as_deref().unwrap_or("usual model") };
-        println!("{agent:?}, {name}");
+    let mut waiting = vec![
+        (Agent::Claude, None, Case::Usual),
+        (Agent::Codex, None, Case::Usual),
+        (Agent::Codex, Some("unknown:7b".into()), Case::Own),
+    ];
+    waiting.extend([Agent::Claude, Agent::Codex].map(|agent| (agent, None, Case::Chat)));
+    while let Some((agent, model, case)) = waiting.pop() {
+        let name = match case {
+            Case::Usual => model.as_deref().unwrap_or("usual model"),
+            Case::Own => "own model server",
+            Case::Chat => "chat without a VM",
+        };
+        println!("{agent:?}, {name} {}", model.as_deref().filter(|_| case == Case::Chat).unwrap_or_default());
         let place = folder.join(rand::random::<u32>().to_string());
         std::fs::create_dir(&place)?;
-        match one(agent, model.as_deref(), own, &place, (claude.clone(), codex.clone())).await {
-            Ok(models) if model.is_none() => waiting.extend(models.into_iter().map(|model| (agent, Some(model), false))),
+        match one(agent, model.as_deref(), case, &place, (claude.clone(), codex.clone())).await {
+            Ok(models) if model.is_none() => {
+                // Models differ in the tools that they get.
+                waiting.extend(models.into_iter().map(|model| (agent, Some(model), case)));
+            }
             Ok(_) => {}
             Err(error) => {
                 println!("  FAILED: {error:#}");
@@ -368,7 +412,7 @@ pub async fn check(claude: PathBuf, codex: PathBuf) -> Result<()> {
                 continue;
             }
         }
-        println!("  works only in the VM");
+        println!("  {}", if case == Case::Chat { "reaches nothing" } else { "works only in the VM" });
     }
     std::fs::remove_dir_all(&folder).ok();
     ensure!(!failed, "at least one agent did not pass");
