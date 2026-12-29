@@ -16,7 +16,7 @@ use gpui_kit::{prelude::*, *};
 use robos_api::{
     API_VERSION, Ai, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace, Internet,
     LOGIN_NEEDED, Login, NewProject, NewSession, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo,
-    TurnRequest,
+    TurnRequest, preview_url,
 };
 
 use crate::{
@@ -93,6 +93,9 @@ pub enum Pending {
     Pair {
         code: String,
     },
+    /// With the call that needs the confirmation.
+    AskProof(Box<(Call, Pending)>),
+    AwaitProof,
     Connectors(Wanted),
     /// With the call, to send it again after the passkey was used.
     Ais(ais::Wanted, Box<Call>),
@@ -286,6 +289,7 @@ impl Robos {
                     this.browser.clear(window);
                     this.console.open = false;
                     this.pending.clear();
+                    this.drop_proof();
                     this.loading = None;
                     this.state = State::Connecting;
                     cx.notify();
@@ -331,6 +335,7 @@ impl Robos {
                     platform::save(&self.settings);
                     self.follow();
                     self.show_view(window, cx);
+                    self.use_linked_code(window, cx);
                 }
                 let known = |id: &str| self.overview.sessions.iter().any(|info| info.id == id);
                 if self.chat.as_ref().is_some_and(|chat| !known(&chat.session)) {
@@ -394,7 +399,7 @@ impl Robos {
                     }
                 }
                 (Some(Pending::Preview), Ok(Reply::Preview { port, path })) => {
-                    match platform::preview_url(&self.settings.hub, port, &path) {
+                    match preview_url(&self.settings.hub, port, &path) {
                         Some(url) => cx.open_url(&url),
                         None => self.error = Some(self.language.get("bad_address")),
                     }
@@ -426,7 +431,17 @@ impl Robos {
                     self.access.key = Some(cx.new(|cx| InputState::new(window, cx).default_value(key)));
                     self.call(Call::Access, Pending::Access);
                 }
+                (Some(Pending::AskProof(wanted)), Ok(reply)) => {
+                    let (call, pending) = *wanted;
+                    self.proof_asked(reply, call, pending, cx);
+                }
+                (Some(Pending::AwaitProof), Ok(Reply::Proven(came))) => self.proof_came(came),
+                (Some(Pending::AskProof(_) | Pending::AwaitProof), Err(error)) => {
+                    self.drop_proof();
+                    self.error = Some(self.language.get(&error));
+                }
                 (Some(Pending::AccessChanged), Ok(_)) => {
+                    self.access.confirmed = self.access.found.as_ref().is_some_and(|(_, info)| info.proof);
                     self.access.found = None;
                     self.access.code.update(cx, |state, cx| state.set_value("", window, cx));
                     self.call(Call::Access, Pending::Access);
@@ -862,6 +877,7 @@ impl Robos {
         }
         if kind == Kind::Access {
             (self.access.found, self.access.codes, self.access.key) = (None, None, None);
+            self.access.confirmed = false;
             self.call(Call::Access, Pending::Access);
         }
         if kind == Kind::Ais {
@@ -1261,12 +1277,13 @@ impl Render for Robos {
         if let State::LoggedOut(reason) = &self.state {
             return root.child(self.render_login(reason.clone(), cx));
         }
+        let proof = self.access.proof.as_ref().map(|proof| self.render_proof(proof, cx));
         let (narrow, border) = (window.viewport_size().width < px(NARROW), cx.theme().border);
         if narrow {
             let view = if self.menu { self.render_sidebar(cx) } else { self.render_session(true, window, cx) };
             // A phone needs its height for the session itself.
             let status = self.menu.then(|| self.render_status(cx));
-            return root.child(div().flex_1().min_h_0().w_full().child(view)).children(status);
+            return root.child(div().flex_1().min_h_0().w_full().child(view)).children(proof).children(status);
         }
         let status = self.render_status(cx);
         let column = || div().h_full().min_w_0();
@@ -1279,6 +1296,7 @@ impl Render for Robos {
                 .child(column().w(px(240.)).flex_none().border_r_1().border_color(border).child(self.render_sidebar(cx)))
                 .child(column().flex_1().child(self.render_session(false, window, cx))),
         )
+        .children(proof)
         .child(status)
     }
 }

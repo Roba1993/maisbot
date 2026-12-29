@@ -8,15 +8,18 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Access, AccessKind, Call, PairInfo};
+use robos_api::{Access, AccessKind, Call, PairInfo, Reply};
 use serde_json::Value;
 
 use crate::{
     app::{Pending, Robos, State},
-    panels::length,
+    panels::{Kind, length},
     platform::{self, Paired, WEB},
     text::Language,
 };
+
+/// The hub forgets a code after this many milliseconds.
+const PROOF_LIFE: i64 = 10 * 60 * 1000;
 
 /// What the page without a login shows.
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -32,6 +35,15 @@ pub enum Step {
     Recovery(Vec<String>),
 }
 
+/// What the app does once the user has confirmed it in a browser.
+pub struct Proof {
+    pub code: SharedString,
+    pub link: String,
+    asked: i64,
+    call: Call,
+    pending: Pending,
+}
+
 pub struct AccessView {
     pub step: Step,
     pub busy: bool,
@@ -40,6 +52,12 @@ pub struct AccessView {
     name: Entity<InputState>,
     /// The program that shows the typed code.
     pub found: Option<(String, PairInfo)>,
+    /// A code from the address of the page, typed in after the login.
+    pub linked: Option<String>,
+    /// Another program was just confirmed here.
+    pub confirmed: bool,
+    /// The app waits for a confirmation in a browser.
+    pub proof: Option<Proof>,
     /// New recovery codes.
     pub codes: Option<Vec<String>>,
     /// Name for a new key of another program.
@@ -55,12 +73,27 @@ impl AccessView {
         let name = cx.new(|cx| InputState::new(window, cx).default_value("Passkey"));
         let program = cx.new(|cx| InputState::new(window, cx));
         let (step, task) = (Step::Ask, Task::ready(()));
-        Self { step, busy: false, data: None, code, name, found: None, codes: None, program, key: None, task }
+        Self {
+            step,
+            busy: false,
+            data: None,
+            code,
+            name,
+            found: None,
+            codes: None,
+            program,
+            key: None,
+            task,
+            linked: platform::linked_code(),
+            confirmed: false,
+            proof: None,
+        }
     }
 
     /// Forgets what belongs to a login.
     pub fn clear(&mut self) {
         (self.busy, self.data, self.found, self.codes, self.key) = (false, None, None, None, None);
+        (self.confirmed, self.proof) = (false, None);
         self.step = Step::Ask;
     }
 }
@@ -174,14 +207,84 @@ impl Robos {
         if matches!(self.state, State::LoggedOut(_)) {
             return self.register(Some(code), window, cx);
         }
-        (self.error, self.access.found) = (None, None);
+        (self.error, self.access.found, self.access.confirmed) = (None, None, false);
         self.call(Call::FindPair { code: code.clone() }, Pending::Pair { code });
         cx.notify();
     }
 
-    /// Calls that let somebody in need the passkey right before them.
+    /// Calls that let somebody in need the passkey right before them. The app has none and asks for it in a browser.
     pub fn call_with_passkey(&mut self, call: Call, pending: Pending, window: &mut Window, cx: &mut Context<Self>) {
-        self.page("login", Vec::new(), window, cx, |this, _, _, _| this.call(call, pending));
+        if WEB {
+            return self.page("login", Vec::new(), window, cx, |this, _, _, _| this.call(call, pending));
+        }
+        (self.error, self.access.busy) = (None, true);
+        self.call(Call::AskProof, Pending::AskProof(Box::new((call, pending))));
+        cx.notify();
+    }
+
+    pub fn proof_asked(&mut self, reply: Reply, call: Call, pending: Pending, cx: &mut Context<Self>) {
+        let Reply::Proof { code, link } = reply else {
+            // The last confirmation is still fresh.
+            self.access.busy = false;
+            return self.call(call, pending);
+        };
+        cx.open_url(&link);
+        self.access.proof = Some(Proof { code: code.into(), link, asked: platform::now(), call, pending });
+        self.call(Call::AwaitProof, Pending::AwaitProof);
+    }
+
+    pub fn proof_came(&mut self, came: bool) {
+        let Some(proof) = &self.access.proof else { return };
+        if !came && platform::now() - proof.asked < PROOF_LIFE {
+            return self.call(Call::AwaitProof, Pending::AwaitProof);
+        }
+        if let Some(proof) = self.access.proof.take().filter(|_| came) {
+            self.access.busy = false;
+            self.call(proof.call, proof.pending);
+        } else {
+            self.drop_proof();
+            self.error = Some(self.language.get("confirm_late"));
+        }
+    }
+
+    /// Gives up a change that waits for its confirmation.
+    pub fn drop_proof(&mut self) {
+        (self.access.proof, self.access.busy) = (None, false);
+        self.ais_idle();
+        if let Some(panel) = &mut self.panel {
+            panel.busy = false;
+        }
+    }
+
+    pub fn render_proof(&self, proof: &Proof, cx: &mut Context<Self>) -> Div {
+        let text = |key| self.language.get(key);
+        let link = proof.link.clone();
+        let open = Button::new("proof-open").small().label(text("open_again")).on_click(move |_, _, cx| cx.open_url(&link));
+        let cancel = Button::new("proof-cancel").small().ghost().label(text("cancel"));
+        let cancel = cancel.on_click(cx.listener(|this, _, _, cx| {
+            this.drop_proof();
+            cx.notify();
+        }));
+        h_flex()
+            .w_full()
+            .p_2()
+            .gap_2()
+            .flex_wrap()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(text("confirm_waiting"))
+            .child(div().font_weight(FontWeight::BOLD).child(proof.code.clone()))
+            .child(div().flex_1())
+            .child(open)
+            .child(cancel)
+    }
+
+    /// Goes on with the code that the page was opened with.
+    pub fn use_linked_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(code) = self.access.linked.take() else { return };
+        self.open_panel(Kind::Access, window, cx);
+        self.access.code.update(cx, |state, cx| state.set_value(code, window, cx));
+        self.submit_code(window, cx);
     }
 
     pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -271,18 +374,25 @@ impl Robos {
                 .child(div().text_sm().text_color(muted).truncate().child(detail))
         };
 
-        let pair = section("connect_device").child(self.hint(text("connect_device_hint"), cx));
+        let proof = self.access.confirmed || self.access.found.as_ref().is_some_and(|(_, info)| info.proof);
+        let pair = if proof {
+            section("confirm_change")
+        } else {
+            section("connect_device").child(self.hint(text("connect_device_hint"), cx))
+        };
         let pair = match &self.access.found {
-            _ if !WEB => pair.child(self.hint(text("only_browser"), cx)),
             Some((code, info)) => {
+                let shown = code.clone();
                 let code = code.clone();
                 let detail = format!("{} · {}", kind(info.kind, language), info.address);
+                let allow = if info.proof { "confirm" } else { "allow" };
                 pair.child(h_flex().w_full().gap_2().child(line(info.name.clone(), detail)))
-                    .child(self.hint(text("allow_hint"), cx))
+                    .when(info.proof, |pair| pair.child(div().font_weight(FontWeight::BOLD).child(shown)))
+                    .child(self.hint(text(if info.proof { "confirm_hint" } else { "allow_hint" }), cx))
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(Button::new("pair-allow").small().primary().disabled(busy).label(text("allow")).on_click(
+                            .child(Button::new("pair-allow").small().primary().disabled(busy).label(text(allow)).on_click(
                                 cx.listener(move |this, _, window, cx| {
                                     let call = Call::AllowPair { code: code.clone() };
                                     this.call_with_passkey(call, Pending::AccessChanged, window, cx);
@@ -296,6 +406,7 @@ impl Robos {
                             ))),
                     )
             }
+            None if self.access.confirmed => pair.child(text("confirmed")),
             None => pair.child(
                 h_flex()
                     .gap_2()
@@ -317,12 +428,18 @@ impl Robos {
             let kind = kind(key.kind, language);
             let detail = [&*kind, key.address.as_str(), &seen];
             let detail = detail.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
-            let block =
-                Button::new(("block", ix)).small().ghost().label(text("block")).on_click(cx.listener(move |this, _, _, cx| {
-                    this.call(Call::Revoke { id: id.clone() }, Pending::AccessChanged);
+            let block = Button::new(("block", ix)).small().ghost().disabled(busy).label(text("block")).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    let call = Call::Revoke { id: id.clone() };
+                    if WEB {
+                        this.call(call, Pending::AccessChanged);
+                    } else {
+                        this.call_with_passkey(call, Pending::AccessChanged, window, cx);
+                    }
                     cx.notify();
-                }));
-            keys.push(h_flex().w_full().gap_2().child(line(name, detail)).when(WEB && !key.current, |row| row.child(block)));
+                },
+            ));
+            keys.push(h_flex().w_full().gap_2().child(line(name, detail)).when(!key.current, |row| row.child(block)));
         }
 
         let mut passkeys = Vec::new();
@@ -333,7 +450,7 @@ impl Robos {
             let remove = remove.on_click(cx.listener(move |this, _, window, cx| {
                 this.call_with_passkey(Call::RemovePasskey { id: id.clone() }, Pending::AccessChanged, window, cx);
             }));
-            let more = WEB && access.passkeys.len() > 1;
+            let more = access.passkeys.len() > 1;
             passkeys
                 .push(h_flex().w_full().gap_2().child(line(passkey.name.clone(), detail)).when(more, |row| row.child(remove)));
         }
@@ -348,12 +465,10 @@ impl Robos {
 
         let recovery =
             section("recovery_codes").child(self.hint(format!("{}: {}", text("codes_left"), access.recovery).into(), cx));
-        let recovery =
-            recovery.children(self.access.codes.as_ref().map(|codes| self.render_codes(codes, cx))).when(WEB, |list| {
-                list.child(Button::new("codes-new").small().disabled(busy).label(text("new_codes")).on_click(
-                    cx.listener(|this, _, window, cx| this.call_with_passkey(Call::NewRecovery, Pending::Access, window, cx)),
-                ))
-            });
+        let new = Button::new("codes-new").small().disabled(busy).label(text("new_codes"));
+        let new = new
+            .on_click(cx.listener(|this, _, window, cx| this.call_with_passkey(Call::NewRecovery, Pending::Access, window, cx)));
+        let recovery = recovery.children(self.access.codes.as_ref().map(|codes| self.render_codes(codes, cx))).child(new);
 
         let address = format!("{}/mcp", self.settings.hub.trim_end_matches('/'));
         let programs = section("programs").child(self.hint(text("programs_hint").replace("{}", &address).into(), cx));
@@ -370,10 +485,8 @@ impl Robos {
                 this.call_with_passkey(Call::NewKey { name }, Pending::Access, window, cx);
             }
         }));
-        let programs = programs.when(WEB, |list| {
-            let name = Input::new(&self.access.program).small().aria_label(text("program_name"));
-            list.child(h_flex().gap_2().child(div().w(px(200.)).child(name)).child(create))
-        });
+        let name = Input::new(&self.access.program).small().aria_label(text("program_name"));
+        let programs = programs.child(h_flex().gap_2().child(div().w(px(200.)).child(name)).child(create));
 
         let events = access.events.iter().map(|event| {
             let what = language.get(&format!("event_{}", event.what));
@@ -386,7 +499,7 @@ impl Robos {
         let leave = leave.on_click(cx.listener(|this, _, window, cx| this.leave(window, cx)));
         page.child(pair)
             .child(section("logged_in").children(keys).child(leave))
-            .child(section("passkeys").children(passkeys).when(WEB, |list| list.child(add)))
+            .child(section("passkeys").children(passkeys).child(if WEB { add } else { self.hint(text("passkey_browser"), cx) }))
             .child(programs)
             .child(recovery)
             .child(events)

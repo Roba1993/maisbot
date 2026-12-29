@@ -3,7 +3,6 @@ resolver = "3"
 members = ["crates/*"]
 # The interface is large; it is built on its own with `-p robos-ui`.
 default-members = ["crates/api", "crates/bridge", "crates/cli", "crates/hub", "crates/init", "crates/pair", "crates/protocol", "crates/runner", "crates/vm"]
-exclude = ["spike"]
 
 [workspace.package]
 version = "0.1.0"

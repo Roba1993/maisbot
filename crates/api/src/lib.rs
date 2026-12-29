@@ -415,6 +415,8 @@ pub struct PairInfo {
     pub kind: AccessKind,
     pub name: String,
     pub address: String,
+    /// It already has a key and asks to confirm sensitive changes, see `Call::AskProof`.
+    pub proof: bool,
 }
 
 /// Why a connection is refused that has no valid login.
@@ -553,7 +555,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 7;
+pub const API_VERSION: u32 = 8;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -634,9 +636,16 @@ pub enum Call {
     AllowPair {
         code: String,
     },
+    /// Programs without passkeys ask this way for the confirmation that a call needs. The user gives it in a browser.
+    /// The answer is `Reply::Proof`, or nothing if the last confirmation is still fresh.
+    AskProof,
+    /// Waits a while for that confirmation. The program asks again until it has one.
+    AwaitProof,
+    /// What the hub otherwise sends by itself on an open connection.
+    Overview,
     /// Gives the own key back.
     LogOut,
-    /// Takes a key away.
+    /// Takes a key away. Other programs than browsers need a confirmation for keys that are not their own.
     Revoke {
         id: String,
     },
@@ -871,6 +880,14 @@ pub enum Reply {
     Load(Vec<DeviceLoad>),
     Access(Access),
     Pair(PairInfo),
+    /// The page for the confirmation and the code that it shows.
+    Proof {
+        code: String,
+        link: String,
+    },
+    /// Whether the confirmation has come.
+    Proven(bool),
+    Overview(Overview),
     Recovery(Vec<String>),
     /// Shown once; the hub does not keep it.
     Key(String),
@@ -884,6 +901,35 @@ pub enum Reply {
         port: u16,
         path: String,
     },
+}
+
+/// The browser's name and number of a key that types nothing.
+pub fn special_key(key: &str) -> Option<(&'static str, u32)> {
+    Some(match key {
+        "enter" => ("Enter", 13),
+        "tab" => ("Tab", 9),
+        "escape" => ("Escape", 27),
+        "backspace" => ("Backspace", 8),
+        "delete" => ("Delete", 46),
+        "left" => ("ArrowLeft", 37),
+        "up" => ("ArrowUp", 38),
+        "right" => ("ArrowRight", 39),
+        "down" => ("ArrowDown", 40),
+        "home" => ("Home", 36),
+        "end" => ("End", 35),
+        "pageup" => ("PageUp", 33),
+        "pagedown" => ("PageDown", 34),
+        _ => return None,
+    })
+}
+
+/// Previews have the host of the hub but their own port, so their pages cannot read the data of the interface.
+pub fn preview_url(hub: &str, port: u16, path: &str) -> Option<String> {
+    let (scheme, rest) = hub.trim().split_once("://").unwrap_or(("http", hub.trim()));
+    let host = rest.split('/').next()?;
+    // An IPv6 address has colons inside its brackets.
+    let end = host.rfind(':').filter(|colon| host.rfind(']').is_none_or(|bracket| bracket < *colon)).unwrap_or(host.len());
+    (!host[..end].is_empty()).then(|| format!("{scheme}://{}:{port}{path}", &host[..end]))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -918,6 +964,15 @@ pub enum ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_open_on_their_own_port() {
+        let url = |hub| preview_url(hub, 8471, "/x");
+        assert_eq!(url("http://a.b:8470/").as_deref(), Some("http://a.b:8471/x"));
+        assert_eq!(url("https://a.b").as_deref(), Some("https://a.b:8471/x"));
+        assert_eq!(url("http://[::1]:8470").as_deref(), Some("http://[::1]:8471/x"));
+        assert_eq!(url("http://"), None);
+    }
 
     #[test]
     fn only_names_on_the_internet_can_be_allowed() {

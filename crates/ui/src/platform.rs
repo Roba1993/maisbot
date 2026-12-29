@@ -48,15 +48,6 @@ pub fn socket_url(hub: &str) -> String {
     format!("{address}/client")
 }
 
-/// Previews have the host of the hub but their own port, so their pages cannot read this one's data.
-pub fn preview_url(hub: &str, port: u16, path: &str) -> Option<String> {
-    let (scheme, rest) = hub.trim().split_once("://").unwrap_or(("http", hub.trim()));
-    let host = rest.split('/').next()?;
-    // An IPv6 address has colons inside its brackets.
-    let end = host.rfind(':').filter(|colon| host.rfind(']').is_none_or(|bracket| bracket < *colon)).unwrap_or(host.len());
-    (!host[..end].is_empty()).then(|| format!("{scheme}://{}:{port}{path}", &host[..end]))
-}
-
 #[cfg(not(target_family = "wasm"))]
 mod native {
     use std::{env, fs, path::PathBuf, time::Duration};
@@ -111,6 +102,10 @@ mod native {
             send.unbounded_send(result).ok();
         });
         steps
+    }
+
+    pub fn linked_code() -> Option<String> {
+        None
     }
 
     fn path() -> Option<PathBuf> {
@@ -211,6 +206,14 @@ mod web {
         serde_json::from_str(&answer.as_string().unwrap_or_default()).map_err(|error| error.to_string())
     }
 
+    /// The code in the address if a program sent the user here. It is gone after a reload.
+    pub fn linked_code() -> Option<String> {
+        let location = window()?.location();
+        let code = location.hash().ok()?.strip_prefix("#confirm=")?.to_owned();
+        location.set_hash("").ok();
+        Some(code)
+    }
+
     pub fn pair(_: &str) -> UnboundedReceiver<Paired> {
         unbounded().1
     }
@@ -244,9 +247,9 @@ pub fn now() -> i64 {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use native::{connect, load, page, pair, save};
+pub use native::{connect, linked_code, load, page, pair, save};
 #[cfg(target_family = "wasm")]
-pub use web::{connect, load, page, pair, save};
+pub use web::{connect, linked_code, load, page, pair, save};
 
 #[cfg(test)]
 mod tests {
@@ -257,14 +260,5 @@ mod tests {
         assert_eq!(socket_url("https://a.b/"), "wss://a.b/client");
         assert_eq!(socket_url("http://a:1"), "ws://a:1/client");
         assert_eq!(socket_url("a:1"), "ws://a:1/client");
-    }
-
-    #[test]
-    fn previews_open_on_their_own_port() {
-        let url = |hub| preview_url(hub, 8471, "/x");
-        assert_eq!(url("http://a.b:8470/").as_deref(), Some("http://a.b:8471/x"));
-        assert_eq!(url("https://a.b").as_deref(), Some("https://a.b:8471/x"));
-        assert_eq!(url("http://[::1]:8470").as_deref(), Some("http://[::1]:8471/x"));
-        assert_eq!(url("http://"), None);
     }
 }

@@ -1,7 +1,7 @@
-//! Command line for the hub, until the real interface exists.
+//! Command line for the hub. It can do what the interface can do, except for speaking and listening.
 use std::{
     env,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, IsTerminal, Read, Write, stdin, stdout},
     process::exit,
     time::Duration,
 };
@@ -9,120 +9,109 @@ use std::{
 use anyhow::{Context, Result, bail};
 use robos_pair::{Login, pair};
 use robos_protocol::{
-    AccessKind, Call, Created, Entry, ExecRequest, ExecResult, ExecSpec, FolderPlace, FolderPlan, NewProject, NewSession,
-    PairRequest, ProjectInfo, Record, Reply, SessionInfo, TurnRequest, TurnStarted, decode, encode,
+    AccessKind, Call, DeviceLoad, Entry, ExecResult, ExecSpec, FolderPlace, FolderPlan, Internet, Load, NewProject, NewSession,
+    Overview, PairRequest, Permission, Record, Reply, TurnRequest, TurnStarted, preview_url,
 };
-use serde::{Serialize, de::DeserializeOwned};
-use serde_bytes::ByteBuf;
 
-const HELP: &str = "robos login <address>                                 connect this program to a hub
-robos logout                                          give the key back
-robos status
-robos sessions                                        list all sessions
-robos projects                                        list all projects
-robos project <name> [<device> <folder>]              create a project, if wanted from a folder of a device
-robos folders <device> [folder]                       list folders that the device allows
-robos scan <device> <folder>                          show what a project from this folder would copy
-robos new <project> <session> [device]                create a session, if wanted on a certain device
-robos turn <session> <AI> [--model M] <text>          give claude, codex or another AI a task and watch it
-robos log <session> [--follow]                        show the stored history
-robos stop <session>                                  stop the current and all waiting tasks
-robos diff <session>                                  show all changes since the start
-robos apply <session> [--write]                       show what would change in the project's folder, or change it
-robos delete <session>                                delete its history, files and VM for good
-robos undo <session>                                  take back the last change of the folder
-robos preview <session> <port>                        open a port of the VM through the hub
-robos exec <session> <command> [arguments]            run a command in the VM
-robos latency <session>                               measure hub to VM and back
+use crate::{
+    hub::{Hub, unexpected},
+    words::{ask, confirm, flag, length, line, now, plain, size},
+};
 
-Projects, sessions and devices are named by their id or name. A task goes on if this program ends.
-The key is kept in ~/.robos/cli.json; ROBOS_LOGIN names another file.";
+mod access;
+mod ais;
+mod hub;
+mod live;
+mod tools;
+mod words;
 
-struct Hub {
-    url: String,
-    key: String,
-}
+const HELP: &str = "robos login <address>                             connect this program to a hub
+robos logout                                      give the key back
+robos status                                      devices, AIs, limits and what is going on
+robos load                                        what devices and VMs use
+robos usage [days]                                tokens by project and AI, usually of 30 days
 
-impl Hub {
-    fn send(&self, path: &str, body: Option<(&str, Vec<u8>)>) -> Result<Box<dyn Read>> {
-        let url = format!("{}{path}", self.url);
-        let auth = format!("Bearer {}", self.key);
-        let response = match body {
-            Some((kind, data)) => ureq::post(&url)
-                .config()
-                .http_status_as_error(false)
-                .build()
-                .header("authorization", &auth)
-                .header("content-type", kind)
-                .send(&data[..]),
-            None => ureq::get(&url).config().http_status_as_error(false).build().header("authorization", &auth).call(),
-        }
-        .context("the hub does not answer")?;
-        let status = response.status();
-        let mut reader = response.into_body().into_reader();
-        if !status.is_success() {
-            let mut text = String::new();
-            reader.read_to_string(&mut text).ok();
-            bail!("hub: {status} {text}");
-        }
-        Ok(Box::new(reader))
-    }
+Projects
+robos projects                                    list them
+robos project new <name> [<device> <folder>]      create one, if wanted from a folder of a device
+robos project rename <project> <name>
+robos project internet <project> all|none|<names> where its new VMs may connect to, such as example.com
+robos project delete <project>                    with all its sessions
+robos folders <device> [folder]                   list folders that the device allows
+robos scan <device> <folder>                      show what a project from this folder would copy
 
-    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        Ok(serde_json::from_reader(self.send(path, None)?)?)
-    }
+Sessions
+robos sessions                                    list them
+robos new <project> <session> [device]            create one, if wanted on a certain device
+robos rename <session> <name>
+robos delete <session>                            delete its history, files and VM for good
+robos turn <session> <AI> [--model M] <text>      give an AI a task and watch it
+robos log <session> [--follow]                    show the history, and what else happens
+robos answer <session> once|session|no            answer the agent's question whether it may use a tool
+robos stop <session>                              stop the current and all waiting tasks
+robos diff <session> [from] [to]                  show changes, if wanted between two numbered states
+robos files <session>                             list the files
+robos file <session> <path>                       show a file
+robos apply <session> [--write]                   show what would change in the project's folder, or change it
+robos undo <session>                              take back the last change of the folder
 
-    fn create(&self, path: &str, request: &impl Serialize) -> Result<()> {
-        let answer = self.send(path, Some(("application/json", serde_json::to_vec(request)?)))?;
-        println!("{}", serde_json::from_reader::<_, Created>(answer)?.id);
-        Ok(())
-    }
+VM of a session
+robos console <session>                           open a shell
+robos exec <session> <command> [arguments]        run a single command
+robos preview <session> <port>                    open a port of the VM through the hub
+robos browser <session> [steps]                   use its browser. Steps: open <address>, back, forward, reload,
+                                                  click <x> <y>, type <text>, key <name>, scroll <pixels>,
+                                                  picture <file>; the page has 1280 x 800 pixels
+robos latency <session>                           measure hub to VM and back
 
-    fn call(&self, call: &Call) -> Result<Reply> {
-        let answer = self.send("/api/call", Some(("application/json", serde_json::to_vec(call)?)))?;
-        serde_json::from_reader(answer).context("unreadable answer")
-    }
+AIs
+robos ais                                         list them with logins, limits and models
+robos ai login <AI> [--console|--key]             log in with a subscription, or to pay by use
+robos ai logout|cancel <AI>                       log out, or give up a login that has started
+robos ai add <name> <address> [--context N] [--key]
+                                                  add a server with an OpenAI interface, such as Ollama
+robos ai change <AI> [--name N] [--address A] [--context N] [--key|--no-key]
+robos ai models <AI>                              ask an own server for its models again
+robos ai show|hide <AI> <model>                   whether a model is offered for tasks
+robos ai standard <AI> [model]                    the model for tasks without one
+robos ai on|off|delete <AI>
 
-    fn session(&self, name: &str) -> Result<String> {
-        let all: Vec<SessionInfo> = self.get("/api/sessions")?;
-        find("session", name, all.into_iter().map(|s| (s.id, s.title)))
-    }
+Tools for the agents
+robos tools                                       list them
+robos tool add <name> http <address>|vm <command>|plugin <file>|robos [options]
+robos tool change <tool> [http <address>|vm <command>|plugin <file>] [options]
+                                                  options: --name N, --project P|all, --ask always|changes|never,
+                                                  --key, --no-key
+robos tool login <tool>                           log in at an MCP server
+robos tool test|log|source|on|off|delete <tool>
 
-    fn project(&self, name: &str) -> Result<String> {
-        let all: Vec<ProjectInfo> = self.get("/api/projects")?;
-        find("project", name, all.into_iter().map(|p| (p.id, p.name)))
-    }
+Access
+robos access                                      who is logged in, passkeys and last events
+robos allow <code>                                connect the device or program that shows this code
+robos block <login>                               take the key of a device, browser or program away
+robos new-key <name>                              create a key for a program that uses robos as a tool
+robos remove-passkey <passkey>
+robos new-recovery                                replace the recovery codes
 
-    fn device(&self, name: &str) -> Result<String> {
-        let status: serde_json::Value = self.get("/api/status")?;
-        let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
-        let devices = status["devices"].as_array().cloned().unwrap_or_default();
-        find("connected device", name, devices.iter().map(|d| (text(&d["id"]), text(&d["name"]))))
-    }
-
-    fn exec(&self, session: &str, spec: ExecSpec, stdin: Vec<u8>) -> Result<ExecResult> {
-        let request = ExecRequest { session: session.into(), spec, stdin: ByteBuf::from(stdin) };
-        let mut data = Vec::new();
-        self.send("/api/exec", Some(("application/msgpack", encode(&request))))?.read_to_end(&mut data)?;
-        decode(&data)
-    }
-}
-
-/// The id of the only thing with this id or name.
-fn find(kind: &str, wanted: &str, all: impl Iterator<Item = (String, String)>) -> Result<String> {
-    let mut found: Vec<String> = all.filter(|(id, name)| id == wanted || name == wanted).map(|(id, _)| id).collect();
-    match found.len() {
-        0 => bail!("there is no {kind} {wanted}"),
-        1 => Ok(found.remove(0)),
-        _ => bail!("several have this name, use an id: {}", found.join(" ")),
-    }
-}
+Things are named by their id or name, sessions also as project/session. A task goes on if this program ends.
+--yes answers questions before something is deleted. --key asks for a key, or reads it from the input.
+Changes that need your passkey show a page to open in a browser. The key of this program is kept in
+~/.robos/cli.json; ROBOS_LOGIN names another file.";
 
 fn show_plan(plan: &FolderPlan) {
     for file in &plan.files {
         println!("{:9} {}", format!("{:?}", file.state).to_lowercase(), file.path);
     }
     println!("{}", if plan.written { "written" } else { "nothing was written" });
+}
+
+/// Files go to other programs as they are, but cannot control the terminal.
+fn write_out(data: &[u8]) -> Result<()> {
+    let mut out = stdout().lock();
+    if out.is_terminal() {
+        return Ok(out.write_all(plain(&String::from_utf8_lossy(data)).as_bytes())?);
+    }
+    Ok(out.write_all(data)?)
 }
 
 fn show(result: ExecResult) -> Result<()> {
@@ -136,28 +125,68 @@ fn show(result: ExecResult) -> Result<()> {
 
 fn print(record: &Record) {
     match &record.entry {
-        Entry::User { ai, text } => println!("[{}] to {ai}: {text}\n", record.seq),
-        Entry::Text { text } => println!("{text}\n"),
-        Entry::Tool { name, detail } => println!("  > {name} {detail}"),
-        Entry::Waiting { reason } => println!("[waiting] {reason}"),
+        Entry::User { ai, text } => println!("[{}] to {}: {}\n", record.seq, plain(ai), plain(text)),
+        Entry::Text { text } => println!("{}\n", plain(text)),
+        Entry::Tool { name, detail } => println!("  > {} {}", plain(name), plain(detail)),
+        Entry::Waiting { reason } => println!("[waiting] {}", plain(reason)),
         Entry::Saved { number, files } => println!("[saved] state {number}, {files} files changed"),
-        Entry::Ask { tool, detail, .. } => println!("[question] may the agent use {tool}? Answer in the interface.\n{detail}"),
+        Entry::Ask { tool, detail, .. } => {
+            println!("[question] may the agent use {}?\n{}", plain(tool), plain(detail));
+        }
         Entry::Answered { allowed, .. } => println!("[{}]", if *allowed { "allowed" } else { "not allowed" }),
-        Entry::Note { text } => println!("[note] {text}"),
+        Entry::Note { text } => println!("[note] {}", plain(text)),
         Entry::Done { usage } => println!("[done] {} tokens in, {} out", usage.input, usage.output),
-        Entry::Failed { error } => println!("[failed] {error}"),
+        Entry::Failed { error } => println!("[failed] {}", plain(error)),
         Entry::Stopped => println!("[stopped]"),
         Entry::Interrupted => println!("[interrupted] the hub or the agents were restarted; send a message to go on"),
     }
+}
+
+/// The question that still waits for an answer.
+fn open_question(records: &[Record]) -> Option<&str> {
+    records.iter().fold(None, |open, record| match &record.entry {
+        Entry::Ask { id, .. } => Some(id.as_str()),
+        Entry::Answered { .. } => None,
+        end if end.is_end() => None,
+        _ => open,
+    })
+}
+
+fn permission(word: &str) -> Result<Permission> {
+    Ok(match word {
+        "o" | "once" | "y" | "yes" => Permission::Once,
+        "s" | "session" => Permission::Session,
+        "n" | "no" => Permission::No,
+        _ => bail!("the answer is once, session or no"),
+    })
+}
+
+/// Lets the user answer right here, if there is one.
+fn answer(hub: &Hub, session: &str, id: &str) -> Result<()> {
+    if !stdin().is_terminal() {
+        println!("Answer with: robos answer {session} once|session|no");
+        return Ok(());
+    }
+    let permission = loop {
+        match permission(&ask("Allow it once, for the whole session, or not? [o/s/n] ")?.to_lowercase()) {
+            Ok(permission) => break permission,
+            Err(error) => eprintln!("{error}"),
+        }
+    };
+    // Somebody may have answered elsewhere meanwhile, or the task has ended.
+    if let Err(error) = hub.call(&Call::Permit { session: session.into(), id: id.into(), permission }) {
+        eprintln!("{error}");
+    }
+    Ok(())
 }
 
 /// Prints what comes after `after`, until `done` says so. Finds its place again if the hub restarts.
 fn follow(hub: &Hub, session: &str, mut after: i64, done: impl Fn(&Record) -> bool) -> Result<Entry> {
     let mut failures = 0;
     loop {
-        if let Ok(answer) = hub.send(&format!("/api/events/{session}?follow=true&after={after}"), None) {
+        if let Ok(events) = hub.send(&format!("/api/events/{session}?follow=true&after={after}"), None) {
             failures = 0;
-            for line in BufReader::new(answer).lines() {
+            for line in BufReader::new(events).lines() {
                 let Ok(line) = line else { break };
                 if line.is_empty() {
                     continue;
@@ -167,6 +196,9 @@ fn follow(hub: &Hub, session: &str, mut after: i64, done: impl Fn(&Record) -> bo
                 print(&record);
                 if done(&record) {
                     return Ok(record.entry);
+                }
+                if let Entry::Ask { id, .. } = &record.entry {
+                    answer(hub, session, id)?;
                 }
             }
         }
@@ -196,18 +228,146 @@ fn turn(hub: &Hub, session: &str, ai: &str, rest: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn log(hub: &Hub, session: &str) -> Result<i64> {
-    let mut last = 0;
-    for line in BufReader::new(hub.send(&format!("/api/events/{session}"), None)?).lines() {
-        let record: Record = serde_json::from_str(&line?)?;
-        print(&record);
-        last = record.seq;
+fn history(hub: &Hub, session: &str) -> Result<Vec<Record>> {
+    let lines = BufReader::new(hub.send(&format!("/api/events/{session}"), None)?).lines();
+    lines.map(|line| Ok(serde_json::from_str(&line?)?)).collect()
+}
+
+fn status(hub: &Hub) -> Result<()> {
+    let Overview { projects, sessions, devices, agents, ais, limits, .. } = hub.overview()?;
+    println!("Devices");
+    for device in &devices {
+        let state = match device.max_vms.filter(|_| device.online) {
+            Some(count) => format!("connected, up to {count} VMs"),
+            None => "not connected".into(),
+        };
+        println!("  {}: {state}", plain(&device.name));
     }
-    Ok(last)
+    println!("AIs{}", if agents { "" } else { " (the agents are not ready)" });
+    for ai in &ais {
+        println!("  {}: {}", plain(&ai.name), ais::state(ai));
+        ais::limits(&limits, &ai.id).iter().for_each(|limit| println!("    {limit}"));
+    }
+    println!("Sessions: {} in {} projects", sessions.len(), projects.len());
+    for session in sessions.iter().filter(|session| session.working || session.asks || session.waiting > 0) {
+        println!("  {}: {}", plain(&session.title), doing(session.asks, session.working, session.waiting));
+    }
+    Ok(())
+}
+
+fn doing(asks: bool, working: bool, waiting: i64) -> String {
+    let now = match (asks, working) {
+        (true, _) => "waits for your answer",
+        (_, true) => "working",
+        _ => "idle",
+    };
+    if waiting > 0 { format!("{now}, {waiting} tasks wait") } else { now.into() }
+}
+
+fn sessions(hub: &Hub) -> Result<()> {
+    let Overview { projects, sessions, .. } = hub.overview()?;
+    for project in &projects {
+        for session in sessions.iter().filter(|session| session.project == project.id) {
+            let state = doing(session.asks, session.working, session.waiting);
+            let saved = session.saved.map_or("no files".into(), |number| format!("state {number}"));
+            let device = session.device.as_deref().unwrap_or("no device");
+            let failed = if session.failed { "last task failed" } else { "" };
+            println!("{}/{}: {}", plain(&project.name), plain(&session.title), line([&state, failed, &saved, device]));
+            println!("  id {}", session.id);
+        }
+    }
+    Ok(())
+}
+
+fn projects(hub: &Hub) -> Result<()> {
+    for project in hub.overview()?.projects {
+        let folder = project.folder.map_or(String::new(), |folder| format!("folder {}", folder.path));
+        let internet = match &project.internet {
+            Internet::All => "internet".into(),
+            Internet::None => "no internet".into(),
+            Internet::Only(hosts) => format!("only {}", hosts.join(" ")),
+        };
+        let role = format!("{:?}", project.role).to_lowercase();
+        println!("{}: {}\n  id {}", plain(&project.name), line([&role, &folder, &internet]), project.id);
+    }
+    Ok(())
+}
+
+fn change_project(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
+    match words {
+        ["new", name] => hub.create(&Call::CreateProject(NewProject { name: (*name).into(), folder: None }))?,
+        ["new", name, device, path] => {
+            let folder = Some(FolderPlace { device: hub.device(device)?, path: (*path).into() });
+            hub.create(&Call::CreateProject(NewProject { name: (*name).into(), folder }))?;
+        }
+        ["rename", project, name] => {
+            let project = hub.project(project)?;
+            hub.call(&Call::ChangeProject { project: project.id, name: (*name).into(), internet: project.internet })?;
+        }
+        ["internet", project, hosts @ ..] if !hosts.is_empty() => {
+            let project = hub.project(project)?;
+            let internet = match hosts {
+                ["all"] => Internet::All,
+                ["none"] => Internet::None,
+                hosts => Internet::only(&hosts.join(" ")),
+            };
+            hub.call(&Call::ChangeProject { project: project.id, name: project.name, internet })?;
+        }
+        ["delete", project] => {
+            let project = hub.project(project)?;
+            let question = "with the history, files and VMs of all its sessions? A folder on a device stays as it is.";
+            confirm(&format!("Delete the project {} {question}", plain(&project.name)), yes)?;
+            hub.call(&Call::DeleteProject { project: project.id })?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn show_load(name: &str, load: &Load) {
+    let memory = format!("memory {} of {}", size(load.memory), size(load.memory_total));
+    let disk = format!("disk {} of {}", size(load.disk), size(load.disk_total));
+    let network = format!("network {}/s in, {}/s out", size(load.received), size(load.sent));
+    let up = format!("up {}", length(load.uptime as i64 * 1000));
+    println!("{}: {}", plain(name), line([&format!("CPU {}%", load.cpu), &memory, &disk, &network, &up]));
+}
+
+fn load(hub: &Hub) -> Result<()> {
+    let Reply::Load(devices) = hub.call(&Call::Load { after: now() })? else { return unexpected() };
+    let sessions = hub.overview()?.sessions;
+    for DeviceLoad { name, max_vms, load, vms, .. } in devices {
+        match load {
+            Some(load) => show_load(&name, &load.now),
+            None => println!("{}", plain(&name)),
+        }
+        println!("  {} of {max_vms} VMs", vms.len());
+        for (id, load) in vms {
+            let title = sessions.iter().find(|session| session.id == id).map_or(&*id, |session| &session.title);
+            show_load(&format!("  {title}"), &load.now);
+        }
+    }
+    Ok(())
+}
+
+fn usage(hub: &Hub, days: i64) -> Result<()> {
+    let since = now().saturating_sub(days.saturating_mul(24 * 3600 * 1000));
+    let Reply::Usage(rows) = hub.call(&Call::Usage { since })? else { return unexpected() };
+    let projects = hub.overview()?.projects;
+    for row in rows {
+        let project = projects.iter().find(|project| project.id == row.project).map_or("?", |project| &project.name);
+        let ai = if row.ai.is_empty() { "deleted AI" } else { &row.ai };
+        let (tokens, turns) =
+            (format!("{} tokens in, {} out", row.usage.input, row.usage.output), format!("{} tasks", row.turns));
+        println!("{}", line([project, ai, &turns, &tokens]));
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    // Tasks and commands for the VM may contain the same word.
+    let own = !matches!(args.first().map(String::as_str), Some("turn" | "exec" | "browser"));
+    let yes = own && flag(&mut args, "--yes");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(words[..], [] | ["help" | "--help" | "-h"]) {
         println!("{HELP}");
@@ -227,117 +387,180 @@ fn main() -> Result<()> {
     }
     let Login { hub: url, key } = Login::load(&file).context("not connected yet; run: robos login <address>")?;
     let hub = Hub { url, key };
-    match words[..] {
+    let known = match words[..] {
         ["logout"] => {
             hub.call(&Call::LogOut)?;
-            Ok(std::fs::remove_file(&file)?)
+            std::fs::remove_file(&file)?;
+            true
         }
-        ["status"] => {
-            std::io::copy(&mut hub.send("/api/status", None)?, &mut std::io::stdout())?;
-            println!();
-            Ok(())
+        ["ai", ..] => ais::run(&hub, rest(&args, yes))?,
+        ["tool", ..] => tools::run(&hub, rest(&args, yes))?,
+        ["project", ref words @ ..] => change_project(&hub, words, yes)?,
+        ["allow" | "block" | "remove-passkey" | "new-key" | "new-recovery", ..] => {
+            let mut words = args.clone();
+            words.extend(yes.then(|| "--yes".into()));
+            access::run(&hub, words)?
         }
-        ["sessions"] => {
-            for info in hub.get::<Vec<SessionInfo>>("/api/sessions")? {
-                let state = if info.working { "working" } else { "idle" };
-                let saved = info.saved.map_or("no files".into(), |number| format!("state {number}"));
-                let device = info.device.as_deref().unwrap_or("no device");
-                println!("{}: {state}, {} tasks, {} waiting, {saved}, on {device}", info.title, info.turns, info.waiting);
-            }
-            Ok(())
+        ["turn", session, ai, ..] => turn(&hub, &hub.session(session)?, ai, &args[3..]).map(|()| true)?,
+        ["exec", session, _, ..] => {
+            show(hub.exec(&hub.session(session)?, ExecSpec::new(args[2..].to_vec()), Vec::new())?).map(|()| true)?
         }
-        ["projects"] => {
-            for project in hub.get::<Vec<ProjectInfo>>("/api/projects")? {
-                println!("{} {} ({:?})", project.id, project.name, project.role);
-            }
-            Ok(())
+        ["browser", session, ..] => {
+            let steps = live::steps(&args[2..])?;
+            live::browser(&hub, hub.session(session)?, steps).map(|()| true)?
         }
-        ["project", name] => hub.create("/api/projects", &NewProject { name: name.into(), folder: None }),
-        ["project", name, device, path] => {
-            let folder = Some(FolderPlace { device: hub.device(device)?, path: path.into() });
-            hub.create("/api/projects", &NewProject { name: name.into(), folder })
-        }
+        _ => general(&hub, &words)? || session(&hub, &words, yes)?,
+    };
+    if !known {
+        bail!("unknown command, or something is missing or too much; see: robos help");
+    }
+    Ok(())
+}
+
+/// The words after the first, with `--yes` back at the end.
+fn rest(args: &[String], yes: bool) -> Vec<String> {
+    args[1..].iter().cloned().chain(yes.then(|| "--yes".into())).collect()
+}
+
+/// Commands for no certain session. Tells whether it was one.
+fn general(hub: &Hub, words: &[&str]) -> Result<bool> {
+    match *words {
+        ["status"] => status(hub)?,
+        ["load"] => load(hub)?,
+        ["usage"] => usage(hub, 30)?,
+        ["usage", days] => usage(hub, days.parse().context("the days are a number")?)?,
+        ["sessions"] => sessions(hub)?,
+        ["projects"] => projects(hub)?,
+        ["ais"] => ais::list(hub)?,
+        ["tools"] => tools::list(hub)?,
+        ["access"] => access::list(hub)?,
         ["new", project, title, ref device @ ..] if device.len() < 2 => {
             let device = device.first().map(|name| hub.device(name)).transpose()?;
-            hub.create("/api/sessions", &NewSession { project: hub.project(project)?, title: title.into(), device })
-        }
-        ["log", session] => log(&hub, &hub.session(session)?).map(drop),
-        ["log", session, "--follow"] => {
-            let last = log(&hub, &hub.session(session)?)?;
-            follow(&hub, &hub.session(session)?, last, |_| false).map(drop)
-        }
-        ["stop", session] => {
-            hub.send(&format!("/api/stop/{}", hub.session(session)?), Some(("application/json", Vec::new()))).map(drop)
-        }
-        ["turn", session, ai, ..] => turn(&hub, &hub.session(session)?, ai, &args[3..]),
-        ["diff", session] => {
-            std::io::copy(&mut hub.send(&format!("/api/diff/{}", hub.session(session)?), None)?, &mut std::io::stdout())?;
-            Ok(())
-        }
-        ["preview", session, port] => {
-            let port = port.parse().context("the port is a number")?;
-            let Reply::Preview { port, path } = hub.call(&Call::Preview { session: hub.session(session)?, port })? else {
-                bail!("unexpected answer")
-            };
-            println!("port {port} of the hub: {path}");
-            Ok(())
+            hub.create(&Call::CreateSession(NewSession { project: hub.project(project)?.id, title: title.into(), device }))?;
         }
         ["folders", device] | ["folders", device, _] => {
-            let call = Call::Folders { device: hub.device(device)?, path: args.get(2).cloned() };
-            let Reply::Folders(list) = hub.call(&call)? else { bail!("unexpected answer") };
+            let call = Call::Folders { device: hub.device(device)?, path: words.get(2).map(|path| path.to_string()) };
+            let Reply::Folders(list) = hub.call(&call)? else { return unexpected() };
             for folder in list.folders {
-                println!("{}{}", folder.path, if folder.git { "  (Git)" } else { "" });
+                println!("{}{}", plain(&folder.path), if folder.git { "  (Git)" } else { "" });
             }
-            Ok(())
         }
         ["scan", device, path] => {
             let place = FolderPlace { device: hub.device(device)?, path: path.into() };
-            let Reply::Folder(info) = hub.call(&Call::ScanFolder(place))? else { bail!("unexpected answer") };
-            println!(
-                "{} files, {:.1} MB{}",
-                info.files,
-                info.bytes as f64 / 1e6,
-                if info.git { ", with Git history" } else { "" }
-            );
+            let Reply::Folder(info) = hub.call(&Call::ScanFolder(place))? else { return unexpected() };
+            println!("{} files, {}{}", info.files, size(info.bytes), if info.git { ", with Git history" } else { "" });
             for (text, paths) in [
                 ("left out, looks secret", info.secrets),
                 ("looks secret, but is in the Git history", info.known_secrets),
                 ("left out, own repository or not readable", info.skipped),
             ] {
-                paths.iter().for_each(|path| println!("{text}: {path}"));
+                paths.iter().for_each(|path| println!("{text}: {}", plain(path)));
             }
-            Ok(())
         }
-        ["apply", session] | ["apply", session, "--write"] => {
-            let session = hub.session(session)?;
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Commands for a session. Tells whether it was one.
+fn session(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
+    let [command, name, rest @ ..] = words else { return Ok(false) };
+    let number = |text: &str| text.parse::<i64>().context("states are numbers");
+    let id = || hub.session(name);
+    match (*command, rest) {
+        ("log", []) => history(hub, &id()?)?.iter().for_each(print),
+        ("log", ["--follow"]) => {
+            let id = id()?;
+            let records = history(hub, &id)?;
+            records.iter().for_each(print);
+            if let Some(question) = open_question(&records) {
+                answer(hub, &id, question)?;
+            }
+            follow(hub, &id, records.last().map_or(0, |record| record.seq), |_| false)?;
+        }
+        ("answer", [word]) => {
+            let (permission, session) = (permission(word)?, id()?);
+            let records = history(hub, &session)?;
+            let question = open_question(&records).context("the agent has no question")?;
+            hub.call(&Call::Permit { session, id: question.into(), permission })?;
+        }
+        ("stop", []) => drop(hub.call(&Call::Stop { session: id()? })?),
+        ("rename", [title]) => drop(hub.call(&Call::RenameSession { session: id()?, title: (*title).into() })?),
+        ("delete", []) => {
+            let info = hub.session_info(name)?;
+            confirm(&format!("Delete the session {} with its history, files and VM?", plain(&info.title)), yes)?;
+            hub.call(&Call::DeleteSession { session: info.id })?;
+        }
+        ("diff", []) => {
+            let mut patch = Vec::new();
+            hub.send(&format!("/api/diff/{}", id()?), None)?.read_to_end(&mut patch)?;
+            write_out(&patch)?;
+        }
+        ("diff", [from, to @ ..]) if to.len() < 2 => {
+            let to = to.first().map(|to| number(to)).transpose()?;
+            let call = Call::Diff { session: id()?, from: Some(number(from)?), to };
+            let Reply::Diff(patch) = hub.call(&call)? else { return unexpected() };
+            write_out(patch.as_bytes())?;
+        }
+        ("files", []) => {
+            let Reply::Files(paths) = hub.call(&Call::Files { session: id()? })? else { return unexpected() };
+            paths.iter().for_each(|path| println!("{}", plain(path)));
+        }
+        ("file", [path]) => {
+            let call = Call::File { session: id()?, path: (*path).into() };
+            let Reply::File(text) = hub.call(&call)? else { return unexpected() };
+            write_out(text.context("the file does not exist, is no text or is too large to show")?.as_bytes())?;
+        }
+        ("apply", [] | ["--write"]) => {
+            let session = id()?;
             let Reply::Plan { mut plan, commit } = hub.call(&Call::Apply { session: session.clone(), commit: None })? else {
-                bail!("unexpected answer")
+                return unexpected();
             };
-            if args.len() == 3 {
+            if !rest.is_empty() {
                 let Reply::Plan { plan: done, .. } = hub.call(&Call::Apply { session, commit: Some(commit) })? else {
-                    bail!("unexpected answer")
+                    return unexpected();
                 };
                 plan = done;
             }
             show_plan(&plan);
-            Ok(())
         }
-        ["delete", session] => hub.call(&Call::DeleteSession { session: hub.session(session)? }).map(drop),
-        ["undo", session] => {
-            let Reply::Undone(plan) = hub.call(&Call::Undo { session: hub.session(session)? })? else {
-                bail!("unexpected answer")
-            };
+        ("undo", []) => {
+            let Reply::Undone(plan) = hub.call(&Call::Undo { session: id()? })? else { return unexpected() };
             show_plan(&plan);
-            Ok(())
         }
-        ["exec", session, _, ..] => show(hub.exec(&hub.session(session)?, ExecSpec::new(args[2..].to_vec()), Vec::new())?),
-        ["latency", session] => {
-            let mut times: Vec<f64> =
-                serde_json::from_reader(hub.send(&format!("/api/latency/{}", hub.session(session)?), None)?)?;
+        ("console", []) => live::console(hub, id()?)?,
+        ("preview", [port]) => {
+            let port = port.parse().context("the port is a number")?;
+            let Reply::Preview { port, path } = hub.call(&Call::Preview { session: id()?, port })? else {
+                return unexpected();
+            };
+            println!("{}", preview_url(&hub.url, port, &path).context("the address of the hub is not valid")?);
+        }
+        ("latency", []) => {
+            let mut times: Vec<f64> = hub.get(&format!("/api/latency/{}", id()?))?;
             times.sort_by(f64::total_cmp);
-            println!("{} calls: median {:.0} ms, slowest {:.0} ms", times.len(), times[times.len() / 2], times[times.len() - 1]);
-            Ok(())
+            let (Some(middle), Some(last)) = (times.get(times.len() / 2), times.last()) else { return unexpected() };
+            println!("{} calls: median {middle:.0} ms, slowest {last:.0} ms", times.len());
         }
-        _ => bail!("unknown command\n\n{HELP}"),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_question_is_open_until_the_task_ends() {
+        let ask = |id: &str| Entry::Ask { id: id.into(), tool: "t".into(), detail: String::new() };
+        let answered = |id: &str| Entry::Answered { id: id.into(), allowed: true };
+        let open = |entries: Vec<Entry>| {
+            let records: Vec<_> = entries.into_iter().map(|entry| Record { seq: 1, turn: None, at: 0, entry }).collect();
+            open_question(&records).map(str::to_owned)
+        };
+        assert_eq!(open(vec![ask("a"), answered("a"), ask("b"), Entry::Note { text: "x".into() }]).as_deref(), Some("b"));
+        assert_eq!(open(vec![ask("a"), answered("a")]), None);
+        assert_eq!(open(vec![ask("a"), Entry::Stopped]), None);
     }
 }

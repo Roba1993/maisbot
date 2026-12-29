@@ -50,6 +50,8 @@ const PROOF_LIFE: Duration = Duration::from_secs(5 * 60);
 const CEREMONY_LIFE: Duration = Duration::from_secs(5 * 60);
 const SETUP_LIFE: Duration = Duration::from_secs(24 * 3600);
 const PAIR_LIFE: Duration = Duration::from_secs(10 * 60);
+/// How long one call waits for a confirmation. Proxies often end requests after a minute.
+const PROOF_WAIT: Duration = Duration::from_secs(20);
 /// Attempts per address and minute.
 const ATTEMPTS: u32 = 20;
 const MAX_OPEN: usize = 100;
@@ -81,6 +83,7 @@ pub struct Auth {
 struct AuthState {
     ceremonies: HashMap<String, (Instant, Ceremony)>,
     pairs: HashMap<String, Pair>,
+    proofs: HashMap<String, Proof>,
     attempts: HashMap<IpAddr, (Instant, u32)>,
 }
 
@@ -94,6 +97,12 @@ struct Pair {
     request: PairRequest,
     address: String,
     answer: oneshot::Sender<String>,
+}
+
+/// A program with a key that waits until its user confirms sensitive changes in a browser.
+struct Proof {
+    made: Instant,
+    who: Caller,
 }
 
 pub fn hash(key: &str) -> String {
@@ -289,8 +298,53 @@ impl Hub {
     }
 
     pub fn proven(&self, who: &Caller) -> Result<(), ApiError> {
-        let fresh = who.kind == AccessKind::Browser && self.db.proven(&who.key, PROOF_LIFE)?;
-        if fresh { Ok(()) } else { Err(denied(PROOF_NEEDED)) }
+        if self.is_proven(who)? { Ok(()) } else { Err(denied(PROOF_NEEDED)) }
+    }
+
+    fn is_proven(&self, who: &Caller) -> Result<bool> {
+        Ok(matches!(who.kind, AccessKind::Browser | AccessKind::App) && self.db.proven(&who.key, PROOF_LIFE)?)
+    }
+
+    /// The code for a confirmation, or nothing if there is a fresh one.
+    pub fn ask_proof(&self, who: &Caller) -> Result<Option<String>, ApiError> {
+        if who.kind != AccessKind::App {
+            return Err(denied("only programs ask this way"));
+        }
+        if self.is_proven(who)? {
+            return Ok(None);
+        }
+        let shown = code(2);
+        let mut state = self.auth.state.lock().unwrap();
+        state.proofs.retain(|_, proof| proof.made.elapsed() < PAIR_LIFE && proof.who.key != who.key);
+        if state.proofs.len() >= MAX_OPEN {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many programs are waiting".into()));
+        }
+        state.proofs.insert(plain(&shown), Proof { made: Instant::now(), who: who.clone() });
+        Ok(Some(shown))
+    }
+
+    /// Whether the confirmation has come, after waiting a while for it.
+    pub async fn await_proof(&self, who: &Caller) -> Result<bool, ApiError> {
+        let mut changed = self.auth.changed.subscribe();
+        let wait = async {
+            while !self.is_proven(who)? {
+                changed.changed().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        match timeout(PROOF_WAIT, wait).await {
+            Ok(result) => Ok(result.map(|()| true)?),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// The program that waits for a confirmation by this user. Only browsers may give one; otherwise a program could
+    /// confirm its own changes for ever.
+    fn proof_at(&self, who: &Caller, code: &str) -> Option<Caller> {
+        let mut state = self.auth.state.lock().unwrap();
+        state.proofs.retain(|_, proof| proof.made.elapsed() < PAIR_LIFE);
+        let proof = state.proofs.get(&plain(code)).filter(|_| who.kind == AccessKind::Browser)?;
+        (proof.who.user == who.user).then(|| proof.who.clone())
     }
 
     pub fn access(&self, who: &Caller) -> Result<Access, ApiError> {
@@ -301,18 +355,29 @@ impl Hub {
         let mut state = self.auth.state.lock().unwrap();
         state.pairs.retain(|_, pair| pair.made.elapsed() < PAIR_LIFE && !pair.answer.is_closed());
         let pair = state.pairs.get(&plain(code)).ok_or_else(|| bad_request("nothing waits with this code"))?;
-        Ok(PairInfo { kind: pair.request.kind, name: pair.request.name.clone(), address: pair.address.clone() })
+        let (name, address) = (pair.request.name.clone(), pair.address.clone());
+        Ok(PairInfo { kind: pair.request.kind, name, address, proof: false })
     }
 
     pub fn find_pair(&self, who: &Caller, code: &str) -> Result<PairInfo, ApiError> {
-        if who.kind != AccessKind::Browser {
-            return Err(denied("this only works in a browser"));
+        if let Some(asks) = self.proof_at(who, code) {
+            let key = self.access(&asks)?.keys.into_iter().find(|key| key.current);
+            let key = key.ok_or_else(|| bad_request("nothing waits with this code"))?;
+            return Ok(PairInfo { kind: key.kind, name: key.name, address: key.address, proof: true });
         }
         self.pair_at(code)
     }
 
     pub fn allow_pair(&self, who: &Caller, code: &str) -> Result<(), ApiError> {
         self.proven(who)?;
+        if let Some(asks) = self.proof_at(who, code) {
+            let info = self.find_pair(who, code)?;
+            self.auth.state.lock().unwrap().proofs.remove(&plain(code));
+            self.db.prove(&asks.key)?;
+            self.db.log_access(Some(&who.user), "confirmed", &info.name, &info.address)?;
+            self.auth.changed.send_modify(|count| *count += 1);
+            return Ok(());
+        }
         self.pair_at(code)?;
         let pair = self.auth.state.lock().unwrap().pairs.remove(&plain(code)).ok_or_else(|| bad_request("too late"))?;
         let PairRequest { kind, name, device } = &pair.request;
@@ -327,10 +392,10 @@ impl Hub {
         pair.answer.send(key).map_err(|_| bad_request("the program no longer waits"))
     }
 
-    /// Browsers can take away every key of the user, other programs only their own.
+    /// Browsers can take away every key of the user, other programs only their own without a confirmation.
     pub fn revoke(&self, who: &Caller, id: &str) -> Result<(), ApiError> {
         if who.kind != AccessKind::Browser && who.key != id {
-            return Err(denied("this only works in a browser"));
+            self.proven(who)?;
         }
         if let Some(name) = self.db.remove_key(&who.user, id)? {
             self.db.log_access(Some(&who.user), "revoked", &name, "")?;
@@ -850,6 +915,42 @@ mod tests {
         assert!(crate::client::answer(&hub, &who, Call::Revoke { id: runner.key.clone() }).await.is_ok());
         timeout(Duration::from_secs(5), hub.revoked(&runner.key)).await.unwrap();
         assert!(hub.caller(&key).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn programs_are_confirmed_in_a_browser() {
+        let (_, hub) = start().await;
+        let (who, _) = crate::tests::login(&hub, AccessKind::Browser, None);
+        let (app, _) = crate::tests::login(&hub, AccessKind::App, None);
+        let (agent, _) = crate::tests::login(&hub, AccessKind::Mcp, None);
+        let refused = |result: Result<_, ApiError>| assert_eq!(result.err().unwrap().1, PROOF_NEEDED);
+        refused(hub.new_recovery(&app).map(drop));
+        refused(hub.revoke(&app, &who.key));
+        let old = hub.ask_proof(&app).ok().unwrap().unwrap();
+        let code = hub.ask_proof(&app).ok().unwrap().unwrap();
+        assert!(hub.find_pair(&who, &old).is_err(), "only the newest code counts");
+        // Neither the program itself nor an agent nor another user gets anywhere with the code.
+        for other in [&app, &agent, &Caller { user: "somebody".into(), ..who.clone() }] {
+            assert!(hub.find_pair(other, &code).is_err() && hub.allow_pair(other, &code).is_err());
+        }
+        assert!(hub.ask_proof(&agent).is_err());
+        assert!(hub.find_pair(&who, &code).ok().unwrap().proof);
+        hub.db.age_proof(&who.key);
+        refused(hub.allow_pair(&who, &code));
+        hub.db.prove(&who.key).unwrap();
+        let waiting = tokio::spawn({
+            let (hub, app) = (hub.clone(), app.clone());
+            async move { hub.await_proof(&app).await.ok().unwrap() }
+        });
+        hub.allow_pair(&who, &code).ok().unwrap();
+        assert!(timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap());
+        assert!(hub.new_recovery(&app).is_ok() && hub.ask_proof(&app).ok().unwrap().is_none());
+        assert!(hub.allow_pair(&who, &code).is_err(), "a code works once");
+        hub.db.age_proof(&app.key);
+        refused(hub.new_recovery(&app).map(drop));
+        // A key of an agent is never enough, however fresh it is.
+        hub.db.prove(&agent.key).unwrap();
+        refused(hub.new_recovery(&agent).map(drop));
     }
 
     #[tokio::test(flavor = "multi_thread")]

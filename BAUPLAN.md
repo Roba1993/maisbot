@@ -1,6 +1,6 @@
 # robos: Bauplan für Version 1
 
-Stand: 28.12.2026. Grundlage sind unsere Absprachen sowie [Test 1](spike/test1/ERGEBNIS.md) und [Test 2](spike/test2/ERGEBNIS.md).
+Stand: 28.12.2026. Grundlage sind unsere Absprachen sowie zwei Vorversuche (Test 1: Agenten außerhalb der VM, Test 2: GPUI im Browser; beide bestanden, Code nur noch im Git-Verlauf).
 Mit **Vorschlag** markierte Punkte haben wir noch nicht besprochen.
 
 ## 1. Ziel
@@ -184,8 +184,7 @@ robos/
 │   ├── runner/     Programm auf jedem Gerät
 │   ├── vm/         Schnittstelle zu microsandbox
 │   └── ui/         GPUI-Oberfläche für App und Browser
-├── Dockerfile, compose.yaml
-└── spike/          Wegwerf-Tests, bleiben als Nachweis
+└── Dockerfile, compose.yaml
 ```
 
 - Durchgehend Rust. `protocol` hängt von keinem anderen Teil ab und hat eine Versionsnummer, damit alte Runner sauber abgewiesen werden.
@@ -239,6 +238,12 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Der Schlüssel eines Runners öffnet nur die Verbindung des Runners, sonst nichts.
 - `robos-runner autostart` startet den Runner mit der Anmeldung am Gerät.
 - Nicht umgesetzt: Benutzer einladen und Projekte teilen. Datenbank und Prüfungen sind darauf vorbereitet.
+
+**Stand Kommandozeile und App (2026-12-29):** Browser, App und Kommandozeile können dasselbe.
+
+- `robos` läuft auf jedem Gerät, das den Hub erreicht. Es deckt Projekte, Sessions, Rückfragen, Konsole, Browser der VM, KIs, Werkzeuge, Zugang, Auslastung und Verbrauch ab. Ausnahme ist die Sprache.
+- Heikle Aktionen aus App und Kommandozeile bestätigst du im Browser mit dem Passkey: Beide zeigen einen Link und einen Code zum Vergleichen. Die Bestätigung gilt fünf Minuten und nur für dieses Programm. Schlüssel von Agenten bekommen nie eine.
+- Neue Passkeys entstehen weiterhin nur im Browser.
 
 **Stand Meilenstein 6 (2026-12-28):** Grenzen, Warteschlange, Verbrauch, Projektregeln, Einstellungen, Löschen und Sicherung sind da. Es fehlt der Praxistest über eine Woche.
 

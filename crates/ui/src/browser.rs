@@ -9,7 +9,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::BrowserInput;
+use robos_api::{BrowserInput, special_key};
 use zune_jpeg::{
     JpegDecoder,
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
@@ -45,32 +45,12 @@ fn decode(jpeg: &[u8]) -> Option<(RenderImage, Size<f32>)> {
     Some((RenderImage::new(vec![image::Frame::new(buffer)]), size(width as f32, height as f32)))
 }
 
-/// The browser's name and number of a key that types nothing.
-fn special(key: &str) -> Option<(&'static str, u32)> {
-    Some(match key {
-        "enter" => ("Enter", 13),
-        "tab" => ("Tab", 9),
-        "escape" => ("Escape", 27),
-        "backspace" => ("Backspace", 8),
-        "delete" => ("Delete", 46),
-        "left" => ("ArrowLeft", 37),
-        "up" => ("ArrowUp", 38),
-        "right" => ("ArrowRight", 39),
-        "down" => ("ArrowDown", 40),
-        "home" => ("Home", 36),
-        "end" => ("End", 35),
-        "pageup" => ("PageUp", 33),
-        "pagedown" => ("PageDown", 34),
-        _ => return None,
-    })
-}
-
 /// Nothing for keys that type text; that arrives through `Typing`.
 pub fn key_input(event: &Keystroke) -> Option<BrowserInput> {
     let held = event.modifiers;
     let modifiers =
         u32::from(held.alt) | u32::from(held.control) << 1 | u32::from(held.platform) << 2 | u32::from(held.shift) << 3;
-    let (key, code) = special(&event.key)?;
+    let (key, code) = special_key(&event.key)?;
     Some(BrowserInput::Key { key: key.into(), code, modifiers })
 }
 

@@ -12,7 +12,7 @@ use robos_api::{Account, Agent, Ai, AiLogin, CLAUDE, CODEX, Call, Limit, LoginWa
 use crate::{
     app::{Pending, Robos},
     panels::{Kind, length},
-    platform::{self, WEB},
+    platform,
 };
 
 /// Providers with hundreds of models would fill the menu, so the user picks from more than this.
@@ -87,17 +87,14 @@ impl Robos {
     ) {
         let edit = &mut self.ais.edit;
         match (wanted, result) {
-            (_, Err(error)) if error == PROOF_NEEDED && WEB => {
-                if let Some(edit) = edit {
-                    edit.busy = false;
-                }
+            (_, Err(error)) if error == PROOF_NEEDED => {
+                self.ais_idle();
                 self.call_with_passkey(call.clone(), Pending::Ais(wanted, Box::new(call)), window, cx);
             }
             (_, Err(error)) => {
                 if let Some(edit) = edit {
                     (edit.busy, edit.confirm) = (false, false);
                 }
-                let error = if error == PROOF_NEEDED { "only_browser".into() } else { error };
                 self.error = Some(self.language.get(&error));
             }
             (Wanted::Closed, Ok(_)) => *edit = None,
@@ -123,6 +120,12 @@ impl Robos {
             _ => {}
         }
         cx.notify();
+    }
+
+    pub fn ais_idle(&mut self) {
+        if let Some(edit) = &mut self.ais.edit {
+            edit.busy = false;
+        }
     }
 
     fn edit_ai(&mut self, ai: Ai, window: &mut Window, cx: &mut Context<Self>) {

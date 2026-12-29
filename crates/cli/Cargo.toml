@@ -10,10 +10,15 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+crossterm = "0.29"
+futures-util.workspace = true
 gethostname = "1.1.0"
+rpassword = "7"
 robos-pair.workspace = true
 robos-protocol.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 ureq = "3"

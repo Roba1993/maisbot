@@ -107,6 +107,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::TestConnector { .. }
                                 | Call::LogInConnector { .. }
                                 | Call::AwaitLogin { .. }
+                                | Call::AwaitProof
                                 | Call::FindModels { .. }
                                 | Call::DeleteSession { .. }
                                 | Call::DeleteProject { .. }
@@ -262,6 +263,12 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.allow_pair(who, &code)?;
             Reply::Nothing
         }
+        Call::AskProof => match hub.ask_proof(who)? {
+            Some(code) => Reply::Proof { link: format!("{}/#confirm={code}", hub.auth.origin()), code },
+            None => Reply::Nothing,
+        },
+        Call::AwaitProof => Reply::Proven(hub.await_proof(who).await?),
+        Call::Overview => Reply::Overview(overview(hub, who)?),
         Call::LogOut => {
             hub.revoke(who, &who.key)?;
             Reply::Nothing
