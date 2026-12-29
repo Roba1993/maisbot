@@ -7,7 +7,7 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{Call, DeviceLoad, LOAD_SPAN, Load, LoadHistory, LoadPoint};
+use robos_api::{Call, DeviceLoad, Internet, LOAD_SPAN, Load, LoadHistory, LoadPoint};
 
 use crate::{
     app::{Pending, Robos},
@@ -117,7 +117,7 @@ impl Robos {
     }
 
     pub fn ask_load(&mut self) {
-        let shown = self.chat.is_some() || self.panel.as_ref().is_some_and(|panel| panel.kind == Kind::Load);
+        let shown = self.shows_machine() || self.panel.as_ref().is_some_and(|panel| panel.kind == Kind::Load);
         if shown {
             self.call(Call::Load { after: newest(&self.load) }, Pending::Load);
         }
@@ -128,17 +128,51 @@ impl Robos {
         self.load = devices;
     }
 
-    /// Opens the page; shows the VM of the open session if it runs.
+    /// Opens the page about all devices.
     pub fn load_button(&self, cx: &mut Context<Self>) -> Button {
         let open = self.panel.as_ref().is_some_and(|panel| panel.kind == Kind::Load);
-        let session = self.chat.as_ref().map(|chat| &chat.session);
-        let vm = self.load.iter().flat_map(|device| &device.vms).find(|(id, _)| Some(id) == session);
-        let label = match vm {
-            Some((_, LoadHistory { now, .. })) => format!("VM {} % · {}", now.cpu, bytes(now.memory)).into(),
-            None => self.language.get("load"),
-        };
-        let button = Button::new("load").xsmall().ghost().label(label).selected(open).tooltip(self.language.get("load"));
+        let button = Button::new("load").xsmall().ghost().label(self.language.get("load")).selected(open);
         button.on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Load, window, cx)))
+    }
+
+    /// The VM of the open session: where it runs, what it uses and what it reaches.
+    pub fn render_machine(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let text = |key| self.language.get(key);
+        let page = v_flex().id("machine").size_full().p_4().gap_4().items_start().overflow_y_scroll();
+        let Some(info) = self.current() else { return page };
+        let vm = self.load.iter().flat_map(|device| &device.vms).find(|(id, _)| *id == info.id).map(|(_, load)| load);
+        let state = match vm {
+            Some(load) => format!("VM {} {}", text("running_for"), length(load.now.uptime as i64 / 60)).into(),
+            None => text("machine_off"),
+        };
+        let head = h_flex().gap_2().flex_wrap().children(info.device.clone()).child(self.hint(state, cx));
+        let load = vm.map(|load| {
+            let load = v_flex().w_full().max_w(px(900.)).gap_2().child(self.render_load(load, cx));
+            load.child(self.hint(text("load_hint"), cx))
+        });
+        let network = self.projects().iter().find(|project| project.id == info.project).map(|project| {
+            let internet = match &project.network.internet {
+                Internet::All => text("internet_on"),
+                Internet::None => text("internet_off"),
+                Internet::Only(hosts) => format!("{}: {}", text("internet_only"), hosts.join(" ")).into(),
+            };
+            let local = text(if project.network.local { "internet_on" } else { "internet_off" });
+            let line = |name, value: SharedString| {
+                h_flex().gap_2().items_start().child(div().flex_none().w(px(150.)).child(self.hint(text(name), cx))).child(value)
+            };
+            let kind = Kind::Project(project.id.clone());
+            let change = Button::new("machine-network").small().label(text("machine_network"));
+            let change = change.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)));
+            v_flex()
+                .gap_1()
+                .items_start()
+                .text_sm()
+                .child(line("internet", internet))
+                .child(line("local_network", local))
+                .child(self.hint(text("network_hint"), cx))
+                .child(div().mt_1().child(change))
+        });
+        page.child(head).children(load).children(network)
     }
 
     /// Four numbers side by side, the first two with their last minutes.

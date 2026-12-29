@@ -54,14 +54,16 @@ enum View {
     Files,
     Browser,
     Console,
+    Machine,
 }
 
-const TABS: [(View, &str); 5] = [
+const TABS: [(View, &str); 6] = [
     (View::Chat, "chat"),
     (View::Changes, "changes"),
     (View::Files, "files"),
     (View::Browser, "browser"),
     (View::Console, "console"),
+    (View::Machine, "machine"),
 ];
 
 /// How often the browser page looks for servers in the VM.
@@ -659,7 +661,7 @@ impl Robos {
         }
     }
 
-    fn current(&self) -> Option<&SessionInfo> {
+    pub fn current(&self) -> Option<&SessionInfo> {
         let session = &self.chat.as_ref()?.session;
         self.overview.sessions.iter().find(|info| info.id == *session)
     }
@@ -1077,6 +1079,8 @@ impl Robos {
             self.reopen_console();
             self.console.focus(window, cx);
         }
+        // Without the pause until the next regular question.
+        self.ask_load();
     }
 
     fn close_views(&mut self, window: &mut Window) {
@@ -1084,6 +1088,10 @@ impl Robos {
         self.console.clear();
         self.tell(Call::CloseBrowser);
         self.tell(Call::CloseConsole);
+    }
+
+    pub fn shows_machine(&self) -> bool {
+        self.chat.is_some() && self.panel.is_none() && self.tab() == View::Machine
     }
 
     /// Whether the open session has more than its chat.
@@ -1177,6 +1185,7 @@ impl Robos {
             View::Files => self.files.render(self.language, narrow, cx),
             View::Browser => self.browser.render(self.language, cx),
             View::Console => self.console.render(self.language, window, cx),
+            View::Machine => self.render_machine(cx).into_any_element(),
         };
         let error = self.error.clone().map(|error| {
             let close = Button::new("error-close").small().ghost().label(self.language.get("close"));
