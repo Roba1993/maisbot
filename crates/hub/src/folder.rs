@@ -60,6 +60,7 @@ impl Hub {
         let project = new_id();
         let state = self.read_folder(&project, folder, None).await?;
         self.db.create_project(&who.user, new, Some((&project, folder, &snapshot(&state))))?;
+        self.db.suggest_git(&project, state.info.origin.as_deref())?;
         Ok(project)
     }
 
@@ -127,6 +128,7 @@ impl Hub {
             Ok(state) => {
                 let now = snapshot(&state);
                 self.db.set_folder(project, &now)?;
+                self.db.suggest_git(project, state.info.origin.as_deref())?;
                 let left_out = [&state.info.secrets[..], &state.info.skipped].concat();
                 if !left_out.is_empty() {
                     notes.push(format!("not copied from the folder: {}", left_out.join(", ")));
@@ -161,7 +163,9 @@ impl Hub {
         self.files.copy(&from, &Place { session: id.clone(), ..from.clone() }, &live).await?;
         // What is not in the folder yet belongs to the changes of the new session too.
         let base = self.db.last_apply(before)?.map_or_else(|| self.db.base(before), |(_, commit)| Ok(commit))?;
-        Ok(self.db.create_session(project, title, None, Some((&id, &live, &base)))?)
+        self.db.create_session(project, title, None, Some((&id, &live, &base)))?;
+        self.follow_push(before, &Place { session: id.clone(), ..from }).await?;
+        Ok(id)
     }
 
     /// Brings the changes of a session into the project's folder. `commit` is the state that the user has seen;

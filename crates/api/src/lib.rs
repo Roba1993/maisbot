@@ -342,6 +342,9 @@ pub struct ProjectInfo {
     pub network: Network,
     /// Whether sessions have files and a VM. Without them they are only chats and need no device.
     pub machine: bool,
+    /// Where its work is published.
+    #[serde(default)]
+    pub git: Option<String>,
     /// Whether it holds the chats that belong to no project.
     pub chats: bool,
     /// What differs from the usual state of the tools, by their id.
@@ -819,10 +822,52 @@ pub struct Overview {
     pub tasks: Vec<Task>,
     #[serde(default)]
     pub automations: Vec<Automation>,
+    /// The user's logins for Git servers, without their keys.
+    #[serde(default)]
+    pub git: Vec<GitLogin>,
+}
+
+/// Who commits and pushes on a Git server.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLogin {
+    pub host: String,
+    pub name: String,
+    pub email: String,
+}
+
+/// What a push would bring to the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishPlan {
+    pub address: String,
+    pub branch: String,
+    /// Of the new commit.
+    pub message: String,
+    /// The main branch of the server; nothing if the repository is empty.
+    pub main: Option<String>,
+    pub commit: String,
+    /// The first lines of the new commits, newest first.
+    pub commits: Vec<String>,
+    pub files: Vec<FolderFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Published {
+    pub branch: String,
+    pub link: Option<String>,
+    /// Whether the link leads to a pull request.
+    pub pull: bool,
+    /// Why there is no pull request, although it was wanted.
+    pub problem: Option<String>,
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 20;
+pub const API_VERSION: u32 = 21;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -954,6 +999,32 @@ pub enum Call {
     Apply {
         session: String,
         commit: Option<String>,
+    },
+    /// The address of the project's repository on a Git server. Empty for none.
+    SetGit {
+        project: String,
+        address: String,
+    },
+    /// Needs the passkey. Name and e-mail may be empty for GitHub, which knows them.
+    SaveGitLogin {
+        login: GitLogin,
+        secret: String,
+    },
+    DeleteGitLogin {
+        host: String,
+    },
+    /// Makes a commit of the files and tells what a push would bring to the server.
+    PreparePush {
+        session: String,
+        branch: Option<String>,
+        message: Option<String>,
+    },
+    /// Pushes the commit from the answer to `PreparePush`.
+    Push {
+        session: String,
+        branch: String,
+        commit: String,
+        pull: Option<PullRequest>,
     },
     /// Takes back the last `Apply` that wrote something.
     Undo {
@@ -1128,6 +1199,9 @@ pub struct FolderInfo {
     pub files: u64,
     pub bytes: u64,
     pub git: bool,
+    /// Where the repository comes from, without a login.
+    #[serde(default)]
+    pub origin: Option<String>,
     /// Left out because they look like secrets.
     pub secrets: Vec<String>,
     /// Look like secrets, but are part of the Git history and are copied with it.
@@ -1235,6 +1309,8 @@ pub enum Reply {
         commit: String,
     },
     Undone(FolderPlan),
+    Publish(PublishPlan),
+    Published(Published),
     Usage(Vec<UsageRow>),
     Load(Vec<DeviceLoad>),
     Access(Access),

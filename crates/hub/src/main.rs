@@ -11,6 +11,7 @@ mod db;
 mod delete;
 mod files;
 mod folder;
+mod git;
 mod history;
 mod live;
 mod load;

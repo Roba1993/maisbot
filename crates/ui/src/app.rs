@@ -38,6 +38,7 @@ use crate::{
     panels::{self, Kind, Panel, SPANS, since},
     pictures::Pictures,
     platform::{self, Connection, Event, Settings},
+    publish::{Publish, Step},
     services::{self, ServicesView},
     speech::Speech,
     start::Start,
@@ -142,6 +143,11 @@ pub enum Pending {
     /// A task was saved; the fields for it are empty again.
     Task,
     Automation,
+    Publish {
+        session: String,
+        step: Step,
+        call: Box<Call>,
+    },
     Search {
         text: String,
     },
@@ -192,6 +198,8 @@ pub struct Maisbot {
     pub panel: Option<Panel>,
     /// Shown instead of the changes while they are written to the folder.
     pub plan: Option<Plan>,
+    /// Shown instead of the changes while they are published.
+    pub publish: Option<Publish>,
     writing: bool,
     /// A diff is on its way, and whether the files changed again since.
     loading: Option<bool>,
@@ -284,6 +292,7 @@ impl Maisbot {
             picker: None,
             panel: None,
             plan: None,
+            publish: None,
             writing: false,
             settings,
             language,
@@ -595,6 +604,9 @@ impl Maisbot {
                         Ok(_) => {}
                     }
                 }
+                (Some(Pending::Publish { session, step, call }), result) => {
+                    self.publish_answer((session, step, *call), result, window, cx);
+                }
                 (_, Err(error)) => {
                     self.creating = false;
                     if let Some(picker) = &mut self.picker {
@@ -671,7 +683,7 @@ impl Maisbot {
             self.automations.close();
             self.changes.clear(cx);
             self.files = Files::default();
-            (self.plan, self.writing) = (None, false);
+            (self.plan, self.publish, self.writing) = (None, None, false);
             self.follow();
             self.ask_load();
         }
@@ -1037,27 +1049,30 @@ impl Maisbot {
         cx.notify();
     }
 
-    /// The buttons for the project's folder, if it has one.
+    /// The buttons that bring the changes out of the session.
     fn folder_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let info = self.current().filter(|_| self.may_edit())?;
-        let folder = self.overview.projects.iter().find(|project| project.id == info.project)?.folder.as_ref()?;
-        let write = Button::new("folder-apply").small().label(self.language.get("to_folder")).tooltip(folder.path.clone());
-        let undo = Button::new("folder-undo").small().ghost().label(self.language.get("undo_folder"));
-        Some(
-            h_flex()
-                .w_full()
-                .p_2()
-                .gap_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(write.disabled(self.writing).on_click(cx.listener(|this, _, _, cx| this.apply(None, cx))))
-                .when(info.applied, |bar| {
-                    let undo = undo.disabled(self.writing);
-                    bar.child(undo.on_click(cx.listener(|this, _, _, cx| {
-                        this.change_folder(|session| Call::Undo { session }, cx);
-                    })))
-                }),
-        )
+        let text = |key| self.language.get(key);
+        let project = self.overview.projects.iter().find(|project| project.id == info.project)?;
+        let write = project.folder.as_ref().map(|folder| {
+            let button = Button::new("folder-apply").small().label(text("to_folder")).tooltip(folder.path.clone());
+            let button = button.disabled(self.writing);
+            button.on_click(cx.listener(|this, _, _, cx| {
+                this.publish = None;
+                this.apply(None, cx);
+            }))
+        });
+        let undo = info.applied.then(|| {
+            let button = Button::new("folder-undo").small().ghost().label(text("undo_folder")).disabled(self.writing);
+            button.on_click(cx.listener(|this, _, _, cx| {
+                this.publish = None;
+                this.change_folder(|session| Call::Undo { session }, cx);
+            }))
+        });
+        let publish = Button::new("publish-open-page").small().label(text("publish_open")).selected(self.publish.is_some());
+        let publish = publish.on_click(cx.listener(|this, _, window, cx| this.open_publish(window, cx)));
+        let bar = h_flex().w_full().p_2().gap_2().border_b_1().border_color(cx.theme().border);
+        Some(bar.children(write).children(undo).child(publish))
     }
 
     fn last_state(&self) -> i64 {
@@ -1323,9 +1338,10 @@ impl Maisbot {
             View::Automations => self.render_automations(cx).into_any_element(),
             View::Sessions => self.render_sessions(cx).into_any_element(),
             View::Changes => {
-                let view = match &self.plan {
-                    Some(plan) => plan.render(self.language, self.writing, cx),
-                    None => self.changes.render(self.language, self.last_state(), narrow, cx),
+                let view = match (&self.plan, &self.publish) {
+                    (_, Some(publish)) => self.render_publish(publish, cx),
+                    (Some(plan), _) => plan.render(self.language, self.writing, cx),
+                    _ => self.changes.render(self.language, self.last_state(), narrow, cx),
                 };
                 let view = div().flex_1().min_h_0().w_full().child(view);
                 v_flex().size_full().children(self.folder_bar(cx)).child(view).into_any_element()

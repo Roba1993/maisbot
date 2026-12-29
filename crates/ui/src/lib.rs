@@ -19,6 +19,7 @@ mod newyear;
 mod panels;
 mod pictures;
 mod platform;
+mod publish;
 mod services;
 mod speech;
 mod start;

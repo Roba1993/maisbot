@@ -16,7 +16,7 @@ Du öffnest Maisbot als App oder im Browser, legst aus einem Ordner ein Projekt 
 3. Nach einem Neustart von Hub, Gerät oder VM geht keine abgeschlossene Antwort und keine Änderung daraus verloren.
 4. Dein Ordner ändert sich nur, wenn du auf Übernehmen klickst.
 
-**Nicht in Version 1:** Linux- und Windows-Runner, Push zu GitHub, Tasks, Handy-App. MCP, Plugins und eigene, auch lokale KIs kamen am 29.12.2026 auf Wunsch dazu, siehe Abschnitte 13 und 16. Damit gehen auch eine einfache Haupt-KI und der Start aus Git-Issues.
+**Nicht in Version 1:** Linux- und Windows-Runner, Handy-App. Tasks und Pushes kamen später dazu, siehe Abschnitte 20 und 23. MCP, Plugins und eigene, auch lokale KIs kamen am 29.12.2026 auf Wunsch dazu, siehe Abschnitte 13 und 16. Damit gehen auch eine einfache Haupt-KI und der Start aus Git-Issues.
 
 ## 2. Aufbau
 
@@ -110,7 +110,7 @@ Folgen: Ist ein Gerät aus oder eine VM gelöscht, bleibt der letzte abgeglichen
 3. Der Runner sichert die betroffenen Dateien und schreibt erst dann. Die letzte Übernahme lässt sich rückgängig machen.
 4. Pfade außerhalb des Ordners und Verknüpfungen nach außen werden abgelehnt.
 
-Maisbot committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar nicht.
+Maisbot committet in deinem echten Ordner nicht. Auf einen Git-Server pusht nur der Hub, siehe Abschnitt 23.
 
 ## 6. VMs
 
@@ -139,7 +139,7 @@ Maisbot ist über deine eigene Adresse aus dem Internet erreichbar, mit öffentl
 - **Ausgesperrt?** Dafür gibt es Wiederherstellungscodes zum Ausdrucken und einen Befehl im Container.
 - **Vor der Anmeldung** ist nur die Anmeldeseite erreichbar. Alles andere, auch jede WebSocket-Verbindung, verlangt eine gültige Anmeldung.
 - **App und Runner** bekommen keine Kopie deines Passkeys. Du bestätigst sie einmal im Browser, danach hat jedes Gerät einen eigenen Schlüssel, den du einzeln sperren kannst.
-- **Heikle Aktionen** verlangen den Passkey erneut: neues Gerät, neuer Passkey, geänderte KI-Logins. Später gilt das auch für Pushes.
+- **Heikle Aktionen** verlangen den Passkey erneut: neues Gerät, neuer Passkey, geänderte KI-Logins und Zugänge zu Git-Servern. Vor jedem Push fragt Maisbot nach, verlangt aber keinen Passkey.
 - **Bremse und Protokoll:** Fehlversuche werden gebremst. Jede Anmeldung steht mit Zeit, Gerät und Adresse im Protokoll.
 - **Prüfung vor der Freigabe:** Erst nach bestandenem Meilenstein 7 wird die Adresse öffentlich.
 
@@ -396,3 +396,20 @@ ihre Session sehen darf.
   dorthin.
 - **Benachrichtigungen** macht die Oberfläche selbst, solange sie offen ist. Fertige Aufgaben eines Plans melden sich nicht
   einzeln, dafür spricht der Planer. Meldungen aufs Handy bei geschlossener Seite fehlen noch.
+
+## 23. Veröffentlichen mit Git
+
+**Stand 2026-12-29:** umgesetzt und mit einem Git-Server auf diesem Mac geprüft, auch mit dem lokalen Qwen. Mit GitHub selbst
+und mit dem Passkey noch nicht ausprobiert.
+
+- **Nur der Hub pusht.** Er hat die Dateien jeder Session ohnehin als Git-Objekte. Aus dem Stand macht er einen Commit im
+  Namen des Nutzers. Commits der KI bleiben erhalten, die internen Zwischenstände von Maisbot gehen nie hinaus.
+- **Der Zugang** (ein Schlüssel je Nutzer und Server) liegt in der Datenbank des Hubs und geht nur an diesen Server, nie über
+  eine Weiterleitung, nie in eine VM oder zu einer KI. Ohne HTTPS sind nur Adressen im eigenen Netz erlaubt.
+- **Vor jedem Push** zeigt Maisbot Adresse, Branch, Commits und Dateien. Gepusht wird genau dieser Commit. Für KIs gibt es
+  `maisbot publish`; die Frage kommt jedes Mal, auch nach „Für diese Session erlauben".
+- **Nichts wird überschrieben:** kein `--force`. Liegen auf dem Branch fremde Commits oder fehlt die gemeinsame Historie,
+  bricht Maisbot ab. Den Hauptbranch nimmt es nur, wenn ihn jemand ausdrücklich nennt oder das Repo noch leer ist.
+- **Pull Requests** gehen mit GitHub, Gitea und Forgejo. Bei anderen Servern zeigt Maisbot den Link, den der Server nennt.
+- Bei Projekten aus einem Ordner schlägt Maisbot die Adresse aus dessen Git-Einstellungen vor.
+- Noch nicht dabei: ein Projekt direkt aus einer Git-Adresse, Holen neuer Commits vom Server, Git LFS und SSH-Schlüssel.

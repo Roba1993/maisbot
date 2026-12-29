@@ -319,6 +319,13 @@ Under Automation on the page of a project, an AI begins by itself: at a time on 
 finished task, or when a service has crashed. Every run is a session that you can open. After three crashes within an hour
 the automation switches itself off, so it cannot use up your AI.
 
+### Git
+
+"Publish" in the changes of a session makes a commit of its files and pushes it to a branch on your Git server, with a pull
+request if you want (GitHub, Gitea, Forgejo). Maisbot shows the commits and files first, never overwrites anything and only
+uses the main branch if you name it. An AI can ask for the same with `maisbot publish`, and you are asked every time. The
+access key stays in the hub; neither the VMs nor the AIs get it.
+
 ## Search, archive and notifications
 
 Search (Cmd+K or Ctrl+K) looks through all messages, answers and titles, and through a single session if you want. A click

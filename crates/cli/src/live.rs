@@ -36,6 +36,7 @@ struct Live {
     id: u64,
 }
 
+#[expect(clippy::large_enum_variant, reason = "each one is used at once")]
 enum Event {
     Message(ServerMessage),
     Binary(Vec<u8>),

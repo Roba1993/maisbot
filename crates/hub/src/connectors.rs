@@ -33,7 +33,7 @@ use crate::{
     auth::Caller,
     bad_request, check_name, command,
     db::new_id,
-    oauth, own,
+    git, oauth, own,
     plugins::{self, Plugin},
     runner_link::Link,
     services, tasks,
@@ -381,6 +381,10 @@ async fn connect(hub: &Arc<Hub>, stored: &Stored, vm: Option<(&Arc<Link>, &str)>
 }
 
 impl Toolbox {
+    pub fn has(&self, name: &str) -> bool {
+        self.offers.iter().any(|offer| offer.spec.name == name)
+    }
+
     /// Connects to all servers of the session. One that fails is only missing; the text says why.
     pub async fn open(hub: &Arc<Hub>, link: Option<&Arc<Link>>, session: &str) -> Result<(Self, Vec<String>)> {
         let mut connectors = hub.db.connectors_for(session)?;
@@ -392,7 +396,13 @@ impl Toolbox {
         let planner = hub.db.is_planner(session)?;
         let owner = hub.db.owner_of(&hub.db.project_of(session)?)?;
         let own = match (link, planner) {
-            (Some(_), _) => (Source::Machine, services::tools()),
+            (Some(_), _) => {
+                let mut tools = services::tools();
+                if hub.can_publish(&owner, &hub.db.project_of(session)?) {
+                    tools.push(git::tool());
+                }
+                (Source::Machine, tools)
+            }
             (None, true) => (Source::Planner, tasks::tools()),
             (None, false) => (Source::Machine, Vec::new()),
         };
@@ -623,6 +633,15 @@ impl Hub {
             return failure("the arguments must be an object");
         };
         let work = async {
+            if matches!(&*offer.source, Source::Machine) && offer.name == git::PUBLISH {
+                let who = Caller { key: String::new(), user: offer.owner.clone(), kind: AccessKind::Mcp, device: None };
+                // Asked every time, because each push brings something else.
+                let ask = async |detail: String| self.question(session, turn, offer, &detail, false).await;
+                return match self.publish_for_agent(&who, session, &Value::Object(arguments), ask).await {
+                    Ok(text) => ToolResult { content: json!([{"type": "text", "text": text}]).to_string(), failed: false },
+                    Err(error) => failure(&format!("{error:#}")),
+                };
+            }
             if offer.asks || self.reads_elsewhere(offer, session, &arguments) {
                 match self.ask(session, turn, offer, &arguments).await {
                     Ok(true) => {}
@@ -699,13 +718,22 @@ impl Hub {
     }
 
     async fn ask(&self, session: &str, turn: i64, offer: &Offer, arguments: &serde_json::Map<String, Value>) -> Result<bool> {
+        let detail = match &*offer.source {
+            Source::Planner => tasks::question(self, session, arguments)?,
+            _ => serde_json::to_string_pretty(arguments)?,
+        };
+        self.question(session, turn, offer, &detail, true).await
+    }
+
+    /// With `once_is_enough`, the user can allow the tool for the whole session.
+    async fn question(&self, session: &str, turn: i64, offer: &Offer, detail: &str, once_is_enough: bool) -> Result<bool> {
         let tool = &offer.spec.name;
         let allowed = (session.to_owned(), offer.connector.clone(), offer.name.clone());
         let id = new_id();
         let (answer, answered) = oneshot::channel();
         {
             let mut state = self.state.lock().unwrap();
-            if state.permissions.allowed.contains(&allowed) {
+            if once_is_enough && state.permissions.allowed.contains(&allowed) {
                 return Ok(true);
             }
             let question =
@@ -713,11 +741,7 @@ impl Hub {
             state.permissions.open.insert(id.clone(), question);
         }
         let asked = Asked(self, id.clone());
-        let detail = match &*offer.source {
-            Source::Planner => tasks::question(self, session, arguments)?,
-            _ => serde_json::to_string_pretty(arguments)?,
-        };
-        let detail = cut(&detail, DETAIL);
+        let detail = cut(detail, DETAIL);
         self.db.append(session, Some(turn), &Entry::Ask { id: id.clone(), tool: tool.clone(), detail })?;
         let allowed = matches!(timeout(ANSWER, answered).await, Ok(Ok(true)));
         drop(asked);

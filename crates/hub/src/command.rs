@@ -15,6 +15,7 @@ use tokio::{
 use crate::{
     Hub,
     connectors::{Toolbox, failure},
+    git,
 };
 
 const RELAY: &str = include_str!("relay.py");
@@ -61,13 +62,14 @@ struct Work {
 pub fn hint(toolbox: &Toolbox) -> String {
     let names = toolbox.connectors();
     let connected = if names.is_empty() { String::new() } else { format!(" The user connected: {}.", names.join(", ")) };
+    let publish = if toolbox.has(git::PUBLISH) { " Push with `maisbot publish`, never with git push." } else { "" };
     format!(
         "The command `maisbot` on the machine lets you use what Maisbot offers beyond the machine; `maisbot help` lists \
-         it. Start servers and other programs that should go on running with `maisbot start_service`, never with &.{connected}"
+         it. Start servers and other programs that should go on running with `maisbot start_service`, never with &.{publish}{connected}"
     )
 }
 
-/// Reads `key=value` or a JSON object. The schema tells what is a text.
+/// Reads `key=value`, `--key value` or a JSON object. The schema tells what is a text.
 fn arguments(words: &[String], schema: &Value) -> Result<Map<String, Value>> {
     if let [one] = words
         && one.trim_start().starts_with('{')
@@ -75,10 +77,18 @@ fn arguments(words: &[String], schema: &Value) -> Result<Map<String, Value>> {
         return serde_json::from_str(one).context("the arguments are no valid JSON");
     }
     let mut all = Map::new();
-    for word in words {
-        let (key, value) = word.split_once('=').with_context(|| format!("write key=value instead of {word}"))?;
-        let key = key.trim_start_matches("--");
-        let is_text = schema["properties"][key]["type"] == "string";
+    let mut words = words.iter().map(String::as_str).peekable();
+    while let Some(word) = words.next() {
+        let kind = |key: &str| schema["properties"][key]["type"].as_str().unwrap_or_default().to_owned();
+        let (key, value) = match (word.split_once('='), word.strip_prefix("--")) {
+            (Some((key, value)), _) => (key.trim_start_matches("--"), value),
+            (None, Some(key)) if kind(key) == "boolean" => {
+                (key, words.next_if(|next| matches!(*next, "true" | "false")).unwrap_or("true"))
+            }
+            (None, Some(key)) => (key, words.next().with_context(|| format!("the value of {key} is missing"))?),
+            (None, None) => bail!("write key=value instead of {word}"),
+        };
+        let is_text = kind(key) == "string";
         let value = if is_text { value.into() } else { serde_json::from_str(value).unwrap_or_else(|_| value.into()) };
         all.insert(key.into(), value);
     }
@@ -231,14 +241,19 @@ mod tests {
 
     #[test]
     fn arguments_are_read_as_the_tool_wants_them() {
-        let schema = json!({"properties": {"title": {"type": "string"}, "count": {"type": "integer"}}});
+        let schema = json!({"properties": {"title": {"type": "string"}, "count": {"type": "integer"},
+            "on": {"type": "boolean"}}});
         let read = |words: &[&str]| arguments(&words.iter().map(|word| (*word).into()).collect::<Vec<_>>(), &schema);
         assert_eq!(
             Value::from(read(&["title=12", "--count=3", "x=a=b"]).unwrap()),
             json!({"title": "12", "count": 3, "x": "a=b"})
         );
+        assert_eq!(
+            Value::from(read(&["--title", "a = b", "--on", "--count", "3"]).unwrap()),
+            json!({"title": "a = b", "on": true, "count": 3})
+        );
         assert_eq!(Value::from(read(&[r#"{"count": 3}"#]).unwrap()), json!({"count": 3}));
-        assert!(read(&["title"]).is_err() && read(&["{"]).is_err());
+        assert!(read(&["title"]).is_err() && read(&["--title"]).is_err() && read(&["{"]).is_err());
         assert!(read(&[]).unwrap().is_empty());
     }
 

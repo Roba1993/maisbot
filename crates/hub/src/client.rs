@@ -107,6 +107,9 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::ScanFolder(_)
                                 | Call::Apply { .. }
                                 | Call::Undo { .. }
+                                | Call::SaveGitLogin { .. }
+                                | Call::PreparePush { .. }
+                                | Call::Push { .. }
                                 | Call::TestConnector { .. }
                                 | Call::LogInConnector { .. }
                                 | Call::AwaitLogin { .. }
@@ -272,6 +275,24 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::Apply { session, commit } => {
             let (plan, commit) = hub.apply(who, &session, commit).await?;
             Reply::Plan { plan, commit }
+        }
+        Call::SetGit { project, address } => {
+            hub.set_git(who, &project, &address)?;
+            Reply::Nothing
+        }
+        Call::SaveGitLogin { login, secret } => {
+            hub.save_git_login(who, login, &secret).await?;
+            Reply::Nothing
+        }
+        Call::DeleteGitLogin { host } => {
+            hub.db.delete_git_login(&who.user, &host)?;
+            Reply::Nothing
+        }
+        Call::PreparePush { session, branch, message } => {
+            Reply::Publish(hub.prepare_push(who, &session, branch.as_deref(), message.as_deref()).await?)
+        }
+        Call::Push { session, branch, commit, pull } => {
+            Reply::Published(hub.publish(who, &session, &branch, &commit, pull).await?)
         }
         Call::Undo { session } => Reply::Undone(hub.undo(who, &session, true).await?),
         Call::Ports { session } => {
@@ -497,6 +518,7 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
         limits: hub.reports.borrow().limits.clone(),
         tasks: hub.db.all_tasks(&who.user)?,
         automations: hub.db.all_automations(&who.user)?,
+        git: hub.db.git_logins(&who.user)?.into_iter().map(|stored| stored.login).collect(),
     })
 }
 

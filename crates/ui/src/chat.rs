@@ -535,7 +535,8 @@ impl Chat {
                                         .gap_2()
                                         .flex_wrap()
                                         .child(button("allow_once", Permission::Once).primary())
-                                        .child(button("allow_session", Permission::Session))
+                                        // Every push brings something else.
+                                        .when(tool != "publish", |row| row.child(button("allow_session", Permission::Session)))
                                         .child(button("refuse", Permission::No)),
                                 )
                             }),

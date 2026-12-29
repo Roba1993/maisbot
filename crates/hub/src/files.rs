@@ -147,7 +147,7 @@ fn parse(text: &str) -> Result<State> {
     Ok(state)
 }
 
-async fn finish(mut command: Command, stdin: &[u8]) -> Result<Vec<u8>> {
+pub async fn finish(mut command: Command, stdin: &[u8]) -> Result<Vec<u8>> {
     let mut child =
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("git is not installed")?;
     let mut input = child.stdin.take().context("no stdin")?;
@@ -170,7 +170,7 @@ impl Files {
     }
 
     /// Git without any configuration from outside the repository.
-    fn git(&self, place: &Place, args: &[&str]) -> Command {
+    pub fn git(&self, place: &Place, args: &[&str]) -> Command {
         let mut command = Command::new("git");
         command
             .env_clear()
@@ -452,7 +452,7 @@ impl Files {
     }
 
     /// The id of the tree without files.
-    async fn empty(&self, place: &Place) -> Result<String> {
+    pub async fn empty(&self, place: &Place) -> Result<String> {
         let id = finish(self.git(place, &["hash-object", "-w", "-t", "tree", "--stdin"]), b"").await?;
         Ok(String::from_utf8_lossy(&id).trim().to_owned())
     }

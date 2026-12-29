@@ -346,8 +346,28 @@ CREATE TRIGGER search_gone AFTER DELETE ON events WHEN old.entry ->> 'type' IN (
     DELETE FROM search WHERE rowid = old.seq;
 END;";
 
+/// Work can be published on a Git server.
+const GIT: &str = "
+ALTER TABLE projects ADD COLUMN git TEXT;
+CREATE TABLE git_logins (
+    user TEXT NOT NULL REFERENCES users,
+    host TEXT NOT NULL,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    PRIMARY KEY (user, host)
+) STRICT;
+CREATE TABLE pushes (
+    session TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    commit_id TEXT NOT NULL,
+    at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX pushes_session ON pushes (session);
+CREATE TRIGGER pushes_session AFTER DELETE ON sessions BEGIN DELETE FROM pushes WHERE session = old.id; END;";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 18] = [
+const UPDATES: [&str; 19] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -366,6 +386,7 @@ const UPDATES: [&str; 18] = [
     TASKS,
     AUTOMATIONS,
     ARCHIVE,
+    GIT,
 ];
 
 pub struct Db {
@@ -924,7 +945,7 @@ impl Db {
     pub fn projects(&self, user: &str) -> Result<Vec<ProjectInfo>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine, p.chats
+                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine, p.chats, nullif(p.git, '')
                  FROM projects p JOIN members m ON m.project = p.id LEFT JOIN folders f ON f.project = p.id
                  WHERE m.user = ?1 ORDER BY p.created, p.id",
             )?;
@@ -942,6 +963,7 @@ impl Db {
                     network: Network { internet: internet(row.get(5)?, row.get(6)?), local: row.get(7)? },
                     machine: row.get(8)?,
                     chats: row.get(9)?,
+                    git: row.get(10)?,
                     tools: Default::default(),
                 });
             }

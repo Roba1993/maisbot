@@ -193,6 +193,17 @@ impl Drop for Temporary {
     }
 }
 
+/// Some people keep a key in the address of a repository.
+fn without_login(address: &str) -> String {
+    match address.split_once("://") {
+        Some((kind, rest)) => {
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            format!("{kind}://{}/{path}", host.rsplit('@').next().unwrap_or_default())
+        }
+        None => address.into(),
+    }
+}
+
 fn is_secret(path: &str) -> bool {
     let path = path.to_lowercase();
     let mut parts: Vec<&str> = path.split('/').collect();
@@ -289,6 +300,8 @@ impl Copy {
             Ok(path) => Ok(line(path)),
             Err(error) => bail!("the Git repository cannot be read: {error}"),
         };
+        let origin = ask(&["config", "--get", "remote.origin.url"])?;
+        self.info.origin = Some(without_login(&origin)).filter(|origin| !origin.is_empty());
         let objects = place("objects")?;
         if ask(&["rev-parse", "--show-object-format"])? != "sha1" {
             bail!("Git repositories with SHA-256 are not supported yet");
@@ -1113,6 +1126,7 @@ mod tests {
     fn a_folder_with_git_brings_its_history_and_stays_untouched() {
         let lab = Lab::new();
         lab.git(&["init", "-q", "-b", "main"]);
+        lab.git(&["remote", "add", "origin", "https://me:secret@example.org/a/b.git"]);
         lab.write("a.txt", "eins\r\n");
         lab.write(".gitattributes", "* text=auto\n");
         lab.write(".gitignore", "ignored\n");
@@ -1141,6 +1155,7 @@ mod tests {
         assert_eq!((state.info.files, &state.info.secrets), (5, &vec![".env".to_owned()]));
         assert_eq!((state.head.as_str(), state.branch.as_str()), (lab.git(&["rev-parse", "HEAD"]).as_str(), "main"));
         assert_eq!(state.refs.len(), 2);
+        assert_eq!(state.info.origin.as_deref(), Some("https://example.org/a/b.git"));
 
         // Like the hub: everything is there and has the exact contents.
         let hub = Temporary::new(&lab.folders.data).unwrap();
