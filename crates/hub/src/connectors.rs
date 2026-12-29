@@ -19,7 +19,7 @@ use rmcp::{
 };
 use robos_protocol::{
     AccessKind, AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, Permission, ToolInfo, ToolResult,
-    ToolSpec,
+    ToolSpec, WEB,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -437,6 +437,12 @@ impl Drop for Asked<'_> {
 }
 
 impl Hub {
+    /// Fails if it is neither the web nor a connector of the user.
+    pub fn known_tool(&self, who: &Caller, tool: &str) -> Result<(), ApiError> {
+        let known = tool == WEB || self.db.connector(&who.user, tool)?.is_some();
+        if known { Ok(()) } else { Err(bad_request("this connection no longer exists")) }
+    }
+
     /// Runs a tool for an agent, after the user has allowed it where that is needed.
     pub async fn call_tool(
         self: &Arc<Self>,

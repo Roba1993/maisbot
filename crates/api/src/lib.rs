@@ -1,4 +1,6 @@
 //! What the interface and the hub say to each other. Plain data, so it also builds for the browser.
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -303,6 +305,9 @@ pub struct ProjectInfo {
     pub machine: bool,
     /// Whether it holds the chats that belong to no project.
     pub chats: bool,
+    /// What differs from the usual state of the tools, by their id.
+    #[serde(default)]
+    pub tools: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,6 +329,9 @@ pub struct SessionInfo {
     pub saved: Option<i64>,
     /// Whether changes were written to the folder and can be taken back.
     pub applied: bool,
+    /// What differs from the project, by the id of the tool.
+    #[serde(default)]
+    pub tools: BTreeMap<String, bool>,
 }
 
 /// Answer to a request that created something.
@@ -384,6 +392,9 @@ pub struct NewSession {
     pub title: String,
     /// Id of a device; without one the hub chooses.
     pub device: Option<String>,
+    /// Tools that differ from the project, by their id.
+    #[serde(default)]
+    pub tools: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -536,6 +547,45 @@ pub struct ToolInfo {
     pub asks: bool,
 }
 
+/// Searching the web and reading pages. It is always there and has no connector.
+pub const WEB: &str = "web";
+
+/// Something that can be switched on and off for the user, a project or a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tool {
+    /// `WEB` or the id of a connector.
+    pub id: String,
+    pub name: String,
+    /// Nothing means all projects of the user.
+    pub project: Option<String>,
+    /// Where nothing else is chosen.
+    pub on: bool,
+}
+
+impl Tool {
+    /// Whether agents can have it in the project at all.
+    pub fn fits(&self, project: &ProjectInfo) -> bool {
+        let there = self.project.as_ref().is_none_or(|id| *id == project.id);
+        // A project that may not reach the whole internet must not get around that.
+        there && (self.id != WEB || project.network.internet == Internet::All)
+    }
+
+    /// Whether agents have it: what the session says counts first, then the project.
+    pub fn is_on(&self, project: &ProjectInfo, session: Option<&BTreeMap<String, bool>>) -> bool {
+        let chosen = session.and_then(|tools| tools.get(&self.id)).or(project.tools.get(&self.id));
+        self.fits(project) && *chosen.unwrap_or(&self.on)
+    }
+}
+
+/// Where a tool is switched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Scope {
+    /// Everywhere, unless a project or session differs.
+    Usual,
+    Project(String),
+    Session(String),
+}
+
 /// What a plugin wrote or why it failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogLine {
@@ -613,10 +663,13 @@ pub struct Overview {
     /// Whether the user may change the AIs.
     pub manages_ais: bool,
     pub limits: Vec<Limit>,
+    /// What agents may use besides the VM, `WEB` first.
+    #[serde(default)]
+    pub tools: Vec<Tool>,
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 12;
+pub const API_VERSION: u32 = 13;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -771,6 +824,12 @@ pub enum Call {
         session: String,
         id: String,
         permission: Permission,
+    },
+    /// Without `on`, the place follows the next larger one again.
+    Switch {
+        scope: Scope,
+        tool: String,
+        on: Option<bool>,
     },
     Connectors,
     /// `secret` replaces the stored one; an empty text removes it.

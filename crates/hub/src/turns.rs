@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use robos_protocol::{Agent, AgentEvent, Entry, ToBridge, Turn};
+use robos_protocol::{Agent, AgentEvent, Entry, Internet, ToBridge, Turn};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{Grant, Hub, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link};
@@ -131,6 +131,8 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     if hub.bridge.borrow().is_none() {
         record(Entry::Waiting { reason: "the agents are starting".into() })?;
     }
+    // A project that may not reach the whole internet must not get around that.
+    let web = hub.db.web(&turn.session)? && hub.db.network(&turn.session)?.internet == Internet::All;
     let bridge = hub.bridge.subscribe().wait_for(Option::is_some).await?.clone().context("no agents")?;
 
     let (toolbox, problems) = Toolbox::open(hub, link.as_ref(), &turn.session).await?;
@@ -159,6 +161,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         prompt: with_missed(hub.db.missed(turn)?, &turn.prompt),
         rules: rules(hub, turn, agent).await?,
         tools,
+        web,
     };
     if bridge.send(ToBridge::Turn(Box::new(message))).is_err() {
         return Ok(Entry::Interrupted);

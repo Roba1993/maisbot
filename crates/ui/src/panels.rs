@@ -141,7 +141,8 @@ impl Panel {
         language: Language,
         error: bool,
         look: &str,
-        device: Option<Div>,
+        // The device of a session or the tools of a project.
+        extra: Option<Div>,
         cx: &mut Context<Robos>,
     ) -> AnyElement {
         let text = |key| language.get(key);
@@ -182,6 +183,7 @@ impl Panel {
                     )
                     .children(machine)
                     .children(network)
+                    .children(extra)
                     .when(owner, |page| {
                         page.child(self.save(language, cx)).child(self.delete("delete_project_hint", language, error, cx))
                     })
@@ -190,7 +192,7 @@ impl Panel {
             Kind::Session(_) => page
                 .child(div().w(px(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("session_name"))))
                 .child(self.save(language, cx))
-                .children(device)
+                .children(extra)
                 .child(self.delete("delete_session_hint", language, error, cx))
                 .into_any_element(),
         }

@@ -16,6 +16,7 @@ mod panels;
 mod platform;
 mod speech;
 mod start;
+mod switches;
 mod text;
 mod tree;
 mod typing;

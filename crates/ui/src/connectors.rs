@@ -7,7 +7,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use robos_api::{AskWhen, Call, Connector, ConnectorTarget, LogLine, Reply, Role, ToolInfo};
+use robos_api::{AskWhen, Call, Connector, ConnectorTarget, LogLine, Reply, Role, ToolInfo, WEB};
 
 use crate::{
     access::ago,
@@ -242,7 +242,6 @@ impl Robos {
                 ConnectorTarget::Hub => "robos",
                 ConnectorTarget::Plugin(_) => "Plugin",
             };
-            let state = if connector.enabled { String::new() } else { format!(" · {}", text("off")) };
             let edit = Button::new(("connector", ix)).small().label(text("edit"));
             let known = connector.clone();
             let edit = edit.on_click(cx.listener(move |this, _, window, cx| this.edit_connector(known.clone(), window, cx)));
@@ -254,11 +253,17 @@ impl Robos {
                         .flex_1()
                         .min_w_0()
                         .child(div().truncate().child(connector.name.clone()))
-                        .child(self.hint(format!("{kind} · {scope}{state}").into(), cx)),
+                        .child(self.hint(format!("{kind} · {scope}").into(), cx)),
                 )
                 .child(edit)
+                .children(self.usual_switch(&connector.id, cx))
         });
         let rows: Vec<_> = rows.collect();
+        let web = h_flex()
+            .w_full()
+            .gap_2()
+            .child(v_flex().flex_1().min_w_0().child(text("web")).child(self.hint(text("web_hint"), cx)))
+            .children(self.usual_switch(WEB, cx));
         let add = |id: &'static str, target: ConnectorTarget, cx: &mut Context<Self>| {
             let new = Connector {
                 id: String::new(),
@@ -277,6 +282,8 @@ impl Robos {
             add("add_mcp", ConnectorTarget::Http(String::new()), cx),
             add("add_mcp_vm", ConnectorTarget::Command(String::new()), cx),
             add("add_plugin", ConnectorTarget::Plugin(include_str!("../../../plugins/example.exs").into()), cx),
+            add("add_notify", ConnectorTarget::Plugin(include_str!("../../../plugins/notify.exs").into()), cx),
+            add("add_issues", ConnectorTarget::Plugin(include_str!("../../../plugins/github_issues.exs").into()), cx),
             add("add_hub", ConnectorTarget::Hub, cx),
         ];
         page.child(
@@ -285,6 +292,7 @@ impl Robos {
                 .max_w(px(640.))
                 .gap_3()
                 .child(self.hint(text("connectors_hint"), cx))
+                .child(web)
                 .children(rows)
                 .child(h_flex().gap_2().flex_wrap().children(buttons)),
         )

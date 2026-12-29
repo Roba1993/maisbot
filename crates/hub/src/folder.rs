@@ -80,6 +80,20 @@ impl Hub {
 
     /// Creates a session with the files that the folder of the project has now.
     pub async fn create_session(&self, who: &Caller, new: &NewSession) -> Result<String, ApiError> {
+        if let Some(project) = new.project.as_ref().filter(|_| !new.tools.is_empty()) {
+            self.may_project(who, project, Role::Owner)?;
+        }
+        for tool in new.tools.keys() {
+            self.known_tool(who, tool)?;
+        }
+        let id = self.new_session(who, new).await?;
+        for (tool, on) in &new.tools {
+            self.db.switch(&id, tool, Some(*on))?;
+        }
+        Ok(id)
+    }
+
+    async fn new_session(&self, who: &Caller, new: &NewSession) -> Result<String, ApiError> {
         check_name(&new.title)?;
         let Some(project) = &new.project else {
             let project = self.db.chats(&who.user)?;

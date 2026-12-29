@@ -1,6 +1,6 @@
 //! State and layout of the whole window.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::Duration,
 };
 
@@ -36,6 +36,7 @@ use crate::{
     platform::{self, Connection, Event, Settings},
     speech::Speech,
     start::Start,
+    switches::Whose,
     text::Language,
 };
 
@@ -168,6 +169,8 @@ pub struct Robos {
     pub name: Entity<InputState>,
     /// The device for a new session. Without one the hub chooses.
     pub device: Option<String>,
+    /// What the new session gets differently from its project.
+    pub start_tools: BTreeMap<String, bool>,
     pub hub: Entity<InputState>,
     pub message: Entity<TextareaState>,
     pub speech: Speech,
@@ -247,6 +250,7 @@ impl Robos {
             creating: false,
             name,
             device: None,
+            start_tools: BTreeMap::new(),
             hub,
             message,
             speech: Speech::default(),
@@ -1157,7 +1161,7 @@ impl Robos {
                         self.language,
                         self.error.is_some(),
                         &self.settings.look,
-                        self.render_move(panel, cx),
+                        self.render_move(panel, cx).or_else(|| self.render_project_tools(panel, cx)),
                         cx,
                     ),
                 };
@@ -1222,6 +1226,8 @@ impl Robos {
             button
                 .on_click(cx.listener(move |this, _, _, _| this.call(Call::Stop { session: session.clone() }, Pending::Nothing)))
         });
+        let session = self.chat.as_ref().map(|chat| Whose::Session(chat.session.clone()));
+        let whose = self.starting().map(Whose::Next).or(session);
         let label = if matches!(self.starting(), Some(Start::Session(_))) { "start_session" } else { "send" };
         let waits = self.send.is_none() || self.creating || self.speech.will_send();
         let send = Button::new("send").small().primary().disabled(waits).label(text(label));
@@ -1247,11 +1253,20 @@ impl Robos {
                     .gap_2()
                     .flex_wrap()
                     .children(model.then(|| self.model_button(cx)).flatten())
+                    .children(whose.and_then(|whose| self.tools_button(whose, cx)))
                     .child(div().flex_1())
                     .children(stop)
                     .child(self.dictate_button(cx))
                     .child(send),
             )
+    }
+
+    /// What the AIs may use in all sessions of the project.
+    fn render_project_tools(&self, panel: &Panel, cx: &mut Context<Self>) -> Option<Div> {
+        let Kind::Project(id) = &panel.kind else { return None };
+        let button = self.tools_button(Whose::Project(id.clone()), cx)?;
+        let hint = self.hint(self.language.get("tools_project_hint"), cx);
+        Some(v_flex().w_full().items_start().gap_1().child(div().ml(px(-8.)).child(button)).child(hint))
     }
 
     fn render_chat(&self, cx: &mut Context<Self>) -> Div {

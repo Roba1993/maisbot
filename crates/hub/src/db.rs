@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, bail};
 use robos_protocol::{
     Access, AccessKind, CLAUDE, CODEX, Connector, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, Network, NewProject,
-    PasskeyInfo, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow,
+    PasskeyInfo, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow, WEB,
 };
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use tokio::sync::watch;
@@ -244,8 +244,21 @@ ALTER TABLE projects ADD COLUMN chats INTEGER NOT NULL DEFAULT 0;
 const PORTS: &str = "ALTER TABLE projects ADD COLUMN port INTEGER;";
 const NO_PORTS: &str = "ALTER TABLE projects DROP COLUMN port;";
 
+/// Tools that are switched on or off at a place: a user, project or session. Connectors keep their usual state themselves.
+const SWITCHES: &str = "
+CREATE TABLE switches (
+    place TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    state INTEGER NOT NULL,
+    PRIMARY KEY (place, tool)
+) STRICT;
+CREATE TRIGGER switches_session AFTER DELETE ON sessions BEGIN DELETE FROM switches WHERE place = old.id; END;
+CREATE TRIGGER switches_project AFTER DELETE ON projects BEGIN DELETE FROM switches WHERE place = old.id; END;
+CREATE TRIGGER switches_tool AFTER DELETE ON connectors BEGIN DELETE FROM switches WHERE tool = old.id; END;";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 11] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES, SEEN, MOVES, PORTS, NO_PORTS];
+const UPDATES: [&str; 12] =
+    [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES, SEEN, MOVES, PORTS, NO_PORTS, SWITCHES];
 
 pub struct Db {
     connection: Mutex<Connection>,
@@ -775,6 +788,7 @@ impl Db {
                     network: Network { internet: internet(row.get(5)?, row.get(6)?), local: row.get(7)? },
                     machine: row.get(8)?,
                     chats: row.get(9)?,
+                    tools: Default::default(),
                 });
             }
             Ok(all)
@@ -935,11 +949,61 @@ impl Db {
 
     /// What the agents of a session may use.
     pub fn connectors_for(&self, session: &str) -> Result<Vec<Stored>> {
-        let filter = "WHERE info ->> 'enabled' AND EXISTS (
+        let filter = "WHERE coalesce((SELECT state FROM switches WHERE tool = connectors.id AND place = ?1),
+                (SELECT w.state FROM switches w JOIN sessions s ON s.project = w.place WHERE w.tool = connectors.id AND s.id = ?1),
+                info ->> 'enabled') AND EXISTS (
             SELECT 1 FROM sessions s JOIN members m ON m.project = s.project
             WHERE s.id = ?1 AND m.user = connectors.user AND m.role = 'owner'
                 AND coalesce(connectors.project, s.project) = s.project)";
         self.read_connectors(filter, &[&session])
+    }
+
+    /// Nothing forgets the choice of the place.
+    pub fn switch(&self, place: &str, tool: &str, on: Option<bool>) -> Result<()> {
+        self.write(|tx| {
+            match on {
+                Some(on) => tx.execute(
+                    "INSERT INTO switches VALUES (?1, ?2, ?3) ON CONFLICT (place, tool) DO UPDATE SET state = ?3",
+                    params![place, tool, on],
+                )?,
+                None => tx.execute("DELETE FROM switches WHERE place = ?1 AND tool = ?2", [place, tool])?,
+            };
+            Ok(())
+        })
+    }
+
+    pub fn set_enabled(&self, connector: &str, on: bool) -> Result<()> {
+        self.write(|tx| {
+            let sql = "UPDATE connectors SET info = json_set(info, '$.enabled', json(iif(?2, 'true', 'false'))) WHERE id = ?1";
+            tx.execute(sql, params![connector, on])?;
+            Ok(())
+        })
+    }
+
+    /// All choices of places that the user sees: place, tool and state.
+    pub fn switches(&self, user: &str) -> Result<Vec<(String, String, bool)>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT place, tool, state FROM switches WHERE place = ?1
+                    OR place IN (SELECT project FROM members WHERE user = ?1)
+                    OR place IN (SELECT s.id FROM sessions s JOIN members m ON m.project = s.project WHERE m.user = ?1)",
+            )?;
+            let rows = statement.query_map([user], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// Whether agents may use the web in the session, whatever the network of the project allows.
+    pub fn web(&self, session: &str) -> Result<bool> {
+        self.read(|connection| {
+            let sql = "SELECT coalesce(
+                    (SELECT state FROM switches WHERE tool = ?2 AND place = s.id),
+                    (SELECT state FROM switches WHERE tool = ?2 AND place = s.project),
+                    (SELECT min(w.state) FROM switches w JOIN members m ON m.user = w.place
+                        WHERE w.tool = ?2 AND m.project = s.project AND m.role = 'owner'), 1)
+                FROM sessions s WHERE s.id = ?1";
+            Ok(connection.query_row(sql, [session, WEB], |row| row.get(0))?)
+        })
     }
 
     /// Without `login`, an earlier login ends.
@@ -1163,6 +1227,7 @@ impl Db {
                     failed: row.get(9)?,
                     device_id: row.get(10)?,
                     asks: false,
+                    tools: Default::default(),
                 })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -1519,6 +1584,39 @@ mod tests {
         assert_eq!(db.device_of("a").unwrap().unwrap().0, "f");
         db.delete_session("a").unwrap();
         assert!(["d", "e", "f"].iter().all(|device| db.removals(device).unwrap() == ["a"]));
+    }
+
+    #[test]
+    fn a_session_decides_before_its_project() {
+        let (db, user, project) = fill(Db::memory(), &["a", "b"]);
+        let connector = Connector {
+            id: "c".into(),
+            name: "c".into(),
+            project: None,
+            target: robos_protocol::ConnectorTarget::Hub,
+            ask: robos_protocol::AskWhen::Never,
+            enabled: true,
+            secret: false,
+            login: false,
+        };
+        db.set_connector(&Stored { connector, user: user.clone(), secret: None }).unwrap();
+        let state = |session: &str| (db.web(session).unwrap(), db.connectors_for(session).unwrap().len());
+        assert_eq!(state("a"), (true, 1));
+        db.switch(&user, WEB, Some(false)).unwrap();
+        db.set_enabled("c", false).unwrap();
+        assert_eq!(state("a"), (false, 0));
+        for tool in [WEB, "c"] {
+            db.switch(&project, tool, Some(true)).unwrap();
+            db.switch("a", tool, Some(false)).unwrap();
+        }
+        assert_eq!((state("a"), state("b")), ((false, 0), (true, 1)));
+        assert!(db.switches("other").unwrap().is_empty());
+        db.switch("a", "c", None).unwrap();
+        assert_eq!(state("a"), (false, 1));
+        db.delete_session("a").unwrap();
+        db.delete_connector(&user, "c").unwrap();
+        // Of the user and of the project, both about the web.
+        assert_eq!(db.switches(&user).unwrap().len(), 2);
     }
 
     #[test]

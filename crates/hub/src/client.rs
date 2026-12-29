@@ -6,7 +6,7 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use robos_protocol::{
     API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, Entry, LOGIN_NEEDED, Login, Overview,
-    Reply, Role, ServerMessage, TurnStarted,
+    Reply, Role, Scope, ServerMessage, Tool, TurnStarted, WEB,
 };
 use serde::Serialize;
 use tokio::{
@@ -301,6 +301,24 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.permit(who, &session, &id, permission)?;
             Reply::Nothing
         }
+        Call::Switch { scope, tool, on } => {
+            hub.known_tool(who, &tool)?;
+            // What an owner connected works in their name, so only they decide about it.
+            match (&scope, on) {
+                (Scope::Usual, on) if tool == WEB => hub.db.switch(&who.user, WEB, on)?,
+                (Scope::Usual, Some(on)) => hub.db.set_enabled(&tool, on)?,
+                (Scope::Usual, None) => return Err(bad_request("say whether it should be on")),
+                (Scope::Project(project), on) => {
+                    hub.may_project(who, project, Role::Owner)?;
+                    hub.db.switch(project, &tool, on)?;
+                }
+                (Scope::Session(session), on) => {
+                    hub.may_session(who, session, Role::Owner)?;
+                    hub.db.switch(session, &tool, on)?;
+                }
+            }
+            Reply::Nothing
+        }
         Call::Connectors => Reply::Connectors(hub.db.connectors(&who.user)?),
         Call::SaveConnector { connector, secret } => Reply::Created(hub.save_connector(who, connector, secret)?),
         Call::DeleteConnector { id } => {
@@ -376,8 +394,23 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
             session.asks = state.permissions.open.values().any(|question| question.session == session.id);
         }
     }
+    let mut projects = hub.db.projects(&who.user)?;
+    let connectors = hub.db.connectors(&who.user)?.into_iter();
+    let connectors = connectors.map(|c| Tool { id: c.id, name: c.name, project: c.project, on: c.enabled });
+    let web = Tool { id: WEB.into(), name: "web".into(), project: None, on: true };
+    let mut tools: Vec<_> = [web].into_iter().chain(connectors).collect();
+    for (place, tool, on) in hub.db.switches(&who.user)? {
+        if place == who.user {
+            tools.iter_mut().filter(|known| known.id == tool).for_each(|known| known.on = on);
+        } else if let Some(project) = projects.iter_mut().find(|project| project.id == place) {
+            project.tools.insert(tool, on);
+        } else if let Some(session) = sessions.iter_mut().find(|session| session.id == place) {
+            session.tools.insert(tool, on);
+        }
+    }
     Ok(Overview {
-        projects: hub.db.projects(&who.user)?,
+        projects,
+        tools,
         sessions,
         devices: hub.db.devices(&who.user)?.into_iter().map(device).collect(),
         agents: hub.bridge.borrow().is_some(),

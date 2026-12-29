@@ -10,7 +10,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{Events, ONLY_CHAT, Settings, TOOL_TIMEOUT, short};
+use crate::{Events, ONLY_CHAT, Settings, TOOL_TIMEOUT, short, web};
 
 /// How long the program may take to start and answer.
 const START: Duration = Duration::from_secs(30);
@@ -20,9 +20,12 @@ fn is_no_login(text: &str) -> bool {
     text.len() < 200 && text.contains("Please run /login")
 }
 
-/// Whether a tool comes from the bridge. Everything else would work on the server.
-pub fn is_ours(tool: &str) -> bool {
-    tool.starts_with("mcp__vm__") || tool.starts_with("mcp__hub__")
+/// Claude Code's own search. It runs at the provider.
+const SEARCH: &str = "WebSearch";
+
+/// Whether a tool comes from the bridge or works at the provider. Everything else would work on the server.
+pub fn is_ours(tool: &str, web: bool) -> bool {
+    tool.starts_with("mcp__vm__") || tool.starts_with("mcp__hub__") || (web && tool == SEARCH)
 }
 
 /// Events that one line of Claude's output stands for.
@@ -42,7 +45,7 @@ fn events(message: &Value) -> Vec<AgentEvent> {
                     "text" => Some(AgentEvent::Text { text: block["text"].as_str()?.into() }),
                     "tool_use" => {
                         let input = &block["input"];
-                        let detail = input["command"].as_str().or(input["file_path"].as_str());
+                        let detail = input["command"].as_str().or(input["file_path"].as_str()).or(input["query"].as_str());
                         let all = if input.is_object() { input.to_string() } else { String::new() };
                         let detail = detail.unwrap_or(&all);
                         let name = block["name"].as_str()?.trim_start_matches("mcp__vm__").trim_start_matches("mcp__hub__");
@@ -164,10 +167,12 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
          for the files in them; read these before you change files there."
     );
     let mut hint = vec![if turn.machine { machine } else { ONLY_CHAT.into() }];
+    hint.extend((turn.web && offered.is_some()).then(|| web::HINT.into()));
     hint.extend(turn.rules.clone());
+    let (tools, allowed) = if turn.web { (SEARCH, "mcp__vm,mcp__hub,WebSearch") } else { ("", "mcp__vm,mcp__hub") };
     let mut command = command(settings);
     command
-        .args(["-p", "--tools", "", "--allowedTools", "mcp__vm,mcp__hub", "--setting-sources", "", "--strict-mcp-config"])
+        .args(["-p", "--tools", tools, "--allowedTools", allowed, "--setting-sources", "", "--strict-mcp-config"])
         .args(["--mcp-config", &mcp.to_string(), "--append-system-prompt", &hint.join("\n\n")])
         .args(["--output-format", "stream-json", "--verbose"])
         .env("ROBOS_SOCKET", &settings.socket)
@@ -209,7 +214,7 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
         };
         if message["subtype"] == "init" {
             let tools = message["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
-            if let Some(foreign) = tools.iter().filter_map(Value::as_str).find(|tool| !is_ours(tool)) {
+            if let Some(foreign) = tools.iter().filter_map(Value::as_str).find(|tool| !is_ours(tool, turn.web)) {
                 // Dropping the process ends it before it can use the tool.
                 bail!("this version of Claude Code could work on the server itself with its tool {foreign}; robos stopped it");
             }

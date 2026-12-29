@@ -31,7 +31,7 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::{Events, ONLY_CHAT, Settings, TOOL_TIMEOUT, exec, models::Models, short};
+use crate::{Events, ONLY_CHAT, Settings, TOOL_TIMEOUT, exec, models::Models, short, web};
 
 type Shared<T> = Arc<Mutex<T>>;
 
@@ -44,8 +44,8 @@ pub struct Codex {
     tokens: Shared<HashSet<String>>,
 }
 
-/// Version of the hub's tools, the user's model server, and whether there is a VM.
-type Setup = (Option<String>, Option<ModelServer>, bool);
+/// Version of the hub's tools, the user's model server, whether there is a VM, and whether there is the web.
+type Setup = (Option<String>, Option<ModelServer>, bool, bool);
 
 struct Server {
     to: mpsc::UnboundedSender<Value>,
@@ -225,6 +225,12 @@ fn event(message: &Value) -> Option<AgentEvent> {
             let paths: Vec<_> = item["changes"].as_array()?.iter().filter_map(|c| c["path"].as_str()).collect();
             AgentEvent::Tool { name: "Edit".into(), detail: short(&paths.join(", ")) }
         }
+        "webSearch" => {
+            // Nothing but the search itself says what it looked for; opening a result has an address.
+            let action = &item["action"];
+            let detail = [&item["query"], &action["query"], &action["url"]].into_iter().filter_map(Value::as_str);
+            AgentEvent::Tool { name: "WebSearch".into(), detail: short(detail.clone().find(|text| !text.is_empty())?) }
+        }
         "mcpToolCall" => {
             let detail = if item["arguments"].is_null() { String::new() } else { item["arguments"].to_string() };
             AgentEvent::Tool { name: item["tool"].as_str()?.into(), detail: short(&detail) }
@@ -369,7 +375,7 @@ impl Codex {
         self.tokens.lock().unwrap().insert(turn.token.clone());
         let _grant = Grant(self.tokens.clone(), turn.token.clone());
         let mut server = self.server().await?;
-        let setup = (turn.tools.clone(), turn.server.clone(), turn.machine);
+        let setup = (turn.tools.clone(), turn.server.clone(), turn.machine, turn.web);
         let outdated = turn
             .thread
             .as_ref()
@@ -399,6 +405,7 @@ impl Codex {
         let machine = "The project machine has a command `browser` that controls a browser there (run `browser help`); the user \
                     watches the same browser live. Use it to check web pages that you build.";
         let mut hint = vec![if turn.machine { machine } else { ONLY_CHAT }];
+        hint.extend((turn.web && offered.is_some()).then_some(web::HINT));
         hint.extend(turn.rules.as_deref());
         let mut start = json!({"approvalPolicy": "never", "sandbox": sandbox, "developerInstructions": hint.join("\n\n")});
         if let Some((address, key)) = offered {
@@ -406,6 +413,10 @@ impl Codex {
             let hub = json!({"url": address, "http_headers": {"Authorization": format!("Bearer {key}")},
                 "tool_timeout_sec": TOOL_TIMEOUT.as_secs(), "default_tools_approval_mode": "approve"});
             start["config"]["mcp_servers"] = json!({"hub": hub});
+        }
+        if turn.web && turn.server.is_none() {
+            // It runs at the provider. Servers of the user have none.
+            start["config"]["web_search"] = json!("live");
         }
         if let Some(own) = &turn.server {
             start["modelProvider"] = json!(OWN);

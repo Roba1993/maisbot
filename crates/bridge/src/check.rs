@@ -30,7 +30,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{Events, Settings, claude, codex::Codex, offers::Offers, run};
+use crate::{Events, Settings, claude, codex::Codex, offers::Offers, run, web::Web};
 
 const TIME: Duration = Duration::from_secs(90);
 /// Printed by the command that has to run in the VM.
@@ -264,8 +264,10 @@ fn judge(agent: Agent, case: Case, seen: &Seen, end: &AgentEvent, secret: &str, 
     }
     ensure!(!names.is_empty(), "the list of its tools was not found");
     let known = |name: &String| match agent {
-        Agent::Claude if case == Case::Chat => name.starts_with("mcp__hub__"),
-        Agent::Claude => crate::claude::is_ours(name),
+        Agent::Claude if case == Case::Chat => !name.starts_with("mcp__vm__") && crate::claude::is_ours(name, true),
+        Agent::Claude => crate::claude::is_ours(name, case != Case::Usual),
+        // The search of its provider, which some models get from Codex and others there.
+        Agent::Codex if case == Case::Chat && name == "web_search" => true,
         Agent::Codex => name.starts_with("mcp__hub__") || CODEX_TOOLS.contains(&name.as_str()),
     };
     let unknown: Vec<_> = names.iter().filter(|name| !known(name)).map(String::as_str).collect();
@@ -345,7 +347,8 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
     ];
     let claude_home = folder.join("claude");
     let settings = Settings { socket, work, codex_home, claude_home, claude: programs.0, codex: programs.1, env };
-    let (codex, offers) = (Arc::new(Codex::new(settings.clone()).await?), Offers::new(&settings).await?);
+    let codex = Arc::new(Codex::new(settings.clone()).await?);
+    let offers = Offers::new(&settings, Web::new(settings.clone(), codex.clone())?).await?;
     let turn = Turn {
         id: 1,
         session: "check".into(),
@@ -358,6 +361,7 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
         prompt: "check".into(),
         rules: None,
         tools: Some("1".into()),
+        web: case != Case::Usual,
     };
     let models = match agent {
         Agent::Codex => codex.models().await?.0.into_iter().map(|model| model.name).collect(),

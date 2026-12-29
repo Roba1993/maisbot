@@ -39,6 +39,7 @@ impl Robos {
             self.unfolded.insert(project.clone());
         }
         (self.start, self.device) = (Some(start), None);
+        self.start_tools.clear();
         (self.menu, self.picker, self.panel, self.error) = (false, None, None, None);
         self.name.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -72,12 +73,16 @@ impl Robos {
             return cx.notify();
         }
         (self.creating, self.error) = (true, None);
-        self.call(Call::CreateSession(NewSession { project, title, device }), Pending::Start { message });
+        self.call(
+            Call::CreateSession(NewSession { project, title, device, tools: self.start_tools.clone() }),
+            Pending::Start { message },
+        );
         cx.notify();
     }
 
     pub fn started(&mut self, session: String, message: String, window: &mut Window, cx: &mut Context<Self>) {
         (self.creating, self.start) = (false, None);
+        self.start_tools.clear();
         self.open(session, window, cx);
         if !message.is_empty() {
             self.message.update(cx, |state, cx| state.set_value("", window, cx));

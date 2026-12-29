@@ -180,9 +180,19 @@ microphone in browsers, HTTPS or localhost.
 
 Origin and licenses: [crates/voice/NOTICE.md](crates/voice/NOTICE.md).
 
+## Web search
+
+All agents search the web and read public pages, also in chats without a VM. Claude and Codex search at their providers.
+Models on your own server have no search, so Claude or Codex does it for them, with a small task of its own that counts
+towards their limits; the words of the search then go to that provider, and one of the two has to be logged in. The
+server fetches the pages itself, but nothing from its own network. In a project whose internet is restricted this is off.
+
 ## More tools for the agents
 
-Under Tools in the interface you give agents tools beyond their VM. The hub calls them itself, so agents never
+Under Tools in the interface you switch the web search and all other tools on or off as the usual state. A project or a
+single chat can differ, with the button Tools next to the model.
+
+There you also give agents tools beyond their VM. The hub calls them itself, so agents never
 see addresses or keys. Before a tool that changes something runs, the agent asks you in the chat; you can
 change that for each source. Both agents can use all of them:
 

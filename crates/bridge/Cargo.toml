@@ -11,7 +11,9 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+encoding_rs = "0.8"
 futures-util.workspace = true
+htmd = "0.8"
 rand.workspace = true
 reqwest.workspace = true
 robos-protocol.workspace = true

@@ -84,13 +84,15 @@ robos ai standard <AI> [model]                    the model for tasks without on
 robos ai on|off|delete <AI>
 
 Tools for the agents
-robos tools                                       list them
+robos tools [<session>]                           list them, or what the agents of a session may use
 robos tool add <name> http <address>|vm <command>|plugin <file>|robos [options]
 robos tool change <tool> [http <address>|vm <command>|plugin <file>] [options]
                                                   options: --name N, --project P|all, --ask always|changes|never,
                                                   --key, --no-key
 robos tool login <tool>                           log in at an MCP server
-robos tool test|log|source|on|off|delete <tool>
+robos tool on|off|usual <tool>|web [--project P|--session S]
+                                                  switch it everywhere, or only there; usual: no difference there
+robos tool test|log|source|delete <tool>
 
 Access
 robos access                                      who is logged in, passkeys and last events
@@ -231,7 +233,7 @@ fn task(rest: &[String]) -> Result<(Option<String>, String)> {
 
 fn chat(hub: &Hub, ai: &str, rest: &[String]) -> Result<()> {
     let title = title_of(&task(rest)?.1);
-    let new = NewSession { project: None, title: title.clone(), device: None };
+    let new = NewSession { project: None, title: title.clone(), device: None, tools: Default::default() };
     let Reply::Created(session) = hub.call(&Call::CreateSession(new))? else { return unexpected() };
     println!("{}\n  id {session}\n", plain(&title));
     turn(hub, &session, ai, rest)
@@ -475,6 +477,7 @@ fn general(hub: &Hub, words: &[&str]) -> Result<bool> {
         ["projects"] => projects(hub)?,
         ["ais"] => ais::list(hub)?,
         ["tools"] => tools::list(hub)?,
+        ["tools", session] => tools::list_for(hub, session)?,
         ["access"] => access::list(hub)?,
         ["new", project, title, ref device @ ..] if device.len() < 2 => {
             let device = device.first().map(|name| hub.device(name)).transpose()?;
@@ -482,6 +485,7 @@ fn general(hub: &Hub, words: &[&str]) -> Result<bool> {
                 project: Some(hub.project(project)?.id),
                 title: title.into(),
                 device,
+                tools: Default::default(),
             }))?;
         }
         ["folders", device] | ["folders", device, _] => {

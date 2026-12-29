@@ -213,7 +213,7 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 
 - Beide KIs haben die Aufgabe aus Test 1 gelöst, die versteckten Tests bestehen 8 von 8. Rückfragen im selben Chat funktionieren.
 - Ein kleinster Aufruf vom Hub in die VM und zurück dauert im Mittel 18 bis 20 ms, ohne echtes Netz dazwischen.
-- Codex bekommt standardmäßig die verbundenen Apps des ChatGPT-Kontos. robos schaltet sie, Plugins, Browser und Websuche ab. Bei jedem Codex-Update die Werkzeugliste neu prüfen.
+- Codex bekommt standardmäßig die verbundenen Apps des ChatGPT-Kontos. robos schaltet sie, Plugins und Browser ab; die Websuche ist nur an, wenn der Nutzer sie erlaubt. Bei jedem Codex-Update die Werkzeugliste neu prüfen.
 - Codex behält eine VM-Verbindung unter ihrer Kennung. Deshalb bekommt jede Runde eine neue Kennung.
 
 **Stand Meilenstein 2 (2026-12-28):** Verlauf und Sessions liegen dauerhaft im Hub. Dateien gehen während der Arbeit etwa alle 2 Sekunden an den Hub, bei großen Projekten seltener.
@@ -282,6 +282,8 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Plugins sind ExS-Skripte in einer WebAssembly-Umgebung, mit Grenzen für Zeit, Speicher und erreichbare Adressen. Sie bieten Werkzeuge an, reagieren auf das Ende einer Aufgabe oder laufen regelmäßig.
 - robos ist selbst ein MCP-Server, für die eigenen KIs und mit einem eigenen Schlüssel für andere Programme.
 - Verlangt ein MCP-Server eine Anmeldung statt eines Schlüssels, läuft sie im Browser des Nutzers (OAuth mit PKCE). Der Hub behält und erneuert den Zugang. Er gilt nur für die Adresse, für die er geholt wurde.
+- Websuche ist eine feste Funktion, kein Plugin: Claude und Codex suchen bei ihrem Anbieter. Eigene Modelle haben über Codex keine Suche (am 29.12.2026 geprüft), deshalb sucht für sie Claude oder Codex in einer eigenen kleinen Aufgabe. Seiten liest der Server selbst und erreicht dabei nur öffentliche Adressen; Namen und Weiterleitungen werden geprüft.
+- Jedes Werkzeug hat einen Schalter: Standard, davon abweichend das Projekt, davon abweichend die Session. Ist das Internet eines Projekts eingeschränkt, bleibt die Websuche dort aus.
 - Offen: Anmeldung bei MCP-Servern, die eine vorher angelegte Kennung verlangen, Plugins mit eigener Oberfläche, eine Sammlung fertiger Plugins.
 
 ## 14. Sprache

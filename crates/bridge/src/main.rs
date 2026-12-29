@@ -7,6 +7,7 @@ mod login;
 mod models;
 mod offers;
 mod tools;
+mod web;
 
 use std::{collections::HashMap, env, path::PathBuf, sync::Arc, time::Duration};
 
@@ -16,6 +17,7 @@ use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
 
 use login::Logins;
 use offers::Offers;
+use web::Web;
 
 /// Names that Claude Code resolves to the newest model of each kind.
 const CLAUDE_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
@@ -161,7 +163,7 @@ async fn main() -> Result<()> {
     };
     std::fs::create_dir_all(&settings.work)?;
     let codex = Arc::new(codex::Codex::new(settings.clone()).await?);
-    let offers = Offers::new(&settings).await?;
+    let offers = Offers::new(&settings, Web::new(settings.clone(), codex.clone())?).await?;
     loop {
         if let Err(error) = serve(&settings, &codex, &offers).await {
             tracing::warn!("{error:#}");

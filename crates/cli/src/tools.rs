@@ -1,6 +1,6 @@
 //! Tools for the agents: MCP servers, plugins and the hub itself.
 use anyhow::{Context, Result, bail};
-use robos_protocol::{AskWhen, Call, Connector, ConnectorTarget, Reply};
+use robos_protocol::{AskWhen, Call, Connector, ConnectorTarget, Overview, Reply, Scope, WEB};
 
 use crate::{
     hub::{Hub, find, unexpected},
@@ -17,8 +17,51 @@ fn get(hub: &Hub, name: &str) -> Result<Connector> {
     find("tool", name, all(hub)?, |tool| vec![tool.id.clone(), tool.name.clone()])
 }
 
+/// Switches a tool for everything, or with `--project` or `--session` only there.
+fn switch(hub: &Hub, args: &mut Vec<String>, name: &str) -> Result<()> {
+    let on = match args[0].as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    let (project, session) = (option(args, "--project")?, option(args, "--session")?);
+    let scope = match (project, session) {
+        (None, None) => Scope::Usual,
+        (Some(project), None) => Scope::Project(hub.project(&project)?.id),
+        (None, Some(session)) => Scope::Session(hub.session(&session)?),
+        _ => bail!("either --project or --session"),
+    };
+    let tool = if name == WEB { WEB.into() } else { get(hub, name)?.id };
+    hub.call(&Call::Switch { scope, tool, on }).map(drop)
+}
+
+/// What the agents of a session may use.
+pub fn list_for(hub: &Hub, session: &str) -> Result<()> {
+    let (session, overview) = (hub.session_info(session)?, hub.overview()?);
+    let project = overview.projects.iter().find(|project| project.id == session.project).context("the project is gone")?;
+    for tool in overview.tools.iter().filter(|tool| tool.id == WEB || tool.fits(project)) {
+        let state = if tool.is_on(project, Some(&session.tools)) { "on" } else { "off" };
+        let own = if session.tools.contains_key(&tool.id) {
+            "  (chosen for the session)"
+        } else if project.tools.contains_key(&tool.id) {
+            "  (chosen for the project)"
+        } else {
+            ""
+        };
+        println!(
+            "{:3} {}{}",
+            state,
+            plain(&tool.name),
+            if tool.fits(project) { own } else { "  (the project restricts the internet)" }
+        );
+    }
+    Ok(())
+}
+
 pub fn list(hub: &Hub) -> Result<()> {
-    let projects = hub.overview()?.projects;
+    let Overview { projects, tools, .. } = hub.overview()?;
+    let web = tools.iter().find(|tool| tool.id == WEB).is_some_and(|tool| tool.on);
+    println!("web: searches the web and reads pages{}", if web { "" } else { "  (off)" });
     for tool in all(hub)? {
         let target = match &tool.target {
             ConnectorTarget::Http(address) => format!("http {address}"),
@@ -131,9 +174,12 @@ pub fn run(hub: &Hub, mut args: Vec<String>) -> Result<bool> {
         }
         return save(hub, tool, secret).map(|_| true);
     }
+    if let ("on" | "off" | "usual", Some(name)) = (word.as_str(), args.get(1).cloned()) {
+        switch(hub, &mut args, &name)?;
+        return Ok(args.len() == 2);
+    }
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words[..] {
-        ["on" | "off", name] => drop(save(hub, Connector { enabled: words[0] == "on", ..get(hub, name)? }, None)?),
         ["test", name] => test(hub, get(hub, name)?.id)?,
         ["delete", name] => {
             let tool = get(hub, name)?;

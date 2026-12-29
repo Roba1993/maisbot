@@ -205,6 +205,9 @@ pub struct Turn {
     pub rules: Option<String>,
     /// Set if the hub offers further tools. Another value means that the list is another one.
     pub tools: Option<String>,
+    /// Whether the agent may search the web and read pages, both without a VM.
+    #[serde(default)]
+    pub web: bool,
 }
 
 /// A tool that the hub offers to agents, for example from an MCP server.
