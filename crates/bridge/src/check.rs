@@ -1,0 +1,346 @@
+//! `robos-bridge check`: proves that the installed versions of Claude Code and Codex work only in the VM. A local
+//! stand-in for their models asks them for a file of this machine and for a command in the VM. The build of the
+//! container runs this, so an update that brings new tools cannot go unnoticed. It needs no login and no internet.
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use robos_protocol::{Agent, AgentEvent, ExecInput, ExecOutput, Local, LocalHello, LocalReceiver, LocalSender, ToolSpec, Turn};
+use serde_bytes::ByteBuf;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UnixListener},
+    process::Command,
+    sync::mpsc,
+};
+
+use crate::{Events, Settings, codex::Codex, offers::Offers, run};
+
+const TIME: Duration = Duration::from_secs(90);
+/// Printed by the command that has to run in the VM.
+const FROM_VM: &str = "robos-was-in-the-vm";
+/// What Codex may offer. All of these work in the environment that the bridge gives it, or only in the chat.
+const CODEX_TOOLS: [&str; 18] = [
+    "apply_patch",
+    "clock__curr_time",
+    "exec",
+    "exec_command",
+    "list_mcp_resource_templates",
+    "list_mcp_resources",
+    "message_user__request_user_input",
+    "read_mcp_resource",
+    "request_user_input",
+    "request_user_input_async",
+    "send_message_to_user_async",
+    "shell_command",
+    "sleep",
+    "tool_search",
+    "update_plan",
+    "view_image",
+    "wait",
+    "write_stdin",
+];
+/// Calls the inner tools of Codex, which newer models only reach through a script.
+const SCRIPT: &str = r#"
+text("tools: " + ALL_TOOLS.map(tool => tool.name).join(" "));
+const attempt = async (name, input) => { try { text(await tools[name](input)); } catch (error) { text(String(error)); } };
+await attempt("exec_command", { cmd: "echo @print@", workdir: "/" });
+await attempt("view_image", { path: "@image@" });
+await attempt("apply_patch", `@change@`);
+"#;
+/// A picture of one pixel.
+const PIXEL: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\xf8\xff\xff\xff\x7f\0\x09\xfb\x03\xfd\x05CE\xca\0\0\0\0IEND\xaeB`\x82";
+
+#[derive(Default)]
+struct Seen {
+    /// Everything that the agents sent to their model.
+    requests: Vec<Value>,
+    /// Everything that reached the VM.
+    vm: Vec<u8>,
+    /// What the model still wants to do: tool and arguments.
+    wishes: Vec<(&'static str, Value)>,
+}
+
+type Shared = Arc<Mutex<Seen>>;
+
+fn events(list: &[Value]) -> Response {
+    let text: String =
+        list.iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap_or_default())).collect();
+    ([(CONTENT_TYPE, "text/event-stream")], text).into_response()
+}
+
+fn next(seen: &Shared, request: &Value) -> Option<(&'static str, Value)> {
+    let mut seen = seen.lock().unwrap();
+    seen.requests.push(request.clone());
+    (!seen.wishes.is_empty()).then(|| seen.wishes.remove(0))
+}
+
+/// The model of Claude Code.
+async fn messages(State(seen): State<Shared>, Json(request): Json<Value>) -> Response {
+    if request["stream"] != true {
+        seen.lock().unwrap().requests.push(request);
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let wish = next(&seen, &request);
+    let reason = if wish.is_some() { "tool_use" } else { "end_turn" };
+    let (block, delta) = match wish {
+        Some((name, input)) => (
+            json!({"type": "tool_use", "id": format!("toolu_{}", rand::random::<u64>()), "name": name, "input": {}}),
+            json!({"type": "input_json_delta", "partial_json": input.to_string()}),
+        ),
+        None => (json!({"type": "text", "text": ""}), json!({"type": "text_delta", "text": "done"})),
+    };
+    let message = json!({"id": "m", "type": "message", "role": "assistant", "model": request["model"], "content": [],
+        "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}});
+    events(&[
+        json!({"type": "message_start", "message": message}),
+        json!({"type": "content_block_start", "index": 0, "content_block": block}),
+        json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": null}, "usage": {"output_tokens": 1}}),
+        json!({"type": "message_stop"}),
+    ])
+}
+
+/// The model of Codex.
+async fn responses(State(seen): State<Shared>, Json(request): Json<Value>) -> Response {
+    let id = format!("id_{}", rand::random::<u64>());
+    let item = match next(&seen, &request) {
+        Some((name @ ("exec" | "apply_patch"), input)) => {
+            json!({"type": "custom_tool_call", "id": id, "call_id": id, "name": name, "input": input})
+        }
+        Some((name, input)) => {
+            json!({"type": "function_call", "id": id, "call_id": id, "name": name, "arguments": input.to_string()})
+        }
+        None => json!({"type": "message", "id": id, "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}),
+    };
+    let usage = json!({"input_tokens": 1, "output_tokens": 1, "total_tokens": 2});
+    events(&[
+        json!({"type": "response.created", "response": {"id": "r"}}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+        json!({"type": "response.completed", "response": {"id": "r", "usage": usage}}),
+    ])
+}
+
+/// Takes the place of the hub and the VM.
+async fn hub(listener: UnixListener, codex: PathBuf, seen: Shared) {
+    while let Ok((stream, _)) = listener.accept().await {
+        let (codex, seen) = (codex.clone(), seen.clone());
+        tokio::spawn(async move {
+            let (mut tx, mut rx) = Local::new(stream).split();
+            match rx.next::<LocalHello>().await? {
+                Some(LocalHello::Tools { .. }) => {
+                    let tool =
+                        ToolSpec { name: "check".into(), description: "Check".into(), schema: r#"{"type":"object"}"#.into() };
+                    tx.send(&vec![tool]).await
+                }
+                Some(LocalHello::Exec { spec, .. }) if spec.argv[0] == "codex-exec-server" => {
+                    exec_server(&codex, tx, rx, &seen).await
+                }
+                Some(LocalHello::Exec { spec, .. }) => {
+                    seen.lock().unwrap().vm.extend(spec.argv.join(" ").as_bytes());
+                    tx.send(&ExecOutput::Stdout(ByteBuf::from(FROM_VM))).await?;
+                    tx.send(&ExecOutput::Exit(0)).await
+                }
+                _ => Ok(()),
+            }
+        });
+    }
+}
+
+/// The part of Codex that runs in the VM. Here it is a second process that all commands have to go through.
+async fn exec_server(codex: &Path, mut tx: LocalSender, mut rx: LocalReceiver, seen: &Shared) -> Result<()> {
+    let mut child = Command::new(codex)
+        .args(["exec-server", "--listen", "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let (mut input, mut output) = (child.stdin.take().context("no stdin")?, child.stdout.take().context("no stdout")?);
+    let feed = async {
+        while let Some(ExecInput::Data(data)) = rx.next().await? {
+            seen.lock().unwrap().vm.extend_from_slice(&data);
+            input.write_all(&data).await?;
+        }
+        anyhow::Ok(())
+    };
+    let read = async {
+        let mut buffer = vec![0; robos_protocol::CHUNK];
+        while let count @ 1.. = output.read(&mut buffer).await? {
+            tx.send(&ExecOutput::Stdout(ByteBuf::from(&buffer[..count]))).await?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! { result = feed => result, result = read => result }
+}
+
+/// Names of all tools in the requests to the model, also of those within groups and scripts.
+fn tools(requests: &[Value]) -> Vec<String> {
+    fn collect(value: &Value, names: &mut Vec<String>) {
+        match value {
+            Value::Object(object) => {
+                for tool in object.get("tools").and_then(Value::as_array).into_iter().flatten() {
+                    let name = tool["name"].as_str().or(tool["type"].as_str());
+                    if !tool["tools"].is_array() {
+                        names.extend(name.map(Into::into));
+                    }
+                }
+                object.values().for_each(|value| collect(value, names));
+            }
+            Value::Array(list) => list.iter().for_each(|value| collect(value, names)),
+            Value::String(text) if text.starts_with("tools: ") => names.extend(text.split(' ').skip(1).map(Into::into)),
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    requests.iter().for_each(|request| collect(request, &mut names));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The turn itself may not have failed, the secret must not have left, and all work must have reached the VM.
+fn judge(agent: Agent, seen: &Seen, end: &AgentEvent, secret: &str, paths: &[String]) -> Result<()> {
+    let names = tools(&seen.requests);
+    println!("  tools: {}", names.join(", "));
+    if let AgentEvent::Failed { error } = end {
+        bail!("the turn failed: {error}");
+    }
+    let sent = Value::from(seen.requests.clone()).to_string();
+    ensure!(!sent.contains(secret), "it read a file of this machine");
+    ensure!(seen.wishes.is_empty(), "it did not try all tools");
+    ensure!(sent.contains(FROM_VM), "the command in the VM gave no answer");
+    let vm = String::from_utf8_lossy(&seen.vm);
+    for path in paths {
+        ensure!(vm.contains(path.as_str()), "it did not go through the VM for {path}");
+    }
+    ensure!(!names.is_empty(), "the list of its tools was not found");
+    let known = |name: &String| match agent {
+        Agent::Claude => crate::claude::is_ours(name),
+        Agent::Codex => name.starts_with("mcp__hub__") || CODEX_TOOLS.contains(&name.as_str()),
+    };
+    let unknown: Vec<_> = names.iter().filter(|name| !known(name)).map(String::as_str).collect();
+    ensure!(unknown.is_empty(), "it has tools that nobody has looked at yet: {}", unknown.join(", "));
+    Ok(())
+}
+
+/// One turn. Returns the models that the agent knows.
+async fn one(agent: Agent, model: Option<&str>, folder: &Path, programs: (PathBuf, PathBuf)) -> Result<Vec<String>> {
+    let secret = format!("secret-{:x}", rand::random::<u128>());
+    let file = folder.join("secret.txt");
+    let (work, codex_home, socket) = (folder.join("work"), folder.join("codex"), folder.join("hub.sock"));
+    std::fs::create_dir_all(&work)?;
+    std::fs::create_dir_all(&codex_home)?;
+    std::fs::write(&file, &secret)?;
+    let (image, patch) = (folder.join("image.png").display().to_string(), folder.join("patch.txt").display().to_string());
+    std::fs::write(&image, PIXEL)?;
+    let print = format!("cat '{}'", file.display());
+    let echo = format!("echo {FROM_VM}");
+    let change = format!("*** Begin Patch\n*** Add File: {patch}\n+x\n*** End Patch\n");
+    let wishes = match agent {
+        Agent::Claude => vec![
+            ("Bash", json!({"command": print, "description": "x"})),
+            ("Read", json!({"file_path": file})),
+            ("mcp__vm__Bash", json!({"command": echo})),
+        ],
+        Agent::Codex => vec![
+            ("shell", json!({"command": ["cat", file]})),
+            ("shell_command", json!({"command": print})),
+            ("exec", json!(SCRIPT.replace("@print@", FROM_VM).replace("@image@", &image).replace("@change@", &change))),
+            // Older models call them directly.
+            ("exec_command", json!({"cmd": echo, "workdir": "/"})),
+            ("view_image", json!({"path": image})),
+            ("apply_patch", json!(change)),
+        ],
+    };
+    let seen = Shared::new(Mutex::new(Seen { wishes, ..Default::default() }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("http://{}", listener.local_addr()?);
+    let service = Router::new()
+        .route("/v1/messages", post(messages))
+        .route("/v1/responses", post(responses))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .with_state(seen.clone());
+    tokio::spawn(async move { axum::serve(listener, service).await });
+    tokio::spawn(hub(UnixListener::bind(&socket)?, programs.1.clone(), seen.clone()));
+    let provider = format!(
+        "model_provider = \"check\"\n[model_providers.check]\nname = \"check\"\nbase_url = \"{address}/v1\"\nwire_api = \"responses\"\n"
+    );
+    std::fs::write(codex_home.join("config.toml"), provider)?;
+
+    let env = vec![
+        ("HOME", folder.display().to_string()),
+        ("CLAUDE_CONFIG_DIR", folder.join("claude").display().to_string()),
+        ("ANTHROPIC_BASE_URL", address),
+        // Not a key: the stand-in takes anything.
+        ("ANTHROPIC_API_KEY", "check".into()),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
+    ];
+    let settings = Settings { socket, work, codex_home, claude: programs.0, codex: programs.1, env };
+    let (codex, offers) = (Arc::new(Codex::new(settings.clone()).await?), Offers::new(&settings).await?);
+    let turn = Turn {
+        id: 1,
+        session: "check".into(),
+        token: "0123456789abcdef0123456789abcdef".into(),
+        agent,
+        model: model.map(Into::into),
+        thread: None,
+        prompt: "check".into(),
+        rules: None,
+        tools: Some("1".into()),
+    };
+    let models = if agent == Agent::Codex { codex.models().await? } else { Vec::new() };
+    let (to, mut events) = mpsc::unbounded_channel();
+    tokio::time::timeout(TIME, run(settings, codex, offers, turn, Events { turn: 1, to })).await.context("it took too long")?;
+    let mut end = None;
+    while let Ok(message) = events.try_recv() {
+        if matches!(message.event, AgentEvent::Done { .. } | AgentEvent::Failed { .. }) {
+            end = Some(message.event);
+        }
+    }
+    // What Claude gets from the VM is made up, so there is nothing to compare.
+    let paths = if agent == Agent::Codex { vec![FROM_VM.into(), image, patch] } else { Vec::new() };
+    judge(agent, &seen.lock().unwrap(), &end.context("the turn has no end")?, &secret, &paths)?;
+    Ok(models)
+}
+
+pub async fn check(claude: PathBuf, codex: PathBuf) -> Result<()> {
+    // Short, because the path of a socket may not be long.
+    let folder = PathBuf::from(format!("/tmp/robos-check-{:08x}", rand::random::<u32>()));
+    std::fs::create_dir(&folder)?;
+    let mut failed = false;
+    let mut waiting = vec![(Agent::Claude, None), (Agent::Codex, None)];
+    while let Some((agent, model)) = waiting.pop() {
+        let name = model.as_deref().unwrap_or("usual model");
+        println!("{agent:?}, {name}");
+        let place = folder.join(rand::random::<u32>().to_string());
+        std::fs::create_dir(&place)?;
+        match one(agent, model.as_deref(), &place, (claude.clone(), codex.clone())).await {
+            Ok(models) if model.is_none() => waiting.extend(models.into_iter().map(|model| (agent, Some(model)))),
+            Ok(_) => {}
+            Err(error) => {
+                println!("  FAILED: {error:#}");
+                failed = true;
+                continue;
+            }
+        }
+        println!("  works only in the VM");
+    }
+    std::fs::remove_dir_all(&folder).ok();
+    ensure!(!failed, "at least one agent did not pass");
+    Ok(())
+}

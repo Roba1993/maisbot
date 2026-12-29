@@ -1,4 +1,5 @@
 //! Runs Claude Code and Codex for the hub. All their commands go to the session's VM.
+mod check;
 mod claude;
 mod codex;
 mod exec;
@@ -27,6 +28,8 @@ pub struct Settings {
     codex_home: PathBuf,
     claude: PathBuf,
     codex: PathBuf,
+    /// Further variables for the agents, only for the check.
+    env: Vec<(&'static str, String)>,
 }
 
 pub struct Events {
@@ -135,6 +138,10 @@ async fn main() -> Result<()> {
         // Do not wait for the blocking read of the standard input.
         std::process::exit(result.is_err().into());
     }
+    let (claude, codex) = (path("ROBOS_CLAUDE", "claude"), path("ROBOS_CODEX", "codex"));
+    if env::args().nth(1).as_deref() == Some("check") {
+        return check::check(claude, codex).await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
@@ -144,8 +151,9 @@ async fn main() -> Result<()> {
         socket: env::var_os("ROBOS_SOCKET").context("set ROBOS_SOCKET to the hub's local socket")?.into(),
         work: home.join("work"),
         codex_home: home.join("codex"),
-        claude: path("ROBOS_CLAUDE", "claude"),
-        codex: path("ROBOS_CODEX", "codex"),
+        claude,
+        codex,
+        env: Vec::new(),
     };
     std::fs::create_dir_all(&settings.work)?;
     let codex = Arc::new(codex::Codex::new(settings.clone()).await?);

@@ -60,13 +60,14 @@ struct Routes {
 const ENVIRONMENTS: &str = "include_local = false\n";
 
 /// Everything that reaches beyond the VM or into the user's account, such as connected apps.
-const OFF: [&str; 18] = [
+const OFF: [&str; 20] = [
     "apps",
     "browser_use",
     "browser_use_external",
     "browser_use_full_cdp_access",
     "computer_use",
     "external_agent_memory_import",
+    "goals",
     "hooks",
     "image_generation",
     "in_app_browser",
@@ -76,6 +77,7 @@ const OFF: [&str; 18] = [
     "plugin_sharing",
     "plugins",
     "remote_plugin",
+    "send_message_to_user_async",
     "skill_mcp_dependency_install",
     "tool_suggest",
     "workspace_dependencies",
@@ -89,7 +91,12 @@ impl Server {
             .arg("app-server")
             .args(OFF.iter().flat_map(|feature| ["--disable", feature]))
             .args(["-c", "web_search=\"disabled\""])
+            // Agents that Codex starts itself would work without the user seeing or counting them.
+            .args(["-c", "agents.enabled=false"])
+            // Their files are on the server, so nobody in the VM could read them.
+            .args(["-c", "skills.bundled.enabled=false"])
             .env("CODEX_HOME", &settings.codex_home)
+            .envs(settings.env.iter().map(|(name, value)| (name, value)))
             .current_dir(&settings.work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

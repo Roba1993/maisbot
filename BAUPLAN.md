@@ -148,7 +148,7 @@ robos ist über deine eigene Adresse aus dem Internet erreichbar, mit öffentlic
 
 Passkeys hängen fest an der Adresse. Wähle sie deshalb vor der Einrichtung endgültig, zum Beispiel `robos.deine-domain.de`. Auch zu Hause öffnest du robos über diese Adresse.
 
-**Restrisiko:** Die Agenten selbst laufen neben deinen Logins. Nach unserem Stand haben sie dort kein Werkzeug, mit dem sie Dateien des Containers lesen könnten. Diese Grenze bekommt eigene automatische Tests, die bei jedem Update von Claude Code oder Codex laufen.
+**Restrisiko:** Die Agenten selbst laufen neben deinen Logins. Sie haben dort kein Werkzeug, mit dem sie Dateien des Containers lesen könnten. Das prüft `robos-bridge check` bei jedem Bau des Containers: Ein nachgestelltes Modell verlangt von beiden Programmen eine Datei des Servers und Arbeit in der VM, bei Codex mit jedem Modell. Kennt eine neue Version unbekannte Werkzeuge, bricht der Bau ab. Bietet Claude Code im Betrieb eigene Werkzeuge an, beendet robos die Aufgabe.
 
 **Abos:** Dass ein eigenes Programm Claude Code mit deinem Abo steuert, ist nicht eindeutig geregelt. Falls sich das ändert, lässt sich der Zugang auf einen API-Schlüssel umstellen, mit Kosten je Nutzung.
 

@@ -140,6 +140,9 @@ the last 10 minutes. The bar at the bottom shows the VM of the open session.
 Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Hooks, skills and MCP servers from a project never
 run on the server.
 
+Claude Code and Codex run on the server, but only work in the VM. `robos-bridge check` proves this for the installed
+versions without a login, and the build of the container stops if it fails. Run it whenever you change a version.
+
 ## Voice
 
 The button beside an answer reads it aloud, the microphone beside Send writes down what you say. You can edit the

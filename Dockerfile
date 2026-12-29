@@ -65,6 +65,8 @@ RUN set -eu; cd /tmp; \
     claude --version; codex --version
 
 COPY --from=build /out/ /usr/local/bin/
+# Fails if this version of an agent could work outside of the VM. Needs neither a login nor the internet.
+RUN --network=none robos-bridge check
 COPY docker/robos-login docker/robos-backup docker/robos-reset-login /usr/local/bin/
 COPY --from=web /web/ /usr/local/share/robos/web/
 

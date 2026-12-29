@@ -16,6 +16,11 @@ fn is_no_login(text: &str) -> bool {
     text.len() < 200 && text.contains("Please run /login")
 }
 
+/// Whether a tool comes from the bridge. Everything else would work on the server.
+pub fn is_ours(tool: &str) -> bool {
+    tool.starts_with("mcp__vm__") || tool.starts_with("mcp__hub__")
+}
+
 /// Events that one line of Claude's output stands for.
 fn events(message: &Value) -> Vec<AgentEvent> {
     match message["type"].as_str() {
@@ -97,6 +102,7 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
         .env("ROBOS_SOCKET", &settings.socket)
         .env("ROBOS_EXEC_TOKEN", &turn.token)
         .env("ROBOS_OFFERS_KEY", offered.map_or("", |(_, key)| key))
+        .envs(settings.env.iter().map(|(name, value)| (name, value)))
         .env("DISABLE_AUTOUPDATER", "1")
         // A tool of the hub may wait for the user's permission.
         .env("MCP_TOOL_TIMEOUT", TOOL_TIMEOUT.as_millis().to_string())
@@ -129,9 +135,16 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
     });
     let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).lines();
     while let Some(line) = lines.next_line().await? {
-        let Ok(message) = serde_json::from_str(&line) else {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if message["subtype"] == "init" {
+            let tools = message["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
+            if let Some(foreign) = tools.iter().filter_map(Value::as_str).find(|tool| !is_ours(tool)) {
+                // Dropping the process ends it before it can use the tool.
+                bail!("this version of Claude Code could work on the server itself with its tool {foreign}; robos stopped it");
+            }
+        }
         for event in events(&message) {
             let last = matches!(event, AgentEvent::Done { .. } | AgentEvent::Failed { .. });
             match event {
