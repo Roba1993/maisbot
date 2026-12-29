@@ -705,7 +705,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 15;
+pub const API_VERSION: u32 = 16;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1118,6 +1118,14 @@ pub enum ServerMessage {
     Records {
         session: String,
         records: Vec<Record>,
+    },
+    /// What the AI is writing in the followed session. The whole text comes later as an entry.
+    Draft {
+        session: String,
+        /// Tells drafts apart. A new number starts an empty one.
+        number: u64,
+        /// Goes to the end of what came before.
+        text: String,
     },
     /// The hub has newer files of the followed session.
     FilesChanged {

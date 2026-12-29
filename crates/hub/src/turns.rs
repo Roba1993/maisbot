@@ -6,7 +6,7 @@ use maisbot_protocol::{Agent, AgentEvent, Entry, Internet, Picture, ToBridge, Tu
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
-    Grant, Hub, command, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link,
+    Draft, Grant, Hub, command, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link,
 };
 
 /// A cancelled command gets 2 s to end; only then the files are final.
@@ -44,6 +44,15 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
         result = work(&hub, &turn) => result.unwrap_or_else(|error| Entry::Failed { error: format!("{error:#}") }),
         _ = stopped => Entry::Stopped,
     };
+    // What the AI had written before it was cut off is worth keeping.
+    let mut begun = None;
+    hub.drafts.send_if_modified(|all| {
+        begun = all.remove(&turn.session);
+        begun.is_some()
+    });
+    if let Some(Draft { text, .. }) = begun.filter(|draft| !draft.text.trim().is_empty()) {
+        hub.db.append(&turn.session, Some(turn.id), &Entry::Text { text }).ok();
+    }
     // The answer is safe before anything else can go wrong.
     if let Err(error) = hub.db.end_turn(&turn.session, turn.id, &end) {
         tracing::error!(turn = turn.id, "could not store the end of the turn: {error:#}");
@@ -214,7 +223,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         }
     };
     tokio::pin!(follow);
-    let mut answered = false;
+    let (mut answered, mut drafting, mut drafts) = (false, false, 0);
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
@@ -226,6 +235,23 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
             answered = true;
             hub.db.set_seen(turn)?;
         }
+        if let AgentEvent::Delta { text } = event {
+            drafts += u64::from(!drafting);
+            drafting = true;
+            hub.drafts.send_modify(|all| {
+                let draft = all.entry(turn.session.clone()).or_default();
+                let number = (turn.id as u64) << 20 | drafts;
+                if draft.number != number {
+                    *draft = Draft { number, text: String::new() };
+                }
+                draft.text.push_str(&text);
+            });
+            continue;
+        }
+        if matches!(event, AgentEvent::Text { .. } | AgentEvent::Tool { .. }) && std::mem::take(&mut drafting) {
+            // Interfaces show the draft until the entry has come.
+            hub.drafts.send_if_modified(|all| all.remove(&turn.session).is_some());
+        }
         match event {
             AgentEvent::Thread { id } => hub.db.set_thread(&turn.session, &turn.ai, Some(&id))?,
             AgentEvent::ThreadLost => hub.db.set_thread(&turn.session, &turn.ai, None)?,
@@ -233,8 +259,11 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
             AgentEvent::Tool { id, name, detail, more } => drop(record(Entry::Tool { id, name, detail, more })?),
             AgentEvent::Output { id, text, failed } => drop(record(Entry::Output { id, text, failed })?),
             AgentEvent::Note { text } => drop(record(Entry::Note { text })?),
-            AgentEvent::Delta { .. } => {}
-            AgentEvent::Limits { .. } | AgentEvent::Models { .. } | AgentEvent::Account { .. } | AgentEvent::Login { .. } => {}
+            AgentEvent::Delta { .. }
+            | AgentEvent::Limits { .. }
+            | AgentEvent::Models { .. }
+            | AgentEvent::Account { .. }
+            | AgentEvent::Login { .. } => {}
             AgentEvent::Done { usage } => return Ok(Entry::Done { usage }),
             AgentEvent::Failed { error } => return Ok(Entry::Failed { error }),
         }

@@ -94,9 +94,17 @@ struct Hub {
     runners: watch::Sender<HashMap<String, Arc<Link>>>,
     bridge: watch::Sender<Option<mpsc::UnboundedSender<ToBridge>>>,
     state: Mutex<HubState>,
+    /// What the AIs are writing right now, by session.
+    drafts: watch::Sender<HashMap<String, Draft>>,
     plugins: plugins::Plugins,
     models: Arc<voice::Models>,
     logins: oauth::Logins,
+}
+
+#[derive(Default)]
+struct Draft {
+    number: u64,
+    text: String,
 }
 
 #[derive(Default)]
@@ -187,6 +195,7 @@ impl Hub {
             runners,
             bridge,
             state: Default::default(),
+            drafts: Default::default(),
             plugins: Default::default(),
             models: Arc::new(models),
             logins: Default::default(),

@@ -449,6 +449,9 @@ async fn send_overview(hub: Arc<Hub>, who: Caller, to: mpsc::Sender<Message>) {
 async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender<Message>) {
     let (mut latest, mut data) = (hub.db.latest.subscribe(), hub.db.changed.subscribe());
     let mut files = None;
+    let mut drafts = hub.drafts.subscribe();
+    // Number of the draft that the client has, and how much of it.
+    let mut draft = (0, 0);
     loop {
         latest.borrow_and_update();
         data.borrow_and_update();
@@ -463,6 +466,17 @@ async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender
                 return;
             }
         }
+        let more = drafts.borrow_and_update().get(&session).and_then(|now| {
+            let known = if now.number == draft.0 { draft.1 } else { 0 };
+            draft = (now.number, now.text.len());
+            (known < now.text.len()).then(|| now.text[known..].to_owned())
+        });
+        if let Some(more) = more {
+            let message = ServerMessage::Draft { session: session.clone(), number: draft.0, text: more };
+            if to.send(text(&message)).await.is_err() {
+                return;
+            }
+        }
         let now = hub.db.live(&session).ok().flatten().map(|live| (live.commit, live.head));
         if now != files {
             files = now;
@@ -470,6 +484,6 @@ async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender
                 return;
             }
         }
-        tokio::select! { _ = latest.changed() => {}, _ = data.changed() => sleep(GATHER / 4).await }
+        tokio::select! { _ = latest.changed() => {}, _ = drafts.changed() => sleep(GATHER / 2).await, _ = data.changed() => sleep(GATHER / 4).await }
     }
 }

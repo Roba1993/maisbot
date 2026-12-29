@@ -158,7 +158,7 @@ Links steht ein Baum aus Projekten und Sessions mit Status: arbeitet, wartet, fe
 
 | Tab | Inhalt |
 |---|---|
-| **Chat** | Einlaufende Antwort, Werkzeugaufrufe zugeklappt, Stopp-Knopf |
+| **Chat** | Eigene Nachrichten rechts, die KI links. Text und Schritte erscheinen live; ein Schritt zeigt aufgeklappt Befehl, Änderung und Ausgabe. Stopp-Knopf; angefangener Text bleibt erhalten |
 | **Änderungen** | Diff: letzte Antwort, ganze Session oder zwei frei gewählte Stände, mit Zeilenkommentaren |
 | **Dateien** | Alle Dateien der Session zum Lesen |
 | **Browser** | Der Browser der VM zum Zusehen und Bedienen |

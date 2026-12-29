@@ -5,18 +5,24 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    spinner::Spinner,
     text::{TextView, TextViewState},
     v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
 use maisbot_api::{Entry, Permission, Record};
 
-use crate::{app::Maisbot, look::scaled, panels::short, pictures::small as small_picture, text::Language};
+use crate::{
+    app::Maisbot,
+    look::{CODE, scaled},
+    panels::short,
+    pictures::small as small_picture,
+    text::Language,
+};
 
 #[derive(Clone)]
 enum Item {
     User {
-        ai: SharedString,
         text: Entity<TextViewState>,
         /// Their ids.
         pictures: Vec<String>,
@@ -27,8 +33,10 @@ enum Item {
         source: SharedString,
         text: Entity<TextViewState>,
     },
+    /// Name of the AI that goes on, if it is another one than before.
+    Name(SharedString),
     /// What the agent did between two texts.
-    Tools { steps: Rc<Vec<SharedString>>, open: bool },
+    Tools { steps: Rc<Vec<Step>>, open: bool },
     /// A tool that waits for the user, or what the user answered.
     Ask { id: String, tool: SharedString, detail: SharedString, answer: Answer },
     /// The key of a text and what follows it.
@@ -44,17 +52,216 @@ enum Answer {
     Never,
 }
 
+/// One use of a tool.
+#[derive(Clone)]
+struct Step {
+    id: String,
+    name: SharedString,
+    detail: SharedString,
+    /// The input whole, if the detail is not all of it.
+    more: SharedString,
+    output: SharedString,
+    state: Progress,
+    open: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Runs,
+    Done,
+    Failed,
+}
+
+/// The key of a readable name for the tools that all AIs have.
+fn tool_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Bash" => "step_run",
+        "Read" => "step_read",
+        "Edit" => "step_edit",
+        "Write" => "step_write",
+        "WebSearch" | "web_search" => "step_search",
+        "WebFetch" => "step_page",
+        _ => return None,
+    })
+}
+
 pub struct Chat {
     pub session: String,
     /// Number of the last entry that is shown.
     pub last: i64,
     items: Vec<Item>,
     list: ListState,
+    /// Number of the text that is still being written, and its place.
+    draft: Option<(u64, usize)>,
+    /// The AI that works or worked last, and the one whose name was shown last.
+    ai: SharedString,
+    named: SharedString,
+}
+
+/// Longer lines are hard to read.
+const WIDTH: f32 = 820.;
+
+fn toggle(maisbot: &WeakEntity<Maisbot>, ix: usize, step: Option<usize>, cx: &mut App) {
+    _ = maisbot.update(cx, |this, cx| {
+        if let Some(chat) = &mut this.chat {
+            chat.toggle(ix, step);
+        }
+        cx.notify();
+    });
+}
+
+/// What the tool got or answered. Changes to a file have their colors.
+fn render_code(id: (&'static str, usize), text: &SharedString, change: bool, bad: bool, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let back = theme.muted;
+    let code = div().id(id).w_full().max_h(scaled(320.)).overflow_y_scroll().p_2().rounded_md().bg(back);
+    let code = code.text_size(scaled(CODE)).font_family(theme.mono_font_family.clone());
+    if !change {
+        return code.when(bad, |code| code.text_color(theme.danger)).child(text.clone());
+    }
+    code.children(text.split('\n').map(|line| {
+        let color = match line.chars().next() {
+            Some('+') => theme.success,
+            Some('-') => theme.danger,
+            _ => theme.muted_foreground,
+        };
+        div().text_color(color).child(SharedString::from(line.to_owned()))
+    }))
+}
+
+fn render_step(
+    step: &Step,
+    (ix, n): (usize, usize),
+    maisbot: &WeakEntity<Maisbot>,
+    language: Language,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let state = match step.state {
+        Progress::Runs => Spinner::new().xsmall().color(theme.muted_foreground).into_any_element(),
+        Progress::Done => Icon::new(IconName::Check).xsmall().text_color(theme.success).into_any_element(),
+        Progress::Failed => Icon::new(IconName::X).xsmall().text_color(theme.danger).into_any_element(),
+    };
+    let name = tool_name(&step.name).map_or_else(|| step.name.clone(), |key| language.get(key));
+    let has_more = !step.more.is_empty() || !step.output.is_empty();
+    let place = ix * 1000 + n;
+    let line = h_flex()
+        .id(("step", place))
+        .w_full()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .text_sm()
+        .child(div().flex_none().child(state))
+        .child(div().flex_none().child(name))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.muted_foreground)
+                .font_family(theme.mono_font_family.clone())
+                .text_size(scaled(CODE))
+                .child(step.detail.clone()),
+        );
+    let maisbot = maisbot.clone();
+    let line = line.when(has_more, |line| {
+        let icon = Icon::new(if step.open { IconName::ChevronDown } else { IconName::ChevronRight });
+        line.cursor_pointer()
+            .hover(|line| line.bg(theme.muted))
+            .child(div().flex_none().child(icon.xsmall().text_color(theme.muted_foreground)))
+            .on_click(move |_, _, cx| toggle(&maisbot, ix, Some(n), cx))
+    });
+    let change = matches!(&*step.name, "Edit" | "Write");
+    v_flex().w_full().child(line).when(step.open && has_more, |all| {
+        let input = (!step.more.is_empty()).then(|| render_code(("step-input", place), &step.more, change, false, cx));
+        let bad = step.state == Progress::Failed;
+        let output = (!step.output.is_empty()).then(|| render_code(("step-output", place), &step.output, false, bad, cx));
+        all.child(v_flex().w_full().pl_6().pb_2().gap_1().children(input).children(output))
+    })
 }
 
 impl Chat {
     pub fn new(session: String) -> Self {
-        Self { session, last: 0, items: Vec::new(), list: ListState::new(0, ListAlignment::Bottom, px(400.)) }
+        let list = ListState::new(0, ListAlignment::Bottom, px(400.));
+        Self { session, last: 0, items: Vec::new(), list, draft: None, ai: Default::default(), named: Default::default() }
+    }
+
+    fn push(&mut self, item: Item) {
+        let ix = self.items.len();
+        self.items.push(item);
+        self.list.splice(ix..ix, 1);
+    }
+
+    fn redraw(&self, ix: usize) {
+        self.list.splice(ix..ix + 1, 1);
+    }
+
+    /// Before the first thing that another AI than before writes or does.
+    fn name_ai(&mut self) {
+        if self.named != self.ai {
+            self.named = self.ai.clone();
+            self.push(Item::Name(self.ai.clone()));
+        }
+    }
+
+    /// Goes on with the text that the AI is writing.
+    pub fn write(&mut self, number: u64, more: &str, cx: &mut Context<Maisbot>) {
+        if let Some((_, ix)) = self.draft.filter(|(known, _)| *known == number) {
+            if let Some(Item::Text { text, .. }) = self.items.get(ix) {
+                text.update(cx, |state, cx| state.push_str(more, cx));
+                self.list.remeasure_items(ix..ix + 1);
+            }
+            return;
+        }
+        self.drop_draft();
+        self.fold_steps();
+        self.name_ai();
+        self.draft = Some((number, self.items.len()));
+        let text = cx.new(|cx| TextViewState::markdown(more, cx));
+        self.push(Item::Text { seq: 0, source: Default::default(), text });
+    }
+
+    fn drop_draft(&mut self) {
+        if let Some((_, ix)) = self.draft.take() {
+            self.items.remove(ix);
+            self.list.splice(ix..ix + 1, 0);
+        }
+    }
+
+    /// Whether something on the screen moves already while the AI works.
+    pub fn is_lively(&self) -> bool {
+        let runs = |step: &Step| step.state == Progress::Runs;
+        let open = |item: &Item| match item {
+            Item::Tools { steps, .. } => steps.iter().any(runs),
+            Item::Ask { answer, .. } => *answer == Answer::Open,
+            _ => false,
+        };
+        self.draft.is_some() || self.items.iter().rev().take(8).any(open)
+    }
+
+    /// Only the steps that the AI is taking now are open by themselves.
+    fn fold_steps(&mut self) {
+        let last = self.items.iter().rposition(|item| matches!(item, Item::Tools { .. }));
+        if let Some(ix) = last
+            && let Item::Tools { open: open @ true, .. } = &mut self.items[ix]
+        {
+            *open = false;
+            self.redraw(ix);
+        }
+    }
+
+    /// Changes the steps that `wanted` names.
+    fn change_steps(&mut self, wanted: impl Fn(&Step) -> bool, change: impl Fn(&mut Step)) {
+        for ix in (0..self.items.len()).rev() {
+            if let Item::Tools { steps, .. } = &mut self.items[ix]
+                && steps.iter().any(&wanted)
+            {
+                Rc::make_mut(steps).iter_mut().filter(|step| wanted(step)).for_each(&change);
+                return self.redraw(ix);
+            }
+        }
     }
 
     pub fn add(&mut self, record: Record, cx: &mut Context<Maisbot>) {
@@ -64,6 +271,12 @@ impl Chat {
         self.last = record.seq;
         if record.entry.is_end() {
             self.answer(None, Answer::Never);
+            self.drop_draft();
+            self.fold_steps();
+            self.change_steps(|step| step.state == Progress::Runs, |step| step.state = Progress::Done);
+        }
+        if matches!(record.entry, Entry::Text { .. } | Entry::Tool { .. }) {
+            self.name_ai();
         }
         let mut markdown = |text: &str| cx.new(|cx| TextViewState::markdown(text, cx));
         let line = |key, detail: String, bad| Item::Line { key, detail: detail.into(), bad };
@@ -75,20 +288,40 @@ impl Chat {
                     "codex" => "Codex".into(),
                     _ => ai.into(),
                 };
-                Item::User { ai, text: markdown(&text), pictures }
+                self.ai = ai;
+                Item::User { text: markdown(&text), pictures }
             }
-            Entry::Text { text } => Item::Text { seq: record.seq, text: markdown(&text), source: text.into() },
-            Entry::Tool { name, detail, .. } => {
-                let step = SharedString::from(format!("{name} {detail}"));
+            Entry::Text { text } => {
+                if let Some((_, ix)) = self.draft.take()
+                    && let Item::Text { seq, source, text: shown } = &mut self.items[ix]
+                {
+                    // The draft becomes the entry, so nothing jumps.
+                    shown.update(cx, |state, cx| state.set_text(&text, cx));
+                    (*seq, *source) = (record.seq, text.into());
+                    return self.redraw(ix);
+                }
+                let text_view = markdown(&text);
+                self.fold_steps();
+                Item::Text { seq: record.seq, text: text_view, source: text.into() }
+            }
+            Entry::Tool { name, detail, id, more } => {
+                self.drop_draft();
+                // Older entries have no output.
+                let state = if id.is_empty() { Progress::Done } else { Progress::Runs };
+                let detail = detail.strip_prefix("/work/repo/").map_or(detail.clone(), Into::into);
+                let (name, detail, more) = (name.into(), detail.into(), more.into());
+                let step = Step { id, name, detail, more, output: Default::default(), state, open: false };
                 if let Some(Item::Tools { steps, .. }) = self.items.last_mut() {
                     Rc::make_mut(steps).push(step);
-                    let ix = self.items.len() - 1;
-                    self.list.splice(ix..ix + 1, 1);
-                    return;
+                    return self.redraw(self.items.len() - 1);
                 }
-                Item::Tools { steps: Rc::new(vec![step]), open: false }
+                Item::Tools { steps: Rc::new(vec![step]), open: true }
             }
-            Entry::Output { .. } => return,
+            Entry::Output { id, text, failed } => {
+                let state = if failed { Progress::Failed } else { Progress::Done };
+                let text = SharedString::from(text);
+                return self.change_steps(|step| step.id == id, |step| (step.output, step.state) = (text.clone(), state));
+            }
             Entry::Ask { id, tool, detail } => Item::Ask { id, tool: tool.into(), detail: detail.into(), answer: Answer::Open },
             Entry::Answered { id, allowed } => {
                 return self.answer(Some(&id), if allowed { Answer::Allowed } else { Answer::Refused });
@@ -101,9 +334,7 @@ impl Chat {
             Entry::Stopped => line("stopped", String::new(), false),
             Entry::Interrupted => line("interrupted", String::new(), true),
         };
-        let ix = self.items.len();
-        self.items.push(item);
-        self.list.splice(ix..ix, 1);
+        self.push(item);
     }
 
     /// Closes one question or all that are still open.
@@ -128,10 +359,18 @@ impl Chat {
         self.list.scroll_to_end();
     }
 
-    fn toggle(&mut self, ix: usize) {
-        if let Some(Item::Tools { open, .. }) = self.items.get_mut(ix) {
-            *open = !*open;
-            self.list.splice(ix..ix + 1, 1);
+    /// Opens or closes a group of steps, or one of them.
+    fn toggle(&mut self, ix: usize, step: Option<usize>) {
+        if let Some(Item::Tools { steps, open }) = self.items.get_mut(ix) {
+            match step {
+                Some(step) => {
+                    if let Some(step) = Rc::make_mut(steps).get_mut(step) {
+                        step.open = !step.open;
+                    }
+                }
+                None => *open = !*open,
+            }
+            self.redraw(ix);
         }
     }
 
@@ -147,20 +386,21 @@ impl Chat {
         let maisbot = cx.entity().downgrade();
         list(self.list.clone(), move |ix, _, cx| {
             let theme = cx.theme();
-            let row = div().w_full().px_4().py_1();
+            let row = v_flex().w_full().max_w(scaled(WIDTH)).mx_auto().px_4().py_1();
             let small = || div().text_sm().text_color(theme.muted_foreground);
             match &items[ix] {
-                Item::User { ai, text, pictures: ids } => row
+                Item::Name(name) => row.pt_3().child(small().child(name.clone())).into_any_element(),
+                Item::User { text, pictures: ids } => row
+                    .py_3()
+                    .items_end()
                     .child(
                         v_flex()
-                            .w_full()
-                            .p_3()
-                            .gap_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.muted)
-                            .child(small().child(format!("→ {ai}")))
+                            .max_w(relative(0.85))
+                            .px_4()
+                            .py_2()
+                            .gap_2()
+                            .rounded_xl()
+                            .bg(theme.secondary)
                             .child(TextView::new(text).selectable(true))
                             .when(!ids.is_empty(), |message| {
                                 let frames = ids.iter().enumerate().map(|(n, id)| {
@@ -178,6 +418,7 @@ impl Chat {
                     .into_any_element(),
                 Item::Text { seq, source, text } => {
                     let (seq, source, maisbot) = (*seq, source.clone(), maisbot.clone());
+                    let source_to_copy = source.clone();
                     let state = reading.filter(|(entry, _)| *entry == seq);
                     let (icon, hint) =
                         if state.is_some() { (IconName::Square, "read_stop") } else { (IconName::Volume2, "read_aloud") };
@@ -185,38 +426,32 @@ impl Chat {
                     let read = read.selected(state.is_some_and(|(_, heard)| heard)).on_click(move |_, window, cx| {
                         _ = maisbot.update(cx, |this, cx| this.read_aloud(seq, source.clone(), window, cx));
                     });
-                    row.child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_start()
-                            .child(div().flex_1().min_w_0().child(TextView::new(text).selectable(true)))
-                            .child(read),
-                    )
-                    .into_any_element()
+                    let copied = source_to_copy;
+                    let copy = Button::new(("copy", ix)).xsmall().ghost().icon(Icon::new(IconName::Copy));
+                    let copy = copy.tooltip(language.get("copy_text")).on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()));
+                    });
+                    // A draft has neither.
+                    let buttons = (seq > 0).then(|| h_flex().gap_1().child(copy).child(read));
+                    row.child(div().w_full().child(TextView::new(text).selectable(true))).children(buttons).into_any_element()
                 }
                 Item::Tools { steps, open } => {
-                    let maisbot = maisbot.clone();
-                    let tools = if steps.len() == 1 { "tools_one" } else { "tools" };
-                    let label = format!("{} {} {}", if *open { "▾" } else { "▸" }, steps.len(), language.get(tools));
-                    row.child(h_flex().child(Button::new(("tools", ix)).small().ghost().label(label).on_click(
-                        move |_, _, cx| {
-                            _ = maisbot.update(cx, |this, cx| {
-                                if let Some(chat) = &mut this.chat {
-                                    chat.toggle(ix);
-                                }
-                                cx.notify();
-                            });
-                        },
-                    )))
-                    .when(*open, |row| {
-                        row.children(
-                            steps
-                                .iter()
-                                .map(|step| small().pl_4().font_family(cx.theme().mono_font_family.clone()).child(step.clone())),
-                        )
-                    })
-                    .into_any_element()
+                    let several = steps.len() > 1;
+                    let head = several.then(|| {
+                        let maisbot = maisbot.clone();
+                        let icon = Icon::new(if *open { IconName::ChevronDown } else { IconName::ChevronRight });
+                        let failed = steps.iter().filter(|step| step.state == Progress::Failed).count();
+                        let failed = (failed > 0).then(|| format!(" · {failed} {}", language.get("steps_failed")));
+                        let label = format!("{} {}{}", steps.len(), language.get("tools"), failed.unwrap_or_default());
+                        let button = Button::new(("tools", ix)).small().ghost().icon(icon).label(label);
+                        h_flex().child(button.on_click(move |_, _, cx| toggle(&maisbot, ix, None, cx)))
+                    });
+                    let shown = if *open || !several { &steps[..] } else { &[] };
+                    let shown = shown.iter().enumerate().map(|(n, step)| render_step(step, (ix, n), &maisbot, language, cx));
+                    let shown: Vec<_> = shown.collect();
+                    row.children(head)
+                        .child(v_flex().w_full().when(several, |steps| steps.pl_3()).children(shown))
+                        .into_any_element()
                 }
                 Item::Ask { id, tool, detail, answer } => {
                     let button = |name: &'static str, permission: Permission| {

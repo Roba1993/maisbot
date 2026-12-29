@@ -12,6 +12,7 @@ use gpui_kit::component::{
     h_flex,
     input::{InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    spinner::Spinner,
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -412,6 +413,11 @@ impl Maisbot {
                     for record in records {
                         chat.add(record, cx);
                     }
+                }
+            }
+            ServerMessage::Draft { session, number, text } => {
+                if let Some(chat) = self.chat.as_mut().filter(|chat| chat.session == session) {
+                    chat.write(number, &text, cx);
                 }
             }
             ServerMessage::FilesChanged { session } => {
@@ -1309,12 +1315,17 @@ impl Maisbot {
     fn render_chat(&self, cx: &mut Context<Self>) -> Div {
         let Some(chat) = &self.chat else { return div() };
         let busy = self.current().is_some_and(|info| info.working || info.waiting > 0);
+        let works = self.current().is_some_and(|info| info.working) && !chat.is_lively();
+        let works = works.then(|| {
+            let line = h_flex().w_full().max_w(scaled(820.)).mx_auto().px_4().py_1().gap_2();
+            line.child(Spinner::new().small()).child(self.hint(self.language.get("works"), cx))
+        });
         let composer = self.may_edit().then(|| {
             let composer = self.render_composer(busy.then(|| chat.session.clone()), true, cx);
             composer.border_t_1().border_color(cx.theme().border)
         });
         let history = chat.render(self.language, self.may_edit(), self.speech.reading(), self.known_pictures(), cx);
-        v_flex().size_full().min_w_0().child(history).children(composer)
+        v_flex().size_full().min_w_0().child(history).children(works).children(composer)
     }
 }
 
