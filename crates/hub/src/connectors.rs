@@ -33,8 +33,8 @@ use crate::{
     auth::Caller,
     bad_request, check_name,
     db::new_id,
-    own,
-    plugins::{self, Plugin, Plugins},
+    oauth, own,
+    plugins::{self, Plugin},
     runner_link::Link,
 };
 
@@ -222,12 +222,18 @@ pub fn failure(text: &str) -> ToolResult {
     ToolResult { content: json!([{"type": "text", "text": text}]).to_string(), failed: true }
 }
 
+fn refused(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    let signs = ["401", "403", "Unauthorized", "Auth required", "Forbidden", "authorization required"];
+    signs.iter().any(|sign| text.contains(sign))
+}
+
 /// The library describes its insides first; people only need the reason.
 fn reason(error: &anyhow::Error) -> String {
     let text = format!("{error:#}");
     if text.contains("error sending request") {
         "the server is not reachable".into()
-    } else if ["401", "403", "Unauthorized", "Auth required", "Forbidden"].iter().any(|sign| text.contains(sign)) {
+    } else if refused(error) {
         "the server refuses the key".into()
     } else if text.contains('\n') {
         // The report of a compiler.
@@ -237,7 +243,7 @@ fn reason(error: &anyhow::Error) -> String {
     }
 }
 
-async fn connect_http(address: &str, secret: Option<&str>) -> Result<Client> {
+async fn connect_http(hub: &Arc<Hub>, stored: &Stored, address: &str) -> Result<Client> {
     // A redirect could carry the key to somebody else.
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -245,7 +251,11 @@ async fn connect_http(address: &str, secret: Option<&str>) -> Result<Client> {
         .build()?;
     let mut config = StreamableHttpClientTransportConfig::with_uri(address).reinit_on_expired_session(true);
     (config.max_json_response_size, config.max_sse_event_size) = (MESSAGE, MESSAGE);
-    if let Some(secret) = secret {
+    if stored.connector.login {
+        let http = oauth::client(hub, &stored.connector.id, address, http).await?;
+        return Ok(client().serve(StreamableHttpClientTransport::with_client(http, config)).await?);
+    }
+    if let Some(secret) = &stored.secret {
         config = config.custom_headers([header(secret)?].into());
     }
     Ok(client().serve(StreamableHttpClientTransport::with_client(http, config)).await?)
@@ -321,11 +331,11 @@ fn own_tool(tool: own::OwnTool) -> Tool {
     Tool::new(tool.name, tool.description, schema).with_annotations(ToolAnnotations::new().read_only(tool.reads))
 }
 
-async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>, loaded: &Plugins) -> Result<(Arc<Source>, Vec<Tool>)> {
+async fn connect(hub: &Arc<Hub>, stored: &Stored, vm: Option<(&Arc<Link>, &str)>) -> Result<(Arc<Source>, Vec<Tool>)> {
     let secret = stored.secret.as_deref();
     let open = async {
         let client = match (&stored.connector.target, vm) {
-            (ConnectorTarget::Http(address), _) => connect_http(address, secret).await?,
+            (ConnectorTarget::Http(address), _) => connect_http(hub, stored, address).await?,
             (ConnectorTarget::Command(line), Some((link, session))) => connect_command(link, session, line, secret).await?,
             (ConnectorTarget::Hub, _) => {
                 let who = Caller { key: String::new(), user: stored.user.clone(), kind: AccessKind::Mcp, device: None };
@@ -335,7 +345,7 @@ async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>, loaded: &Plugi
                 ));
             }
             (ConnectorTarget::Plugin(_), _) => {
-                let plugin = loaded.load(stored).await?;
+                let plugin = hub.plugins.load(stored).await?;
                 let tools = plugin.manifest.tools.iter().map(|tool| {
                     Tool::new(tool.name.clone(), tool.description.clone(), tool.schema())
                         .with_annotations(ToolAnnotations::new().read_only(tool.reads))
@@ -348,13 +358,17 @@ async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>, loaded: &Plugi
         let tools = client.list_all_tools_with_max_pages(PAGES).await?.items;
         Ok((Arc::new(Source::Mcp(stored.clone(), tokio::sync::Mutex::new(Arc::new(client)))), tools))
     };
-    timeout(CONNECT, open).await.context("no answer in time")?
+    let result = timeout(CONNECT, open).await.context("no answer in time")?;
+    let wants_login =
+        |error: &anyhow::Error| secret.is_none() && matches!(stored.connector.target, ConnectorTarget::Http(_)) && refused(error);
+    result.map_err(|error| if wants_login(&error) { anyhow::anyhow!(oauth::NEEDED) } else { error })
 }
 
 impl Toolbox {
     /// Connects to all servers of the session. One that fails is only missing; the text says why.
-    pub async fn open(connectors: Vec<Stored>, link: &Arc<Link>, session: &str, plugins: &Plugins) -> (Self, Vec<String>) {
-        let results = join_all(connectors.iter().map(|stored| connect(stored, Some((link, session)), plugins))).await;
+    pub async fn open(hub: &Arc<Hub>, link: &Arc<Link>, session: &str) -> Result<(Self, Vec<String>)> {
+        let connectors = hub.db.connectors_for(session)?;
+        let results = join_all(connectors.iter().map(|stored| connect(hub, stored, Some((link, session))))).await;
         let (mut toolbox, mut problems, mut used, mut size) = (Self::default(), Vec::new(), HashSet::new(), 0);
         for (stored, result) in connectors.iter().zip(results) {
             let connector = &stored.connector;
@@ -392,7 +406,7 @@ impl Toolbox {
                     .push(format!("{left_out} tools of {} were left out because they are too many or too large", connector.name));
             }
         }
-        (toolbox, problems)
+        Ok((toolbox, problems))
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
@@ -475,11 +489,16 @@ impl Hub {
     }
 
     /// The connection to a server, made again if the old one is gone.
-    async fn connection(&self, stored: &Stored, client: &tokio::sync::Mutex<Arc<Client>>, session: &str) -> Result<Arc<Client>> {
+    async fn connection(
+        self: &Arc<Self>,
+        stored: &Stored,
+        client: &tokio::sync::Mutex<Arc<Client>>,
+        session: &str,
+    ) -> Result<Arc<Client>> {
         let mut client = client.lock().await;
         if client.is_transport_closed() {
             let link = self.machine_now(session).await?;
-            let (source, _) = connect(stored, Some((&link, session)), &self.plugins).await?;
+            let (source, _) = connect(self, stored, Some((&link, session))).await?;
             if let Some(Source::Mcp(_, new)) = Arc::into_inner(source) {
                 *client = new.into_inner();
             }
@@ -544,6 +563,11 @@ impl Hub {
             "" => None,
             id => Some(self.db.connector(&who.user, id)?.ok_or_else(|| bad_request("this connection no longer exists"))?),
         };
+        let same = old.as_ref().is_some_and(|old| old.connector.target == new.target);
+        // A new key replaces the login, and a login only belongs to one address.
+        new.login = same
+            && secret.as_ref().is_none_or(|text| text.trim().is_empty())
+            && old.as_ref().is_some_and(|old| old.connector.login);
         let secret = match secret {
             Some(text) => Some(text.trim().to_owned()).filter(|text| !text.is_empty()),
             None => match old {
@@ -570,12 +594,13 @@ impl Hub {
         let id = new.id.clone();
         self.db.set_connector(&Stored { connector: new, user: who.user.clone(), secret })?;
         self.state.lock().unwrap().permissions.forget_connector(&id);
+        self.logins.forget(&id);
         Ok(id)
     }
 
-    pub async fn test_connector(&self, who: &Caller, id: &str) -> Result<Vec<ToolInfo>, ApiError> {
+    pub async fn test_connector(self: &Arc<Self>, who: &Caller, id: &str) -> Result<Vec<ToolInfo>, ApiError> {
         let stored = self.db.connector(&who.user, id)?.ok_or_else(|| bad_request("this connection no longer exists"))?;
-        let (_client, tools) = connect(&stored, None, &self.plugins).await.map_err(|error| bad_request(&reason(&error)))?;
+        let (_client, tools) = connect(self, &stored, None).await.map_err(|error| bad_request(&reason(&error)))?;
         let info = |tool: Tool| ToolInfo {
             asks: asks(stored.connector.ask, &tool),
             description: tool.description.map(|text| cut(&text, 200)).unwrap_or_default(),

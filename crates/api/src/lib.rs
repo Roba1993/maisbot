@@ -362,6 +362,9 @@ pub struct Connector {
     pub enabled: bool,
     /// Whether the hub has a secret for it. The secret itself never leaves the hub.
     pub secret: bool,
+    /// Whether the user has logged in at the server in the browser.
+    #[serde(default)]
+    pub login: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,7 +453,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 5;
+pub const API_VERSION: u32 = 6;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -601,6 +604,14 @@ pub enum Call {
     TestConnector {
         id: String,
     },
+    /// Starts a login at an MCP server. The answer is the page that the user has to open.
+    LogInConnector {
+        id: String,
+    },
+    /// Answers when that login has ended.
+    AwaitLogin {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,6 +747,7 @@ pub enum Reply {
     Key(String),
     PluginLog(Vec<LogLine>),
     Connectors(Vec<Connector>),
+    Link(String),
     Tools(Vec<ToolInfo>),
     /// Port of the hub and path that open the preview.
     Preview {

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>robos</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 32rem; margin: 20vh auto; padding: 0 1.5rem; }
+</style>
+<p id="text"></p>
+<p><a id="link" href="/" target="_blank" rel="noopener"></a></p>
+<script>
+  const texts = {
+    en: {
+      wait: "Finishing the login …",
+      done: "Logged in. You can close this page and return to robos.",
+      no: "The login was cancelled. You can close this page.",
+      user: "Log in to robos in this browser, then load this page again.",
+      open: "Open robos",
+      failed: "The login did not work: ",
+    },
+    de: {
+      wait: "Die Anmeldung wird abgeschlossen …",
+      done: "Angemeldet. Du kannst diese Seite schließen und zu robos zurückkehren.",
+      no: "Die Anmeldung wurde abgebrochen. Du kannst diese Seite schließen.",
+      user: "Melde dich in diesem Browser bei robos an und lade diese Seite dann neu.",
+      open: "robos öffnen",
+      failed: "Die Anmeldung hat nicht geklappt: ",
+    },
+  };
+  const language = navigator.languages.map((name) => name.slice(0, 2)).find((name) => texts[name]) ?? "en";
+  const text = texts[language];
+  document.documentElement.lang = language;
+  document.getElementById("link").textContent = text.open;
+  const show = (message) => { document.getElementById("text").textContent = message; };
+  const finish = async () => {
+    const given = new URLSearchParams(location.search);
+    const [state, code] = [given.get("state"), given.get("code")];
+    if (!state || !code) return show(text.no);
+    show(text.wait);
+    const answer = await fetch("/oauth/finish", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ state, code, iss: given.get("iss") }),
+    });
+    if (answer.status === 401) return show(text.user);
+    // The address holds a code that is used up now.
+    history.replaceState(null, "", location.pathname);
+    show(answer.ok ? text.done : text.failed + (await answer.text()));
+  };
+  finish().catch((error) => show(text.failed + error.message));
+</script>
+</html>

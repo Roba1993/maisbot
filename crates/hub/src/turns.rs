@@ -105,7 +105,7 @@ async fn rules(hub: &Hub, turn: &TurnRow) -> Result<Option<String>> {
     Ok(None)
 }
 
-async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
+async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     let record = |entry: Entry| hub.db.append(&turn.session, Some(turn.id), &entry);
     if let Some(reason) = hub.missing_device(&turn.session)? {
         record(Entry::Waiting { reason })?;
@@ -127,7 +127,7 @@ async fn work(hub: &Hub, turn: &TurnRow) -> Result<Entry> {
     }
     let bridge = hub.bridge.subscribe().wait_for(Option::is_some).await?.clone().context("no agents")?;
 
-    let (toolbox, problems) = Toolbox::open(hub.db.connectors_for(&turn.session)?, &link, &turn.session, &hub.plugins).await;
+    let (toolbox, problems) = Toolbox::open(hub, &link, &turn.session).await?;
     for text in problems {
         record(Entry::Note { text })?;
     }

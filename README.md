@@ -162,7 +162,9 @@ see addresses or keys. Before a tool that changes something runs, the agent asks
 change that for each source. Both agents can use all of them:
 
 - **MCP server with an address.** It gets the key as `Authorization: Bearer`, or as another header if you write
-  `Name: value`. Servers that only allow a login in the browser (OAuth) do not work yet.
+  `Name: value`.
+  If the server wants a login instead, save it and choose *Log in in the browser*. This needs a browser that is
+  logged in to robos, and a server where programs can register themselves. For others, such as GitHub, use a key.
 - **MCP server as a command** such as `npx -y some-server`. It runs in the VM of the session, never on the
   server. It gets the key as an environment variable, written as `NAME=value`. Programs in the VM can read it, but the
   process list of the device does not show it.

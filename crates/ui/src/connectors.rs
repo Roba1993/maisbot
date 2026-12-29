@@ -34,6 +34,8 @@ struct Edit {
     /// What the server answered when it was tried.
     tools: Option<Vec<ToolInfo>>,
     busy: bool,
+    /// The page of a login that has started.
+    link: Option<String>,
     /// Deleting needs a second click.
     confirm: bool,
 }
@@ -45,6 +47,8 @@ pub enum Wanted {
     Deleted,
     Tools(String),
     Log(String),
+    Link(String),
+    Login(String),
 }
 
 impl Robos {
@@ -73,8 +77,18 @@ impl Robos {
         let (name, target, secret) = (input(&connector.name), input(target), input(""));
         secret.update(cx, |state, cx| state.set_masked(true, window, cx));
         self.error = None;
-        self.connectors.edit =
-            Some(Edit { name, target, secret, source, log: Vec::new(), connector, tools: None, busy: false, confirm: false });
+        self.connectors.edit = Some(Edit {
+            name,
+            target,
+            secret,
+            source,
+            log: Vec::new(),
+            connector,
+            tools: None,
+            busy: false,
+            link: None,
+            confirm: false,
+        });
         self.load_log();
         cx.notify();
     }
@@ -111,11 +125,24 @@ impl Robos {
             ),
         };
         let secret = Some(read(&edit.secret)).filter(|secret| !secret.is_empty());
-        (edit.busy, edit.tools) = (true, None);
+        (edit.busy, edit.tools, edit.link) = (true, None, None);
         let connector = edit.connector.clone();
         self.error = None;
         self.call(Call::SaveConnector { connector, secret }, Pending::Connectors(Wanted::Saved));
         cx.notify();
+    }
+
+    /// Opens the login page of the server. The browser may refuse the first time, because the address takes a moment.
+    fn log_in_connector(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = &mut self.connectors.edit else { return };
+        cx.notify();
+        if let Some(link) = &edit.link {
+            return cx.open_url(link);
+        }
+        (edit.busy, edit.tools) = (true, None);
+        let id = edit.connector.id.clone();
+        self.error = None;
+        self.call(Call::LogInConnector { id: id.clone() }, Pending::Connectors(Wanted::Link(id)));
     }
 
     fn delete_connector(&mut self, cx: &mut Context<Self>) {
@@ -157,6 +184,27 @@ impl Robos {
                     (edit.busy, edit.tools) = (false, Some(tools));
                 }
                 self.load_log();
+            }
+            (Wanted::Link(id), Ok(Reply::Link(link))) => {
+                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
+                    cx.open_url(&link);
+                    (edit.busy, edit.link) = (false, Some(link));
+                    self.call(Call::AwaitLogin { id: id.clone() }, Pending::Connectors(Wanted::Login(id)));
+                }
+            }
+            (Wanted::Login(id), result) => {
+                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id && edit.link.is_some()) {
+                    edit.link = None;
+                    match result {
+                        Ok(_) => {
+                            (edit.connector.login, edit.connector.secret, edit.busy) = (true, false, true);
+                            self.error = None;
+                            self.call(Call::TestConnector { id: id.clone() }, Pending::Connectors(Wanted::Tools(id)));
+                        }
+                        Err(error) => self.error = Some(self.language.get(&error)),
+                    }
+                }
+                self.load_connectors();
             }
             (Wanted::Log(id), Ok(Reply::PluginLog(lines))) => {
                 if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
@@ -220,6 +268,7 @@ impl Robos {
                 ask: AskWhen::Changes,
                 enabled: true,
                 secret: false,
+                login: false,
             };
             let button = Button::new(id).small().label(text(id));
             button.on_click(cx.listener(move |this, _, window, cx| this.edit_connector(new.clone(), window, cx)))
@@ -276,6 +325,23 @@ impl Robos {
                 .child(self.hint(text("source_hint"), cx))
         }));
         fields.extend(hint.map(|hint| field(&edit.secret, "key", Some(hint))));
+        if matches!(connector.target, ConnectorTarget::Http(_)) && !connector.id.is_empty() {
+            let (label, hint) = match (&edit.link, connector.login) {
+                (Some(_), _) => ("open_login", "login_waiting"),
+                (None, true) => ("login_again", "login_kept"),
+                (None, false) => ("login_browser", "login_hint"),
+            };
+            let button = Button::new("connector-login").small().disabled(edit.busy).label(text(label));
+            let button = button.on_click(cx.listener(|this, _, _, cx| this.log_in_connector(cx)));
+            fields.push(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(text("login_name"))
+                    .child(h_flex().child(button))
+                    .child(self.hint(text(hint), cx)),
+            );
+        }
         let choice = |id: (&'static str, usize), on: bool, label: SharedString| Button::new(id).small().selected(on).label(label);
         let mut scopes = vec![
             choice(("scope", 0), connector.project.is_none(), text("all_projects"))

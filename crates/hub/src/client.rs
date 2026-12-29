@@ -105,6 +105,8 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::Apply { .. }
                                 | Call::Undo { .. }
                                 | Call::TestConnector { .. }
+                                | Call::LogInConnector { .. }
+                                | Call::AwaitLogin { .. }
                                 | Call::DeleteSession { .. }
                                 | Call::DeleteProject { .. }
                         ) =>
@@ -285,6 +287,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             if hub.db.delete_connector(&who.user, &id)? {
                 hub.state.lock().unwrap().permissions.forget_connector(&id);
                 hub.plugins.forget(&id);
+                hub.logins.forget(&id);
             }
             Reply::Nothing
         }
@@ -293,6 +296,11 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             Reply::PluginLog(hub.plugins.lines(&id))
         }
         Call::TestConnector { id } => Reply::Tools(hub.test_connector(who, &id).await?),
+        Call::LogInConnector { id } => Reply::Link(hub.start_login(who, &id).await?),
+        Call::AwaitLogin { id } => {
+            hub.wait_for_login(who, &id).await?;
+            Reply::Nothing
+        }
         _ => return Err(bad_request("this needs an open connection")),
     })
 }

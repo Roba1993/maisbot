@@ -201,8 +201,11 @@ CREATE TABLE plugin_values (
 /// The hosts that VMs may reach if it is not the whole internet, one per line.
 const HOSTS: &str = "ALTER TABLE projects ADD COLUMN hosts TEXT;";
 
+/// What a login at an MCP server gave.
+const LOGINS: &str = "ALTER TABLE connectors ADD COLUMN login TEXT;";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 4] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS];
+const UPDATES: [&str; 5] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS];
 
 pub struct Db {
     connection: Mutex<Connection>,
@@ -860,14 +863,17 @@ impl Db {
 
     fn read_connectors(&self, filter: &str, values: &[&dyn ToSql]) -> Result<Vec<Stored>> {
         self.read(|connection| {
-            let sql = format!("SELECT id, project, info, secret, user FROM connectors {filter} ORDER BY info ->> 'name', id");
+            let sql = format!(
+                "SELECT id, project, info, secret, user, login IS NOT NULL FROM connectors {filter} ORDER BY info ->> 'name', id"
+            );
             let mut statement = connection.prepare(&sql)?;
             let mut rows = statement.query(values)?;
             let mut found = Vec::new();
             while let Some(row) = rows.next()? {
                 let secret: Option<String> = row.get(3)?;
                 let info: Connector = serde_json::from_str(&row.get::<_, String>(2)?)?;
-                let connector = Connector { id: row.get(0)?, project: row.get(1)?, secret: secret.is_some(), ..info };
+                let (id, project, login) = (row.get(0)?, row.get(1)?, row.get(5)?);
+                let connector = Connector { id, project, secret: secret.is_some(), login, ..info };
                 found.push(Stored { connector, user: row.get(4)?, secret });
             }
             Ok(found)
@@ -891,15 +897,32 @@ impl Db {
         self.read_connectors(filter, &[&session])
     }
 
+    /// Without `login`, an earlier login ends.
     pub fn set_connector(&self, new: &Stored) -> Result<()> {
         let info = serde_json::to_string(&new.connector)?;
         self.write(|tx| {
             tx.execute(
-                "INSERT INTO connectors VALUES (?1, ?2, ?3, ?4, ?5)
-                    ON CONFLICT (id) DO UPDATE SET project = ?3, info = ?4, secret = ?5",
-                params![new.connector.id, new.user, new.connector.project, info, new.secret],
+                "INSERT INTO connectors (id, user, project, info, secret) VALUES (?1, ?2, ?3, ?4, ?5)
+                    ON CONFLICT (id) DO UPDATE SET project = ?3, info = ?4, secret = ?5, login = iif(?6, login, NULL)",
+                params![new.connector.id, new.user, new.connector.project, info, new.secret, new.connector.login],
             )?;
             Ok(())
+        })
+    }
+
+    pub fn login(&self, connector: &str, address: &str) -> Result<Option<String>> {
+        self.read(|connection| {
+            let sql = "SELECT login FROM connectors WHERE id = ?1 AND info -> 'target' ->> 'http' = ?2";
+            Ok(connection.query_row(sql, [connector, address], |row| row.get(0)).optional()?.flatten())
+        })
+    }
+
+    /// Replaces the login, and with it the key. Tells whether the connector still has this address.
+    pub fn set_login(&self, connector: &str, address: &str, login: Option<&str>) -> Result<bool> {
+        self.write(|tx| {
+            let sql = "UPDATE connectors SET login = ?3, secret = iif(?3 IS NULL, secret, NULL)
+                WHERE id = ?1 AND info -> 'target' ->> 'http' = ?2";
+            Ok(tx.execute(sql, params![connector, address, login])? == 1)
         })
     }
 

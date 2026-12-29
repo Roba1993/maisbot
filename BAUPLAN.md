@@ -275,7 +275,8 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Vor Werkzeugen, die etwas ändern, fragt die KI im Chat: erlauben, für diese Session erlauben, ablehnen. Ob ein Werkzeug nur liest, sagt sein Server selbst. Wer dem nicht traut, stellt „Immer fragen“ ein.
 - Plugins sind ExS-Skripte in einer WebAssembly-Umgebung, mit Grenzen für Zeit, Speicher und erreichbare Adressen. Sie bieten Werkzeuge an, reagieren auf das Ende einer Aufgabe oder laufen regelmäßig.
 - robos ist selbst ein MCP-Server, für die eigenen KIs und mit einem eigenen Schlüssel für andere Programme.
-- Offen: Anmeldung an MCP-Servern über den Browser (OAuth), Plugins mit eigener Oberfläche, eine Sammlung fertiger Plugins.
+- Verlangt ein MCP-Server eine Anmeldung statt eines Schlüssels, läuft sie im Browser des Nutzers (OAuth mit PKCE). Der Hub behält und erneuert den Zugang. Er gilt nur für die Adresse, für die er geholt wurde.
+- Offen: Anmeldung bei MCP-Servern, die eine vorher angelegte Kennung verlangen, Plugins mit eigener Oberfläche, eine Sammlung fertiger Plugins.
 
 ## 14. Sprache
 

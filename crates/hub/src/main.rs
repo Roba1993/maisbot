@@ -9,6 +9,7 @@ mod files;
 mod folder;
 mod live;
 mod load;
+mod oauth;
 mod own;
 mod plugins;
 mod preview;
@@ -91,6 +92,7 @@ struct Hub {
     state: Mutex<HubState>,
     plugins: plugins::Plugins,
     models: Arc<voice::Models>,
+    logins: oauth::Logins,
 }
 
 #[derive(Default)]
@@ -120,6 +122,7 @@ struct Grant {
     alive: watch::Sender<()>,
 }
 
+#[derive(Debug)]
 struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -171,6 +174,7 @@ impl Hub {
             state: Default::default(),
             plugins: Default::default(),
             models: Arc::new(models),
+            logins: Default::default(),
         }))
     }
 
@@ -756,6 +760,7 @@ fn app(hub: Arc<Hub>) -> Router {
         .route("/runner", get(runner_socket))
         .route("/client", get(client_socket))
         .merge(auth::routes())
+        .merge(oauth::routes())
         .with_state(hub)
 }
 

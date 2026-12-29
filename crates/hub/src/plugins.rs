@@ -552,6 +552,7 @@ fn on_time() -> Any | Error { ret robos::log("time"); }
             ask: AskWhen::Never,
             enabled: true,
             secret: true,
+            login: false,
         };
         Stored { connector, user: user.into(), secret: Some("k".into()) }
     }
