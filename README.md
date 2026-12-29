@@ -156,8 +156,11 @@ change that for each source. Both agents can use all of them:
 - **MCP server with an address.** It gets the key as `Authorization: Bearer`, or as another header if you write
   `Name: value`. Servers that only allow a login in the browser (OAuth) do not work yet.
 - **MCP server as a command** such as `npx -y some-server`. It runs in the VM of the session, never on the
-  server. It gets the key as an environment variable, written as `NAME=value`. Programs in the VM can read it.
-- **robos itself.** The agent creates projects and sessions, gives tasks to other agents and reads their answers.
+  server. It gets the key as an environment variable, written as `NAME=value`. Programs in the VM can read it, but the
+  process list of the device does not show it.
+- **robos itself.** The agent creates projects and sessions, gives tasks to other agents and reads their answers. For
+  sessions of other projects it also asks before it reads. If you offer this only in one project, it reaches nothing
+  outside of it.
 - **Plugins**, see below.
 
 ### Plugins
@@ -190,6 +193,9 @@ fn weather(input: Object) -> Any | Error {
 | `robos::run(command)` | Runs a command in the VM of the session; not in `on_time` |
 | `robos::call(tool, input)` | The hub's own tools, for example `create_session`; at most 30 changes per hour |
 | `robos::log(value)` | Writes to the log of the plugin, which the interface shows |
+
+`hosts` may also name computers in the network of the server, for example `ntfy.lan:8080`, so only add plugins that you
+trust. `main` has 10 seconds, everything else 5 minutes.
 
 Examples are in [plugins](plugins): a message when a task ends, and a session for every new GitHub issue.
 

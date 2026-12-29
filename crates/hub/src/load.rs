@@ -11,6 +11,8 @@ use crate::{Hub, auth::Caller};
 
 /// More VMs than this are no honest report.
 const MAX_VMS: usize = 200;
+/// Runners report every 5 seconds. What comes much faster is ignored.
+const PAUSE: i64 = 2000;
 
 #[derive(Default)]
 struct History {
@@ -34,12 +36,17 @@ impl History {
 /// The measurements of one connected device.
 #[derive(Default)]
 pub struct Loads {
+    last: i64,
     device: Option<History>,
     vms: HashMap<String, History>,
 }
 
 impl Loads {
     pub fn add(&mut self, device: Load, mut vms: Vec<(String, Load)>, at: i64) {
+        if at < self.last + PAUSE {
+            return;
+        }
+        self.last = at;
         self.device.get_or_insert_default().add(device, at);
         vms.truncate(MAX_VMS);
         // A VM that stopped is no longer shown.
@@ -86,12 +93,13 @@ mod tests {
     fn old_points_and_stopped_vms_go_away() {
         let load = |memory| Load { cpu: 7, memory, memory_total: 200, ..Default::default() };
         let mut loads = Loads::default();
-        loads.add(load(50), vec![("a".into(), load(1)), ("b".into(), load(100))], 1000);
-        loads.add(load(60), vec![("b".into(), load(120))], 6000);
+        loads.add(load(50), vec![("a".into(), load(1)), ("b".into(), load(100))], 5000);
+        loads.add(load(50), Vec::new(), 5001);
+        loads.add(load(60), vec![("b".into(), load(120))], 10_000);
         assert_eq!(loads.vms.len(), 1);
         let memory = |after| loads.vms["b"].since(after).points.iter().map(|point| point.memory).collect::<Vec<_>>();
-        assert_eq!((memory(0), memory(1000)), (vec![50, 60], vec![60]));
-        loads.add(load(70), Vec::new(), 1000 + LOAD_SPAN);
+        assert_eq!((memory(0), memory(5000)), (vec![50, 60], vec![60]));
+        loads.add(load(70), Vec::new(), 5000 + LOAD_SPAN);
         assert_eq!(loads.device.unwrap().points.len(), 2);
     }
 }

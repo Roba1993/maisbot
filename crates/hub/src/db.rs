@@ -218,6 +218,19 @@ pub struct TurnRow {
     pub prompt: String,
 }
 
+/// Ends all turns that match and returns them.
+fn end_turns(tx: &rusqlite::Connection, filter: &str, values: &[&dyn rusqlite::ToSql]) -> Result<Vec<TurnRow>> {
+    let sql = format!("UPDATE turns SET state = 'ended' WHERE {filter} RETURNING id, session, agent, model, prompt");
+    let mut statement = tx.prepare(&sql)?;
+    let rows =
+        statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get(3)?, row.get(4)?)))?;
+    rows.map(|row| {
+        let (id, session, name, model, prompt) = row?;
+        Ok(TurnRow { id, session, agent: agent(&name)?, model, prompt })
+    })
+    .collect()
+}
+
 /// A stored state of the files. `commit` holds all files, `head` is the agent's own last commit.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -419,29 +432,26 @@ impl Db {
     }
 
     /// Ends all turns of the session that have not started.
-    pub fn stop_waiting(&self, session: &str) -> Result<usize> {
+    pub fn stop_waiting(&self, session: &str) -> Result<Vec<TurnRow>> {
         self.write(|tx| {
-            let mut statement =
-                tx.prepare("UPDATE turns SET state = 'ended' WHERE session = ?1 AND state = 'queued' RETURNING id")?;
-            let turns: Vec<i64> = statement.query_map([session], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            let turns = end_turns(tx, "session = ?1 AND state = 'queued'", &[&session])?;
             for turn in &turns {
-                append(tx, session, Some(*turn), &Entry::Stopped)?;
+                append(tx, session, Some(turn.id), &Entry::Stopped)?;
             }
-            Ok(turns.len())
+            Ok(turns)
         })
     }
 
     /// After a start of the hub: ends turns that were cut off and names the sessions with waiting ones.
-    pub fn recover(&self) -> Result<Vec<String>> {
+    pub fn recover(&self) -> Result<(Vec<TurnRow>, Vec<String>)> {
         self.write(|tx| {
-            let mut statement = tx.prepare("UPDATE turns SET state = 'ended' WHERE state = 'running' RETURNING id, session")?;
-            let cut: Vec<(i64, String)> =
-                statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
-            for (turn, session) in cut {
-                append(tx, &session, Some(turn), &Entry::Interrupted)?;
+            let cut = end_turns(tx, "state = 'running'", &[])?;
+            for turn in &cut {
+                append(tx, &turn.session, Some(turn.id), &Entry::Interrupted)?;
             }
             let mut statement = tx.prepare("SELECT DISTINCT session FROM turns WHERE state = 'queued'")?;
-            Ok(statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?)
+            let waiting = statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            Ok((cut, waiting))
         })
     }
 
@@ -1192,7 +1202,8 @@ mod tests {
             ids
         };
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.recover().unwrap(), ["a"]);
+        let (cut, waiting) = db.recover().unwrap();
+        assert_eq!((cut.len(), waiting), (1, vec!["a".to_owned()]));
         let entries: Vec<_> = db.events("a", seq, 10).unwrap().into_iter().map(|r| r.entry).collect();
         assert_eq!(entries, [answer, Entry::User { agent: Agent::Claude, text: "two".into() }, Entry::Interrupted]);
         assert_eq!(db.start_next("a").unwrap().unwrap().prompt, "two");
@@ -1208,7 +1219,7 @@ mod tests {
         db.queue_turn("a", Agent::Claude, None, "one").unwrap();
         db.start_next("a").unwrap();
         db.queue_turn("a", Agent::Claude, None, "two").unwrap();
-        assert_eq!(db.stop_waiting("a").unwrap(), 1);
+        assert_eq!(db.stop_waiting("a").unwrap().len(), 1);
         let info = &db.sessions(&user).unwrap()[0];
         assert_eq!((info.waiting, info.working, info.turns), (0, true, 2));
     }

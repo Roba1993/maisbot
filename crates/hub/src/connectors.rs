@@ -13,7 +13,9 @@ use rmcp::{
     RoleClient, ServiceExt,
     model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, Tool, ToolAnnotations},
     service::RunningService,
-    transport::{StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig},
+    transport::{
+        StreamableHttpClientTransport, async_rw::AsyncRwTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+    },
 };
 use robos_protocol::{
     AccessKind, AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, Permission, ToolInfo, ToolResult,
@@ -46,6 +48,11 @@ const NAME: usize = 48;
 const TOOLS: usize = 200;
 const DESCRIPTION: usize = 8_000;
 const SCHEMA: usize = 64 * 1024;
+/// All tools of a turn together; the bridge gets them in one message.
+const SPECS: usize = 2 * 1024 * 1024;
+/// One message of a server.
+const MESSAGE: usize = 8 * 1024 * 1024;
+const PAGES: usize = 10;
 const RESULT: usize = 100_000;
 const PICTURES: usize = 2 * 1024 * 1024;
 const DETAIL: usize = 10_000;
@@ -59,9 +66,10 @@ pub struct Stored {
 }
 
 enum Source {
-    Mcp(Client),
-    /// The hub itself, in the name of the connector's owner.
-    Hub(Caller),
+    /// The connection is made again when the device was away for a moment.
+    Mcp(Stored, tokio::sync::Mutex<Arc<Client>>),
+    /// The hub itself, in the name of the connector's owner, but only in this project if there is one.
+    Hub(Caller, Option<String>),
     Plugin(Stored, Arc<Plugin>),
 }
 
@@ -71,7 +79,11 @@ struct Offer {
     spec: ToolSpec,
     /// What the server itself calls the tool.
     name: String,
+    ask: AskWhen,
     asks: bool,
+    /// Id and owner of the connector.
+    connector: String,
+    owner: String,
     source: Arc<Source>,
 }
 
@@ -84,6 +96,8 @@ pub struct Toolbox {
 /// A question that waits for the user.
 pub struct Question {
     pub session: String,
+    owner: String,
+    connector: String,
     tool: String,
     answer: oneshot::Sender<bool>,
 }
@@ -92,12 +106,18 @@ pub struct Question {
 #[derive(Default)]
 pub struct Permissions {
     pub open: HashMap<String, Question>,
-    allowed: HashSet<(String, String)>,
+    /// Session, connector and the server's own name of the tool.
+    allowed: HashSet<(String, String, String)>,
 }
 
 impl Permissions {
     pub fn forget(&mut self, session: &str) {
-        self.allowed.retain(|(known, _)| known != session);
+        self.allowed.retain(|(known, ..)| known != session);
+    }
+
+    /// A connector that changed has to be allowed again.
+    pub fn forget_connector(&mut self, connector: &str) {
+        self.allowed.retain(|(_, known, _)| known != connector);
     }
 }
 
@@ -116,7 +136,7 @@ fn header(secret: &str) -> Result<(HeaderName, HeaderValue)> {
 fn variable(secret: &str) -> Result<(&str, &str)> {
     let (name, value) = secret.split_once('=').context("write the key as NAME=value")?;
     let fine = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !fine || name.starts_with(|c: char| c.is_ascii_digit()) {
+    if !fine || value.contains('\n') || name.starts_with(|c: char| c.is_ascii_digit()) {
         bail!("write the key as NAME=value");
     }
     Ok((name, value))
@@ -222,6 +242,7 @@ async fn connect_http(address: &str, secret: Option<&str>) -> Result<Client> {
         .connect_timeout(Duration::from_secs(10))
         .build()?;
     let mut config = StreamableHttpClientTransportConfig::with_uri(address).reinit_on_expired_session(true);
+    (config.max_json_response_size, config.max_sse_event_size) = (MESSAGE, MESSAGE);
     if let Some(secret) = secret {
         config = config.custom_headers([header(secret)?].into());
     }
@@ -234,12 +255,21 @@ fn client() -> ClientConfig {
 
 /// Starts the server in the VM. The command ends with the connection.
 async fn connect_command(link: &Arc<Link>, session: &str, line: &str, secret: Option<&str>) -> Result<Client> {
-    let (name, value) = secret.map(variable).transpose()?.unwrap_or(("ROBOS", "1"));
-    let script = r#"export "$2=$3"; exec bash -c "$1""#;
-    let mut exec = link.open(session, ExecSpec::sh(script, [line, name, value])).await?;
+    // The key comes as the first line of the input, because everybody on the device can see arguments.
+    let (spec, first) = match secret.map(variable).transpose()? {
+        Some((name, value)) => {
+            let script = r#"IFS= read -r key; export "$2=$key"; unset key; exec bash -c "$1""#;
+            (ExecSpec::sh(script, [line, name]), Some(format!("{value}\n")))
+        }
+        None => (ExecSpec::sh(r#"exec bash -c "$1""#, [line]), None),
+    };
+    let mut exec = link.open(session, spec).await?;
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
     let (reader, mut writer): (_, tokio::io::WriteHalf<DuplexStream>) = tokio::io::split(theirs);
     let input = exec.input();
+    if let Some(first) = first {
+        input.send(ExecInput::Data(serde_bytes::ByteBuf::from(first))).await?;
+    }
     let last_words = Arc::new(std::sync::Mutex::new(String::new()));
     tokio::spawn({
         let words = last_words.clone();
@@ -277,7 +307,8 @@ async fn connect_command(link: &Arc<Link>, session: &str, line: &str, secret: Op
             tokio::select! { () = feed => {}, () = read => {} }
         }
     });
-    client().serve(ours).await.map_err(|error| {
+    let (from, to) = tokio::io::split(ours);
+    client().serve(AsyncRwTransport::new(from, to).with_max_line_length(MESSAGE)).await.map_err(|error| {
         let words = last_words.lock().unwrap();
         if words.is_empty() { error.into() } else { anyhow::anyhow!("{words}") }
     })
@@ -296,7 +327,10 @@ async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>, loaded: &Plugi
             (ConnectorTarget::Command(line), Some((link, session))) => connect_command(link, session, line, secret).await?,
             (ConnectorTarget::Hub, _) => {
                 let who = Caller { key: String::new(), user: stored.user.clone(), kind: AccessKind::Mcp, device: None };
-                return Ok((Arc::new(Source::Hub(who)), own::tools().into_iter().map(own_tool).collect()));
+                return Ok((
+                    Arc::new(Source::Hub(who, stored.connector.project.clone())),
+                    own::tools().into_iter().map(own_tool).collect(),
+                ));
             }
             (ConnectorTarget::Plugin(_), _) => {
                 let plugin = loaded.load(stored).await?;
@@ -309,8 +343,8 @@ async fn connect(stored: &Stored, vm: Option<(&Arc<Link>, &str)>, loaded: &Plugi
             }
             (ConnectorTarget::Command(_), None) => bail!("this server starts in the VM of a session; send a message there"),
         };
-        let tools = client.list_all_tools().await?;
-        Ok((Arc::new(Source::Mcp(client)), tools))
+        let tools = client.list_all_tools_with_max_pages(PAGES).await?.items;
+        Ok((Arc::new(Source::Mcp(stored.clone(), tokio::sync::Mutex::new(Arc::new(client)))), tools))
     };
     timeout(CONNECT, open).await.context("no answer in time")?
 }
@@ -319,7 +353,7 @@ impl Toolbox {
     /// Connects to all servers of the session. One that fails is only missing; the text says why.
     pub async fn open(connectors: Vec<Stored>, link: &Arc<Link>, session: &str, plugins: &Plugins) -> (Self, Vec<String>) {
         let results = join_all(connectors.iter().map(|stored| connect(stored, Some((link, session)), plugins))).await;
-        let (mut toolbox, mut problems, mut used) = (Self::default(), Vec::new(), HashSet::new());
+        let (mut toolbox, mut problems, mut used, mut size) = (Self::default(), Vec::new(), HashSet::new(), 0);
         for (stored, result) in connectors.iter().zip(results) {
             let connector = &stored.connector;
             let (source, tools) = match result {
@@ -329,21 +363,31 @@ impl Toolbox {
                     continue;
                 }
             };
+            let mut left_out = 0;
             for tool in tools {
                 let schema = Value::Object((*tool.input_schema).clone()).to_string();
-                if toolbox.offers.len() == TOOLS || schema.len() > SCHEMA {
-                    problems.push(format!("some tools of {} were left out because there are too many", connector.name));
-                    break;
+                let description = cut(tool.description.as_deref().unwrap_or_default(), DESCRIPTION);
+                let more = schema.len() + description.len();
+                if toolbox.offers.len() == TOOLS || schema.len() > SCHEMA || size + more > SPECS {
+                    left_out += 1;
+                    continue;
                 }
+                size += more;
                 let name = tool_name(&connector.name, &tool.name, &used);
                 used.insert(name.clone());
-                let description = cut(tool.description.as_deref().unwrap_or_default(), DESCRIPTION);
                 toolbox.offers.push(Offer {
+                    ask: connector.ask,
                     asks: asks(connector.ask, &tool),
+                    connector: connector.id.clone(),
+                    owner: stored.user.clone(),
                     spec: ToolSpec { name, description, schema },
                     name: tool.name.into_owned(),
                     source: source.clone(),
                 });
+            }
+            if left_out > 0 {
+                problems
+                    .push(format!("{left_out} tools of {} were left out because they are too many or too large", connector.name));
             }
         }
         (toolbox, problems)
@@ -390,21 +434,24 @@ impl Hub {
             return failure("the arguments must be an object");
         };
         let work = async {
-            if offer.asks {
-                match self.ask(session, turn, name, &arguments).await {
+            if offer.asks || self.reads_elsewhere(offer, session, &arguments) {
+                match self.ask(session, turn, offer, &arguments).await {
                     Ok(true) => {}
                     Ok(false) => return failure("the user did not allow this call"),
                     Err(error) => return failure(&format!("{error:#}")),
                 }
             }
             let client = match &*offer.source {
-                Source::Mcp(client) => client,
+                Source::Mcp(stored, client) => match self.connection(stored, client, session).await {
+                    Ok(client) => client,
+                    Err(error) => return failure(&reason(&error)),
+                },
                 Source::Plugin(stored, plugin) => {
                     return plugins::call_tool(self, stored, plugin, session, &offer.name, Value::Object(arguments)).await;
                 }
-                Source::Hub(who) => {
+                Source::Hub(who, project) => {
                     let arguments = Value::Object(arguments);
-                    return match own::call(self, who, Some(session), &offer.name, &arguments).await {
+                    return match own::call(self, who, Some(session), project.as_deref(), &offer.name, &arguments).await {
                         Ok(text) => ToolResult { content: json!([{"type": "text", "text": text}]).to_string(), failed: false },
                         Err(error) => failure(&format!("{error:#}")),
                     };
@@ -425,34 +472,62 @@ impl Hub {
         tokio::select! { result = work => result, _ = over.changed() => failure("this turn is over") }
     }
 
-    async fn ask(&self, session: &str, turn: i64, tool: &str, arguments: &serde_json::Map<String, Value>) -> Result<bool> {
+    /// The connection to a server, made again if the old one is gone.
+    async fn connection(&self, stored: &Stored, client: &tokio::sync::Mutex<Arc<Client>>, session: &str) -> Result<Arc<Client>> {
+        let mut client = client.lock().await;
+        if client.is_transport_closed() {
+            let link = self.machine_now(session).await?;
+            let (source, _) = connect(stored, Some((&link, session)), &self.plugins).await?;
+            if let Some(Source::Mcp(_, new)) = Arc::into_inner(source) {
+                *client = new.into_inner();
+            }
+        }
+        Ok(client.clone())
+    }
+
+    /// Whether the hub's own tool would read a session of another project, which the user should know.
+    fn reads_elsewhere(&self, offer: &Offer, session: &str, arguments: &serde_json::Map<String, Value>) -> bool {
+        let Source::Hub(..) = &*offer.source else { return false };
+        let Some(other) = arguments.get("session").and_then(Value::as_str) else { return false };
+        let project = |session: &str| self.db.project_of(session).ok();
+        offer.ask == AskWhen::Changes && project(other).is_some_and(|other| Some(other) != project(session))
+    }
+
+    async fn ask(&self, session: &str, turn: i64, offer: &Offer, arguments: &serde_json::Map<String, Value>) -> Result<bool> {
+        let tool = &offer.spec.name;
+        let allowed = (session.to_owned(), offer.connector.clone(), offer.name.clone());
         let id = new_id();
         let (answer, answered) = oneshot::channel();
         {
             let mut state = self.state.lock().unwrap();
-            if state.permissions.allowed.contains(&(session.into(), tool.into())) {
+            if state.permissions.allowed.contains(&allowed) {
                 return Ok(true);
             }
-            let question = Question { session: session.into(), tool: tool.into(), answer };
+            let question =
+                Question { session: session.into(), owner: offer.owner.clone(), connector: allowed.1, tool: allowed.2, answer };
             state.permissions.open.insert(id.clone(), question);
         }
         let asked = Asked(self, id.clone());
         let detail = cut(&serde_json::to_string_pretty(arguments)?, DETAIL);
-        self.db.append(session, Some(turn), &Entry::Ask { id: id.clone(), tool: tool.into(), detail })?;
+        self.db.append(session, Some(turn), &Entry::Ask { id: id.clone(), tool: tool.clone(), detail })?;
         let allowed = matches!(timeout(ANSWER, answered).await, Ok(Ok(true)));
         drop(asked);
         self.db.append(session, Some(turn), &Entry::Answered { id, allowed })?;
         Ok(allowed)
     }
 
-    pub fn permit(&self, session: &str, id: &str, permission: Permission) -> Result<(), ApiError> {
+    /// Only the owner of the connector answers, because the tool works in this name.
+    pub fn permit(&self, who: &Caller, session: &str, id: &str, permission: Permission) -> Result<(), ApiError> {
         let mut state = self.state.lock().unwrap();
-        let known = state.permissions.open.get(id).is_some_and(|question| question.session == session);
-        let Some(question) = state.permissions.open.remove(id).filter(|_| known) else {
+        let known = state.permissions.open.get(id).is_some_and(|q| q.session == session && q.owner == who.user);
+        if !known {
+            return Err(bad_request("this question is no longer open"));
+        }
+        let Some(question) = state.permissions.open.remove(id) else {
             return Err(bad_request("this question is no longer open"));
         };
         if permission == Permission::Session {
-            state.permissions.allowed.insert((session.into(), question.tool));
+            state.permissions.allowed.insert((session.into(), question.connector, question.tool));
         }
         question.answer.send(permission != Permission::No).ok();
         Ok(())
@@ -492,6 +567,7 @@ impl Hub {
         }
         let id = new.id.clone();
         self.db.set_connector(&Stored { connector: new, user: who.user.clone(), secret })?;
+        self.state.lock().unwrap().permissions.forget_connector(&id);
         Ok(id)
     }
 

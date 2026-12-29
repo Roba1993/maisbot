@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use robos_protocol::{
-    API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, LOGIN_NEEDED, Login, Overview, Reply,
-    Role, ServerMessage, TurnStarted,
+    API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, Entry, LOGIN_NEEDED, Login, Overview,
+    Reply, Role, ServerMessage, TurnStarted,
 };
 use serde::Serialize;
 use tokio::{
@@ -15,7 +15,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{ApiError, Hub, PING, auth::Caller, bad_request, check_model, check_name, live, preview, turns};
+use crate::{ApiError, Hub, PING, auth::Caller, bad_request, check_model, check_name, live, plugins, preview, turns};
 
 /// Changes that come close together are sent as one.
 const GATHER: Duration = Duration::from_millis(100);
@@ -190,7 +190,9 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         }
         Call::Stop { session } => {
             hub.may_session(who, &session, Role::Editor)?;
-            hub.db.stop_waiting(&session)?;
+            for turn in hub.db.stop_waiting(&session)? {
+                plugins::task_ended(hub, &turn, &Entry::Stopped);
+            }
             turns::stop(hub, &session);
             Reply::Nothing
         }
@@ -270,13 +272,14 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::NewRecovery => Reply::Recovery(hub.new_recovery(who)?),
         Call::Permit { session, id, permission } => {
             hub.may_session(who, &session, Role::Editor)?;
-            hub.permit(&session, &id, permission)?;
+            hub.permit(who, &session, &id, permission)?;
             Reply::Nothing
         }
         Call::Connectors => Reply::Connectors(hub.db.connectors(&who.user)?),
         Call::SaveConnector { connector, secret } => Reply::Created(hub.save_connector(who, connector, secret)?),
         Call::DeleteConnector { id } => {
             if hub.db.delete_connector(&who.user, &id)? {
+                hub.state.lock().unwrap().permissions.forget_connector(&id);
                 hub.plugins.forget(&id);
             }
             Reply::Nothing

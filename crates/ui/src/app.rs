@@ -577,6 +577,13 @@ impl Robos {
         self.overview.sessions.iter().find(|info| info.id == *session)
     }
 
+    /// Whether the field for messages is on the screen.
+    pub fn shows_composer(&self, window: &Window) -> bool {
+        let covered = self.panel.is_some() || self.picker.is_some();
+        let hidden = self.menu && window.viewport_size().width < px(NARROW);
+        self.chat.is_some() && !covered && !hidden && self.tab() == View::Chat && self.may_edit()
+    }
+
     fn may_edit(&self) -> bool {
         let Some(project) = self.current().map(|info| &info.project) else { return false };
         self.overview.projects.iter().any(|p| p.id == *project && p.role >= Role::Editor)

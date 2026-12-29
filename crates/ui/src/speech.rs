@@ -185,6 +185,14 @@ impl Robos {
         cx.notify();
     }
 
+    /// The microphone is never on without the button that turns it off.
+    fn end_hidden_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = self.speech.hearing.as_ref().is_some_and(|hearing| hearing.stage == Stage::On);
+        if on && !self.shows_composer(window) {
+            self.dictate(window, cx);
+        }
+    }
+
     /// Ends everything, also the microphone.
     pub fn end_speech(&mut self, cx: &mut Context<Self>) {
         let Some(parts) = std::mem::take(&mut self.speech).parts else { return };
@@ -195,7 +203,8 @@ impl Robos {
     fn speech_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         let speech = &mut self.speech;
         match event {
-            Event::Loaded(share) => speech.loaded = Some(share),
+            // A download goes on after a stop, but then nobody waits for it.
+            Event::Loaded(share) => speech.loaded = (speech.reading.is_some() || speech.hearing.is_some()).then_some(share),
             Event::Speaking(number) => {
                 if let Some((_, stage)) = speech.reading.as_mut().filter(|_| number == speech.number) {
                     (*stage, speech.loaded) = (Stage::On, None);
@@ -222,6 +231,8 @@ impl Robos {
                 if let Some(hearing) = &mut speech.hearing {
                     hearing.volume = volume;
                 }
+                // This comes all the time while the microphone is on.
+                self.end_hidden_dictation(window, cx);
             }
             Event::Text(text) => self.write_down(&text, window, cx),
             Event::Heard(text) => {
@@ -229,7 +240,12 @@ impl Robos {
                 self.speech.hearing = None;
                 self.message.update(cx, |state, cx| state.focus(window, cx));
             }
-            Event::Lost(error) => self.speech_failed(Some(error)),
+            Event::Lost(error) => {
+                if matches!(error, VoiceError::Worker(_)) && self.speech.hearing.as_ref().is_some_and(|h| h.stage == Stage::On) {
+                    self.dictate(window, cx);
+                }
+                self.speech_failed(Some(error));
+            }
         }
         cx.notify();
     }
@@ -267,7 +283,7 @@ impl Robos {
         let button = Button::new("dictate").small().icon(Icon::new(icon)).tooltip(self.language.get(hint));
         let button = if stage == Some(Stage::On) { button.danger() } else { button.ghost() };
         button
-            .disabled(stage == Some(Stage::Ending) || self.send.is_none())
+            .disabled(stage == Some(Stage::Ending) || (stage.is_none() && self.send.is_none()))
             .on_click(cx.listener(|this, _, window, cx| this.dictate(window, cx)))
     }
 

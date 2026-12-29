@@ -15,14 +15,15 @@ fn on_time() -> Any | Error {
     let headers = { accept: "application/vnd.github+json", "user-agent": "robos-plugin" };
     let key = robos::key();
     if key is String { headers["authorization"] = f"Bearer {key}"; }
-    let address = f"https://api.github.com/repos/{REPOSITORY}/issues?state=open&labels=robos&sort=created&direction=asc";
+    let address = f"https://api.github.com/repos/{REPOSITORY}/issues?state=open&labels=robos&sort=updated&direction=desc&per_page=100";
     let response = http::get(address, { headers: headers })?;
     if !response.ok() { ret Error("Refused", f"GitHub answers with status {response.status}", None); }
-    let last = robos::load("last", 0)?;
+    let started = robos::load("started", [])?;
     for issue in response.json()? {
-        if issue.number > last && issue.pull_request is None {
+        if !started.contains(issue.number) && issue.pull_request is None {
             start(issue)?;
-            robos::store("last", issue.number)?;
+            started.push(issue.number);
+            robos::store("started", started)?;
         }
     }
 }

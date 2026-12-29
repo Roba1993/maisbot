@@ -160,18 +160,45 @@ async fn history(hub: &Hub, session: &str, after: i64, wait: bool) -> Result<Str
 }
 
 /// Runs one of the tools. `own` is the session of the agent that asks, if it is one of ours.
-pub async fn call(hub: &Arc<Hub>, who: &Caller, own: Option<&str>, name: &str, args: &Value) -> Result<String> {
-    let session = || text(args, "session");
+/// With `limit` everything outside of this project does not exist.
+pub async fn call(
+    hub: &Arc<Hub>,
+    who: &Caller,
+    own: Option<&str>,
+    limit: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> Result<String> {
+    let inside = |project: Option<&str>| match limit {
+        Some(limit) if project != Some(limit) => {
+            Err(anyhow!("this connection only covers one project, and this is outside of it"))
+        }
+        _ => Ok(()),
+    };
+    let session = || {
+        let session = text(args, "session")?;
+        if limit.is_some() {
+            inside(Some(&hub.db.project_of(&session)?))?;
+        }
+        anyhow::Ok(session)
+    };
     let ask = |call| async {
         let answer = client::answer(hub, who, call).await;
         answer.map_err(|ApiError(_, reason)| anyhow!(reason))
     };
     let view = |id: &str| hub.may_session(who, id, Role::Viewer).map_err(|ApiError(_, reason)| anyhow!(reason));
     let reply = match name {
-        "overview" => return Ok(serde_json::to_string(&client::overview(hub, who)?)?),
+        "overview" => {
+            let mut all = client::overview(hub, who)?;
+            all.projects.retain(|project| inside(Some(&project.id)).is_ok());
+            all.sessions.retain(|session| inside(Some(&session.project)).is_ok());
+            return Ok(serde_json::to_string(&all)?);
+        }
+        "create_project" if limit.is_some() => return inside(None).map(|()| String::new()),
         "create_project" => ask(Call::CreateProject(NewProject { name: text(args, "name")?, folder: None })).await?,
         "create_session" => {
             let (project, title) = (text(args, "project")?, text(args, "title")?);
+            inside(Some(&project))?;
             let device = args["device"].as_str().map(Into::into);
             ask(Call::CreateSession(NewSession { project, title, device })).await?
         }
@@ -224,7 +251,7 @@ pub async fn serve(State(hub): State<Arc<Hub>>, headers: HeaderMap, Json(message
         "tools/call" => {
             hub.db.touch(&who.key).ok();
             let name = params["name"].as_str().unwrap_or_default();
-            let result = call(&hub, &who, None, name, &params["arguments"]).await;
+            let result = call(&hub, &who, None, None, name, &params["arguments"]).await;
             let failed = result.is_err();
             let text = result.unwrap_or_else(|error| format!("{error:#}"));
             json!({"content": [{"type": "text", "text": text}], "isError": failed})
@@ -246,21 +273,28 @@ mod tests {
     async fn other_programs_only_reach_what_their_user_may() {
         let (_, hub) = start().await;
         let (who, _) = login(&hub, AccessKind::Mcp, None);
-        let created = call(&hub, &who, None, "create_project", &json!({"name": "a"})).await.unwrap();
+        let created = call(&hub, &who, None, None, "create_project", &json!({"name": "a"})).await.unwrap();
         let project = created.rsplit(' ').next().unwrap();
         let args = json!({"project": project, "title": "b"});
-        let created = call(&hub, &who, None, "create_session", &args).await.unwrap();
+        let created = call(&hub, &who, None, None, "create_session", &args).await.unwrap();
         let session = created.rsplit(' ').next().unwrap();
         let read = json!({"session": session});
-        assert_eq!(call(&hub, &who, None, "read_history", &read).await.unwrap(), "[nothing is running; last number 0]");
+        assert_eq!(call(&hub, &who, None, None, "read_history", &read).await.unwrap(), "[nothing is running; last number 0]");
         let send = json!({"session": session, "agent": "codex", "text": "hi"});
-        assert!(call(&hub, &who, Some(session), "send_message", &send).await.is_err());
-        let sent = call(&hub, &who, None, "send_message", &send).await.unwrap();
+        assert!(call(&hub, &who, Some(session), None, "send_message", &send).await.is_err());
+        let sent = call(&hub, &who, None, None, "send_message", &send).await.unwrap();
         assert!(sent.starts_with("sent"), "{sent}");
-        assert!(call(&hub, &who, None, "read_history", &read).await.unwrap().contains("user to Codex: hi"));
+        assert!(call(&hub, &who, None, None, "read_history", &read).await.unwrap().contains("user to Codex: hi"));
+        // A connection for one project reaches nothing else.
+        for (tool, args) in [("read_history", &read), ("create_session", &args), ("create_project", &json!({"name": "c"}))] {
+            assert!(call(&hub, &who, None, Some("other"), tool, args).await.is_err(), "{tool}");
+        }
+        assert!(call(&hub, &who, None, Some(project), "read_history", &read).await.is_ok());
+        let all = |limit| call(&hub, &who, None, limit, "overview", &Value::Null);
+        assert!(all(Some(project)).await.unwrap().contains(session) && !all(Some("other")).await.unwrap().contains(session));
         let stranger = Caller { user: "nobody".into(), ..who };
         for tool in ["read_history", "read_changes", "stop", "send_message"] {
-            assert!(call(&hub, &stranger, None, tool, &send).await.is_err(), "{tool}");
+            assert!(call(&hub, &stranger, None, None, tool, &send).await.is_err(), "{tool}");
         }
     }
 

@@ -27,6 +27,10 @@ use crate::{
 
 /// Text for a tool, a request to somebody else or the wait for another agent.
 const TIME: Duration = Duration::from_secs(300);
+/// `main` only describes the plugin.
+const DESCRIBE: Duration = Duration::from_secs(10);
+/// How long a plugin that failed to describe itself is not tried again.
+const FAILED: Duration = Duration::from_secs(300);
 const REQUEST: Duration = Duration::from_secs(60);
 const ANSWER: usize = 10 * 1024 * 1024;
 const SOURCE: usize = 256 * 1024;
@@ -102,13 +106,15 @@ struct Life {
 pub struct Plugins {
     cache: SharedModuleCache,
     loaded: Mutex<HashMap<String, Arc<Plugin>>>,
+    /// The source and what was wrong with it, by plugin.
+    failed: Mutex<HashMap<String, (Instant, String, String)>>,
     lives: Mutex<HashMap<String, Life>>,
 }
 
 impl Default for Plugins {
     fn default() -> Self {
         let cache = SharedModuleCache::new(&config(None));
-        Self { cache, loaded: Default::default(), lives: Default::default() }
+        Self { cache, loaded: Default::default(), failed: Default::default(), lives: Default::default() }
     }
 }
 
@@ -283,13 +289,14 @@ fn register(registry: &mut Registry, hosts: &[String], place: Option<(&Arc<Hub>,
         let (hub, session, id) = (hub.clone(), session.map(str::to_owned), id);
         let who = Caller { key: String::new(), user: stored.user.clone(), kind: AccessKind::Mcp, device: None };
         let who = Arc::new(who);
+        let project = stored.connector.project.clone();
         move |CallRequest { tool, input }| {
-            let (hub, session, id, who) = (hub.clone(), session.clone(), id.clone(), who.clone());
+            let (hub, session, id, who, project) = (hub.clone(), session.clone(), id.clone(), who.clone(), project.clone());
             async move {
                 if own::tools().iter().any(|known| known.name == tool && !known.reads) {
                     hub.plugins.count_change(&id).map_err(host_error)?;
                 }
-                let result = own::call(&hub, &who, session.as_deref(), &tool, &input).await;
+                let result = own::call(&hub, &who, session.as_deref(), project.as_deref(), &tool, &input).await;
                 result.map_err(|error| host_error(format!("{error:#}")))
             }
         }
@@ -314,6 +321,7 @@ impl Plugins {
     pub fn forget(&self, id: &str) {
         self.lives.lock().unwrap().remove(id);
         self.loaded.lock().unwrap().remove(id);
+        self.failed.lock().unwrap().remove(id);
     }
 
     fn count_change(&self, id: &str) -> Result<()> {
@@ -341,16 +349,52 @@ impl Plugins {
         if let Some(plugin) = self.loaded.lock().unwrap().get(id).filter(|plugin| plugin.source == *source) {
             return Ok(plugin.clone());
         }
-        let text = source.clone();
+        if let Some((at, old, error)) = self.failed.lock().unwrap().get(id)
+            && old == source
+            && at.elapsed() < FAILED
+        {
+            bail!("{error}");
+        }
+        match self.describe(source).await {
+            Ok(plugin) => {
+                let plugin = Arc::new(plugin);
+                self.loaded.lock().unwrap().insert(id.clone(), plugin.clone());
+                Ok(plugin)
+            }
+            Err(error) => {
+                let failed = (Instant::now(), source.clone(), format!("{error:#}"));
+                self.failed.lock().unwrap().insert(id.clone(), failed);
+                Err(error)
+            }
+        }
+    }
+
+    async fn describe(&self, source: &str) -> Result<Plugin> {
+        let text = source.to_owned();
         let wasm = tokio::task::spawn_blocking(move || compile(&text)).await??;
         let mut runner = Runner::new(config(Some(self.cache.clone())));
         register(runner.registry_mut(), &[], None)?;
-        let described = self.execute(runner, &wasm, "main", &[]).await?;
+        let main = self.execute(runner, &wasm, "main", &[]);
+        let described = tokio::time::timeout(DESCRIBE, main).await.context("main takes too long")??;
         let manifest: Manifest = serde_json::from_value(described).context("main describes the plugin wrongly")?;
         check_manifest(&manifest, source)?;
-        let plugin = Arc::new(Plugin { source: source.clone(), wasm, manifest });
-        self.loaded.lock().unwrap().insert(id.clone(), plugin.clone());
-        Ok(plugin)
+        Ok(Plugin { source: source.to_owned(), wasm, manifest })
+    }
+
+    /// Runs `on_time` if the plugin wants it and it is time.
+    async fn tick(&self, hub: &Arc<Hub>, stored: &Stored) -> Result<()> {
+        let plugin = self.load(stored).await?;
+        let Some(minutes) = plugin.manifest.every else { return Ok(()) };
+        {
+            let mut lives = self.lives.lock().unwrap();
+            let life = lives.entry(stored.connector.id.clone()).or_default();
+            let wait = Duration::from_secs(u64::from(minutes) * 60);
+            if life.timed.is_some_and(|at| at.elapsed() < wait) {
+                return Ok(());
+            }
+            life.timed = Some(Instant::now());
+        }
+        self.call(hub, stored, &plugin, None, "on_time", None).await.map(drop)
     }
 
     async fn call(
@@ -402,22 +446,24 @@ pub fn task_ended(hub: &Arc<Hub>, turn: &TurnRow, end: &Entry) {
     tokio::spawn(async move {
         let tell = async {
             let plugins = hub.db.connectors_for(&turn.session)?;
-            for stored in plugins.iter().filter(|stored| matches!(stored.connector.target, ConnectorTarget::Plugin(_))) {
-                let id = &stored.connector.id;
+            let (title, project) = hub.db.names_of(&turn.session)?;
+            let event = json!({
+                "session": turn.session, "title": title, "project": project, "agent": turn.agent, "task": turn.prompt,
+                "state": state, "error": error, "answer": hub.db.last_answer(turn.id)?,
+            });
+            let plugins = plugins.iter().filter(|stored| matches!(stored.connector.target, ConnectorTarget::Plugin(_)));
+            // Side by side, so that a slow one does not hold up the others.
+            let all = plugins.map(async |stored| {
                 // A plugin that does not even load has said so in the chat already.
-                let Ok(plugin) = hub.plugins.load(stored).await else { continue };
+                let Ok(plugin) = hub.plugins.load(stored).await else { return };
                 if !plugin.manifest.done {
-                    continue;
+                    return;
                 }
-                let (title, project) = hub.db.names_of(&turn.session)?;
-                let event = json!({
-                    "session": turn.session, "title": title, "project": project, "agent": turn.agent, "task": turn.prompt,
-                    "state": state, "error": error, "answer": hub.db.last_answer(turn.id)?,
-                });
                 if let Err(error) = hub.plugins.call(&hub, stored, &plugin, Some(&turn.session), "on_done", Some(&event)).await {
-                    hub.plugins.log(id, &format!("{error:#}"));
+                    hub.plugins.log(&stored.connector.id, &format!("{error:#}"));
                 }
-            }
+            });
+            futures_util::future::join_all(all).await;
             anyhow::Ok(())
         };
         if let Err(error) = tell.await {
@@ -436,31 +482,20 @@ pub async fn clock(hub: Arc<Hub>, pause: Duration) {
         });
         for stored in plugins {
             let id = stored.connector.id.clone();
-            let plugin = match hub.plugins.load(&stored).await {
-                Ok(plugin) => plugin,
-                Err(error) => {
-                    let text = format!("{error:#}");
-                    let known = hub.plugins.lines(&id).last().is_some_and(|line| line.text == cut(&text, 2000));
-                    if !known {
-                        hub.plugins.log(&id, &text);
-                    }
-                    continue;
-                }
-            };
-            let Some(minutes) = plugin.manifest.every else { continue };
             {
                 let mut lives = hub.plugins.lives.lock().unwrap();
-                let life = lives.entry(id.clone()).or_default();
-                let wait = Duration::from_secs(u64::from(minutes) * 60);
-                if life.busy || life.timed.is_some_and(|at| at.elapsed() < wait) {
+                if std::mem::replace(&mut lives.entry(id.clone()).or_default().busy, true) {
                     continue;
                 }
-                (life.busy, life.timed) = (true, Some(Instant::now()));
             }
             let hub = hub.clone();
             tokio::spawn(async move {
-                if let Err(error) = hub.plugins.call(&hub, &stored, &plugin, None, "on_time", None).await {
-                    hub.plugins.log(&id, &format!("{error:#}"));
+                if let Err(error) = hub.plugins.tick(&hub, &stored).await {
+                    let text = format!("{error:#}");
+                    // The same mistake every minute would fill the log.
+                    if hub.plugins.lines(&id).last().is_none_or(|line| line.text != cut(&text, 2000)) {
+                        hub.plugins.log(&id, &text);
+                    }
                 }
                 if let Some(life) = hub.plugins.lives.lock().unwrap().get_mut(&id) {
                     life.busy = false;
@@ -555,9 +590,10 @@ fn on_time() -> Any | Error { ret robos::log("time"); }
     async fn plugins_run_after_tasks_and_regularly() {
         let (_, hub) = start().await;
         let (who, _) = login(&hub, AccessKind::App, None);
-        let project = own::call(&hub, &who, None, "create_project", &json!({"name": "a"})).await.unwrap();
+        let project = own::call(&hub, &who, None, None, "create_project", &json!({"name": "a"})).await.unwrap();
         let project = project.rsplit(' ').next().unwrap();
-        let session = own::call(&hub, &who, None, "create_session", &json!({"project": project, "title": "b"})).await.unwrap();
+        let session =
+            own::call(&hub, &who, None, None, "create_session", &json!({"project": project, "title": "b"})).await.unwrap();
         let session = session.rsplit(' ').next().unwrap();
         hub.db.set_connector(&stored(&who.user, EXAMPLE)).unwrap();
         let clock = tokio::spawn(clock(hub.clone(), Duration::from_millis(5)));
@@ -608,7 +644,7 @@ fn on_time() -> Any | Error { ret robos::log("time"); }
 
         let (_, hub) = start().await;
         let (who, _) = login(&hub, AccessKind::App, None);
-        let project = own::call(&hub, &who, None, "create_project", &json!({"name": "a"})).await.unwrap();
+        let project = own::call(&hub, &who, None, None, "create_project", &json!({"name": "a"})).await.unwrap();
         let source = include_str!("../../../plugins/github_issues.exs")
             .replace("https://api.github.com", &format!("http://{address}"))
             .replace("api.github.com", &address)
@@ -624,7 +660,7 @@ fn on_time() -> Any | Error { ret robos::log("time"); }
         let mut titles: Vec<_> = sessions.iter().map(|session| session.title.chars().take(8).collect::<String>()).collect();
         titles.sort();
         assert_eq!(titles, ["#1 Broke", "#2 xxxxx"]);
-        let chat = own::call(&hub, &who, None, "read_history", &json!({"session": sessions[0].id})).await.unwrap();
+        let chat = own::call(&hub, &who, None, None, "read_history", &json!({"session": sessions[0].id})).await.unwrap();
         assert!(chat.contains("Work on this issue"), "{chat}");
     }
 

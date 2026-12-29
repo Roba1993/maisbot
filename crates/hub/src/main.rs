@@ -590,7 +590,9 @@ async fn stop(
     UrlPath(session): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
     hub.may_session(&who, &session, Role::Editor)?;
-    hub.db.stop_waiting(&session)?;
+    for turn in hub.db.stop_waiting(&session)? {
+        plugins::task_ended(&hub, &turn, &Entry::Stopped);
+    }
     turns::stop(&hub, &session);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -814,7 +816,7 @@ async fn main() -> Result<()> {
         preview_port,
         max_agents,
     )?;
-    let waiting = hub.db.recover()?;
+    let (cut, waiting) = hub.db.recover()?;
     if !hub.db.has_passkeys()? {
         let code = auth::new_setup_code(&data)?;
         tracing::info!("nobody has a passkey yet; open {} and enter this code: {code}", hub.auth.origin());
@@ -831,6 +833,9 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(&listen).await?;
     let preview_listener = TcpListener::bind(&preview_listen).await.context("port for previews")?;
     tracing::info!("hub listens on {listen}");
+    for turn in &cut {
+        plugins::task_ended(&hub, turn, &Entry::Interrupted);
+    }
     for session in waiting {
         turns::start(&hub, &session)?;
     }

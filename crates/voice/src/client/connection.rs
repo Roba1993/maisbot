@@ -79,6 +79,11 @@ impl Connection {
         let id = self.next.get().wrapping_add(1);
         self.next.set(id);
         let (sender, receiver) = unbounded();
+        if self.is_broken() {
+            // Nobody would ever answer.
+            let _ = sender.unbounded_send(Reply::Failed(VoiceError::Worker("it stopped".into())));
+            return receiver;
+        }
         self.requests.borrow_mut().insert(id, sender);
         self.send(message(id));
         receiver
@@ -138,5 +143,19 @@ impl Connection {
         for (_, sender) in self.requests.take() {
             let _ = sender.unbounded_send(Reply::Failed(VoiceError::Worker(message.to_owned())));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_worker_answers_at_once() {
+        let listener: Listener = Rc::new(|_| ());
+        let broken = Connection { worker: RefCell::default(), requests: RefCell::default(), next: Cell::new(0), listener };
+        let mut replies = broken.request(|id| ToWorker::LoadHearing { id });
+        assert!(matches!(replies.try_recv(), Ok(Reply::Failed(VoiceError::Worker(_)))));
+        assert!(replies.try_recv().is_err());
     }
 }
