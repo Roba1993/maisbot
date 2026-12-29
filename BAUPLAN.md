@@ -288,3 +288,10 @@ geblieben sind Modelle, Stimme und Bedienung: Nichts startet von selbst, erkannt
 - **Der Klang der Stimme entsteht im Kern** statt mit Bausteinen des Browsers, damit er überall gleich ist.
 - **Die Modelle kommen vom Hub.** Er lädt sie beim ersten Gebrauch einmal, prüft die Prüfsummen und behält sie. Browser
   sprechen so weiter nur mit dem Hub, und die Quelle ist einstellbar.
+
+## 15. Auslastung
+
+Jeder Runner misst alle 5 Sekunden sein Gerät (`sysinfo`) und die laufenden VMs (Messwerte von microsandbox) und meldet
+beides dem Hub. Der hält 10 Minuten im Speicher, nichts davon kommt in die Datenbank. Oberflächen fragen nur nach neuen
+Messungen und nur, solange jemand sie sieht. Die Werte eines Geräts sieht nur sein Besitzer, die einer VM jeder, der
+ihre Session sehen darf.

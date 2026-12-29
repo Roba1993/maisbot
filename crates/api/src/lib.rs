@@ -343,6 +343,54 @@ pub enum Permission {
     No,
 }
 
+/// What a device or a VM uses right now. Sizes are in bytes.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Load {
+    /// Percent of all its processors together.
+    pub cpu: u8,
+    pub cpus: u32,
+    pub memory: u64,
+    pub memory_total: u64,
+    pub disk: u64,
+    pub disk_total: u64,
+    /// Bytes per second.
+    pub received: u64,
+    pub sent: u64,
+    /// Seconds since the start.
+    pub uptime: u64,
+}
+
+/// An earlier measurement, in percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadPoint {
+    /// Milliseconds since 1970.
+    pub at: i64,
+    pub cpu: u8,
+    pub memory: u8,
+}
+
+/// How long measurements are kept, in milliseconds.
+pub const LOAD_SPAN: i64 = 10 * 60 * 1000;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadHistory {
+    pub now: Load,
+    /// Oldest first, up to `LOAD_SPAN`.
+    pub points: Vec<LoadPoint>,
+}
+
+/// A connected device with the VMs that run on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLoad {
+    pub id: String,
+    pub name: String,
+    pub max_vms: u32,
+    /// Only for devices of the user, not for those of other members.
+    pub load: Option<LoadHistory>,
+    /// By session, only those that the user can see.
+    pub vms: Vec<(String, LoadHistory)>,
+}
+
 /// Everything that the side bar shows.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overview {
@@ -358,7 +406,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 3;
+pub const API_VERSION: u32 = 4;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -460,6 +508,10 @@ pub enum Call {
     /// Tokens since a time in milliseconds since 1970.
     Usage {
         since: i64,
+    },
+    /// What devices and VMs use, with the measurements since a time in milliseconds since 1970.
+    Load {
+        after: i64,
     },
     /// Folders that the user can make a project of.
     Folders {
@@ -632,6 +684,7 @@ pub enum Reply {
     },
     Undone(FolderPlan),
     Usage(Vec<UsageRow>),
+    Load(Vec<DeviceLoad>),
     Access(Access),
     Pair(PairInfo),
     Recovery(Vec<String>),

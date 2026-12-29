@@ -236,6 +236,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             Reply::Nothing
         }
         Call::Usage { since } => Reply::Usage(hub.db.usage(&who.user, since)?),
+        Call::Load { after } => Reply::Load(hub.load(who, after)?),
         Call::Folders { device, path } => Reply::Folders(hub.list_folders(who, &device, path).await?),
         Call::ScanFolder(place) => Reply::Folder(hub.scan_folder(who, place).await?),
         Call::Apply { session, commit } => {

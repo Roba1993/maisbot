@@ -14,8 +14,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use robos_api::{
-    API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, FolderPlace, LOGIN_NEEDED, Login,
-    NewProject, NewSession, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
+    API_VERSION, Agent, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace, LOGIN_NEEDED,
+    Login, NewProject, NewSession, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
 };
 
 use crate::{
@@ -77,6 +77,7 @@ pub enum Pending {
     AccessChanged,
     Pair { code: String },
     Connectors(Wanted),
+    Load,
     Nothing,
 }
 
@@ -131,6 +132,9 @@ pub struct Robos {
     pub message: Entity<TextareaState>,
     pub speech: Speech,
     pub error: Option<SharedString>,
+    /// What devices and VMs use, with the last minutes.
+    pub load: Vec<DeviceLoad>,
+    _watch_load: Task<()>,
     connection: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -197,6 +201,8 @@ impl Robos {
             message,
             speech: Speech::default(),
             error: None,
+            load: Vec::new(),
+            _watch_load: Self::watch_load(window, cx),
             connection: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -213,7 +219,7 @@ impl Robos {
         platform::save(&self.settings);
         self.connection = Task::ready(());
         self.send = None;
-        self.overview = Overview::default();
+        (self.overview, self.load) = (Overview::default(), Vec::new());
         self.chat = None;
         self.project = None;
         self.changes.clear(cx);
@@ -365,6 +371,7 @@ impl Robos {
                         None => self.error = Some(self.language.get("bad_address")),
                     }
                 }
+                (Some(Pending::Load), Ok(Reply::Load(devices))) => self.receive_load(devices),
                 (Some(Pending::Folders), Ok(Reply::Folders(list))) => {
                     if let Some(picker) = &mut self.picker {
                         picker.list = Some(list);
@@ -482,7 +489,7 @@ impl Robos {
         }
     }
 
-    fn open(&mut self, session: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(&mut self, session: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.chat.as_ref().is_none_or(|chat| chat.session != session) {
             self.close_views(window);
             self.stop_reading(cx);
@@ -491,6 +498,7 @@ impl Robos {
             self.files = Files::default();
             (self.plan, self.writing) = (None, false);
             self.follow();
+            self.ask_load();
         }
         self.error = None;
         self.menu = false;
@@ -547,6 +555,10 @@ impl Robos {
         self.show_tab(View::Chat);
         self.call(Call::Send(request), Pending::Nothing);
         cx.notify();
+    }
+
+    pub fn overview(&self) -> &Overview {
+        &self.overview
     }
 
     pub fn projects(&self) -> &[ProjectInfo] {
@@ -753,7 +765,7 @@ impl Robos {
             .border_t_1()
             .border_color(theme.border)
             .child(div().flex_1().min_w_0().truncate().px_1().text_xs().text_color(theme.muted_foreground).child(state))
-            .children([connectors, access, settings, look])
+            .children([self.load_button(cx), connectors, access, settings, look])
     }
 
     pub fn browse_folders(&mut self, device: String, path: Option<String>, cx: &mut Context<Self>) {
@@ -789,9 +801,9 @@ impl Robos {
         cx.notify();
     }
 
-    fn open_panel(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_panel(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         let (name, internet) = match &kind {
-            Kind::Settings | Kind::Access | Kind::Connectors => (String::new(), true),
+            Kind::Settings | Kind::Access | Kind::Connectors | Kind::Load => (String::new(), true),
             Kind::Project(id) => {
                 let project = self.overview.projects.iter().find(|project| project.id == *id);
                 project.map(|project| (project.name.clone(), project.internet)).unwrap_or_default()
@@ -814,6 +826,7 @@ impl Robos {
             self.open_connectors();
         }
         self.panel = Some(Panel::new(kind, &name, internet, window, cx));
+        self.ask_load();
         (self.menu, self.form, self.picker, self.error) = (false, None, None, None);
         cx.notify();
     }
@@ -822,7 +835,7 @@ impl Robos {
         let Some(panel) = &mut self.panel else { return };
         let name = panel.name.read(cx).value().trim().to_owned();
         let call = match panel.kind.clone() {
-            Kind::Settings | Kind::Access | Kind::Connectors => return,
+            Kind::Settings | Kind::Access | Kind::Connectors | Kind::Load => return,
             Kind::Project(project) => Call::ChangeProject { project, name, internet: panel.internet },
             Kind::Session(session) => Call::RenameSession { session, title: name },
         };
@@ -838,7 +851,7 @@ impl Robos {
             return;
         }
         let call = match panel.kind.clone() {
-            Kind::Settings | Kind::Access | Kind::Connectors => return,
+            Kind::Settings | Kind::Access | Kind::Connectors | Kind::Load => return,
             Kind::Project(project) => Call::DeleteProject { project },
             Kind::Session(session) => Call::DeleteSession { session },
         };
@@ -1051,6 +1064,7 @@ impl Robos {
                 let render = |panel: &Panel| match panel.kind {
                     Kind::Access => self.render_access(panel.page(self.language, cx), cx).into_any_element(),
                     Kind::Connectors => self.render_connectors(panel.page(self.language, cx), cx).into_any_element(),
+                    Kind::Load => self.render_loads(panel.page(self.language, cx), cx).into_any_element(),
                     _ => panel.render(&self.overview, self.language, self.error.is_some(), &self.settings.look, cx),
                 };
                 div().size_full().children(self.panel.as_ref().map(render)).into_any_element()

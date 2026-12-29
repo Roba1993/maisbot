@@ -20,6 +20,7 @@ pub enum Kind {
     Settings,
     Access,
     Connectors,
+    Load,
     Project(String),
     Session(String),
 }
@@ -69,6 +70,7 @@ impl Panel {
             Kind::Settings => text("settings"),
             Kind::Access => text("access"),
             Kind::Connectors => text("connectors"),
+            Kind::Load => text("load"),
             Kind::Project(_) => text("project"),
             Kind::Session(_) => text("session"),
         };
@@ -94,7 +96,7 @@ impl Panel {
         let page = self.page(language, cx);
         match &self.kind {
             Kind::Settings => self.render_settings(page, overview, language, look, cx).into_any_element(),
-            Kind::Access | Kind::Connectors => page.into_any_element(),
+            Kind::Access | Kind::Connectors | Kind::Load => page.into_any_element(),
             Kind::Project(id) => {
                 let Some(project) = overview.projects.iter().find(|project| project.id == *id) else {
                     return page.into_any_element();

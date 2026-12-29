@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -152,6 +152,11 @@ pub enum FromRunner {
     },
     VmRemoved {
         session: String,
+    },
+    /// What the device and its running VMs use, sent every few seconds.
+    Load {
+        device: Load,
+        vms: Vec<(String, Load)>,
     },
     Output {
         stream: u32,

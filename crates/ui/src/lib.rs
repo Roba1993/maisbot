@@ -8,6 +8,7 @@ mod connectors;
 mod console;
 mod files;
 mod folders;
+mod load;
 mod look;
 mod panels;
 mod platform;

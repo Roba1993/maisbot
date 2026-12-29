@@ -19,6 +19,7 @@ robos-vm.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_bytes.workspace = true
 serde_json.workspace = true
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk", "network"] }
 tokio.workspace = true
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 tracing.workspace = true

@@ -129,6 +129,9 @@ A new session goes to the connected device with the fewest sessions and stays th
 VM; the server copies changes shortly after they happen, also in the middle of a task. If a VM is lost, the
 next message restores the files in a new one. Files that `.gitignore` excludes are not copied.
 
+Under Load the interface shows what each device and each running VM uses: processor, memory, disk and network, with
+the last 10 minutes. The bar at the bottom shows the VM of the open session.
+
 Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Hooks, skills and MCP servers from a project never
 run on the server.
 

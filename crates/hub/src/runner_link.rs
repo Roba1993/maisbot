@@ -15,6 +15,8 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
+use crate::load::{self, Loads};
+
 /// Unread output of one command, in messages of up to 32 KiB.
 const OUTPUT_QUEUE: usize = 1024;
 
@@ -22,6 +24,7 @@ pub struct Link {
     pub id: String,
     pub name: String,
     pub max_vms: u32,
+    pub loads: Mutex<Loads>,
     to: mpsc::Sender<ToRunner>,
     next: AtomicU32,
     waiting: Mutex<Waiting>,
@@ -38,7 +41,16 @@ struct Waiting {
 
 impl Link {
     pub fn new(id: String, name: String, max_vms: u32, to: mpsc::Sender<ToRunner>) -> Arc<Self> {
-        Arc::new(Self { id, name, max_vms, to, next: AtomicU32::new(1), waiting: Default::default(), ready: Default::default() })
+        Arc::new(Self {
+            id,
+            name,
+            max_vms,
+            loads: Default::default(),
+            to,
+            next: AtomicU32::new(1),
+            waiting: Default::default(),
+            ready: Default::default(),
+        })
     }
 
     pub fn ready(&self, session: &str) -> Arc<tokio::sync::Mutex<bool>> {
@@ -99,9 +111,12 @@ impl Link {
 
     /// Handles one message of the runner. Never waits, so one command cannot block the others.
     pub fn receive(&self, message: FromRunner) {
+        if let FromRunner::Load { device, vms } = message {
+            return self.loads.lock().unwrap().add(device, vms, load::now());
+        }
         let mut waiting = self.waiting.lock().unwrap();
         match message {
-            FromRunner::Hello { .. } | FromRunner::VmRemoved { .. } => {}
+            FromRunner::Hello { .. } | FromRunner::VmRemoved { .. } | FromRunner::Load { .. } => {}
             FromRunner::VmReady { request, result } => {
                 if let Some(tx) = waiting.vms.remove(&request) {
                     tx.send(result).ok();

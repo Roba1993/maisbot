@@ -1,6 +1,7 @@
 //! Runs on a device, connects to the hub and executes commands in session VMs.
 mod autostart;
 mod folder;
+mod load;
 
 use std::{
     collections::HashMap,
@@ -15,6 +16,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use folder::Folders;
 use futures_util::{SinkExt, StreamExt};
+use load::{Meter, Rates};
 use robos_pair::{Login, pair, socket_url};
 use robos_protocol::{
     AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, PairRequest, ToRunner, VERSION, VmError, decode, encode,
@@ -41,6 +43,7 @@ const IDLE_STOP: Duration = Duration::from_secs(15 * 60);
 const HUB_LOST_STOP: Duration = Duration::from_secs(5 * 60);
 const KILL_GRACE: Duration = Duration::from_secs(2);
 const PING: Duration = Duration::from_secs(20);
+const MEASURE: Duration = Duration::from_secs(5);
 
 struct Runner {
     vms: Box<dyn VmRuntime>,
@@ -115,6 +118,40 @@ impl Runner {
                     tracing::warn!(session, %error, "could not stop VM");
                 }
             }
+        }
+    }
+}
+
+/// Tells the hub what the device and its VMs use, until the connection ends.
+async fn report_load(runner: Arc<Runner>, home: PathBuf, to: mpsc::Sender<FromRunner>) {
+    let mut meter = match tokio::task::block_in_place(|| Meter::new(&home)) {
+        Ok(meter) => meter,
+        Err(error) => return tracing::warn!("cannot measure this device: {error:#}"),
+    };
+    let (mut rates, mut failed) = (Rates::default(), false);
+    sleep(Duration::from_secs(1)).await;
+    let mut tick = interval(MEASURE);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let mut vms = match timeout(MEASURE, runner.vms.load()).await.map_err(anyhow::Error::from).flatten() {
+            Ok(vms) => vms,
+            Err(error) => {
+                if !std::mem::replace(&mut failed, true) {
+                    tracing::warn!("cannot measure the VMs: {error:#}");
+                }
+                Vec::new()
+            }
+        };
+        let mut device = tokio::task::block_in_place(|| meter.measure());
+        let now = Instant::now();
+        rates.apply("", &mut device, now);
+        for (name, load) in &mut vms {
+            rates.apply(name, load, now);
+        }
+        rates.keep(now);
+        if to.send(FromRunner::Load { device, vms }).await.is_err() {
+            return;
         }
     }
 }
@@ -275,6 +312,7 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device, lost_since:
                     ToRunner::Welcome => {
                         *lost_since.lock().unwrap() = None;
                         tracing::info!("connected to the hub as {}", device.name);
+                        tokio::spawn(report_load(runner.clone(), device.folder.clone(), to.clone()));
                     }
                     ToRunner::Refused(reason) => bail!("hub refused this device: {reason}"),
                     ToRunner::RemoveVm { session } => {
@@ -341,6 +379,7 @@ fn data_folder() -> Result<PathBuf> {
 struct Device {
     id: String,
     name: String,
+    folder: PathBuf,
 }
 
 impl Device {
@@ -358,7 +397,7 @@ impl Device {
             Err(error) => return Err(error).context(format!("cannot read {}", file.display())),
         };
         let name = env::var("ROBOS_DEVICE").unwrap_or_else(|_| gethostname::gethostname().to_string_lossy().into_owned());
-        Ok(Self { id, name })
+        Ok(Self { id, name, folder: folder.into() })
     }
 }
 

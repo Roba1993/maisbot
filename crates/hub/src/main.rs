@@ -8,6 +8,7 @@ mod delete;
 mod files;
 mod folder;
 mod live;
+mod load;
 mod own;
 mod plugins;
 mod preview;

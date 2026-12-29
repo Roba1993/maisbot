@@ -2,7 +2,8 @@
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use robos_protocol::ExecSpec;
+use robos_protocol::{ExecSpec, Load};
+use serde::Deserialize;
 use tokio::process::Command;
 
 #[async_trait::async_trait]
@@ -16,6 +17,8 @@ pub trait VmRuntime: Send + Sync {
     async fn stop(&self, name: &str) -> Result<()>;
     /// Names of the running VMs that belong to robos.
     async fn running(&self) -> Result<Vec<String>>;
+    /// What the running VMs of robos use. `received` and `sent` count from the start of each VM.
+    async fn load(&self) -> Result<Vec<(String, Load)>>;
     /// A command that runs `spec` in the VM. Killing it also ends the process in the VM.
     fn command(&self, name: &str, spec: &ExecSpec) -> Command;
 }
@@ -39,6 +42,45 @@ fn base_script() -> String {
     include_str!("base.sh")
         .replace("@browser@", include_str!("guest/browser.py"))
         .replace("@console@", include_str!("guest/console.py"))
+}
+
+/// One entry of `msb metrics`.
+#[derive(Deserialize)]
+struct Metrics {
+    name: String,
+    /// 100 is one busy processor.
+    cpu_percent: f64,
+    cpus: u32,
+    memory_bytes: u64,
+    memory_limit_bytes: u64,
+    #[serde(default)]
+    upper_used_bytes: Option<u64>,
+    #[serde(default)]
+    upper_free_bytes: Option<u64>,
+    net_rx_bytes: u64,
+    net_tx_bytes: u64,
+    uptime_secs: f64,
+}
+
+fn parse_metrics(json: &str) -> Result<Vec<(String, Load)>> {
+    let all: Vec<Metrics> = serde_json::from_str(json).context("unreadable measurements of msb")?;
+    let load = |vm: Metrics| {
+        let name = vm.name.strip_prefix(PREFIX)?.to_owned();
+        let disk = vm.upper_used_bytes.unwrap_or_default();
+        let load = Load {
+            cpu: (vm.cpu_percent / f64::from(vm.cpus.max(1))).round().clamp(0., 100.) as u8,
+            cpus: vm.cpus,
+            memory: vm.memory_bytes,
+            memory_total: vm.memory_limit_bytes,
+            disk,
+            disk_total: disk + vm.upper_free_bytes.unwrap_or_default(),
+            received: vm.net_rx_bytes,
+            sent: vm.net_tx_bytes,
+            uptime: vm.uptime_secs as u64,
+        };
+        Some((name, load))
+    };
+    Ok(all.into_iter().filter_map(load).collect())
 }
 
 fn valid(name: &str) -> Result<String> {
@@ -135,6 +177,10 @@ impl VmRuntime for Microsandbox {
         Ok(list.into_iter().filter(|(_, up)| *up).filter_map(|(n, _)| n.strip_prefix(PREFIX).map(Into::into)).collect())
     }
 
+    async fn load(&self) -> Result<Vec<(String, Load)>> {
+        parse_metrics(&msb(&["metrics", "--format", "json"]).await?)
+    }
+
     fn command(&self, name: &str, spec: &ExecSpec) -> Command {
         let mut command = Command::new("msb");
         // An invalid name cannot match any VM, so msb reports the error.
@@ -154,6 +200,19 @@ mod tests {
         for bad in ["", "--help", "a b", "../x", "A"] {
             assert!(valid(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn metrics_become_shares_and_foreign_vms_stay_out() {
+        let vm = |name: &str| {
+            format!(
+                r#"{{"name":"{name}","cpu_percent":97.6,"cpus":2,"memory_bytes":5,"memory_limit_bytes":10,"upper_used_bytes":3,
+                "upper_free_bytes":4,"net_rx_bytes":1,"net_tx_bytes":2,"uptime_secs":9.5,"more":null}}"#
+            )
+        };
+        let found = parse_metrics(&format!("[{},{}]", vm("robos-s-a"), vm("other"))).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].0.as_str(), found[0].1.cpu, found[0].1.disk_total, found[0].1.uptime), ("a", 49, 7, 9));
     }
 
     #[test]
