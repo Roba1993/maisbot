@@ -16,6 +16,7 @@ robos-api = { path = "crates/api" }
 robos-pair = { path = "crates/pair" }
 robos-protocol = { path = "crates/protocol" }
 robos-vm = { path = "crates/vm" }
+robos-voice = { path = "crates/voice" }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
@@ -45,6 +46,20 @@ debug = "limited"
 
 [profile.dev.package.gpui-component]
 opt-level = 2
+
+# Speaking and listening have to keep up with the sound.
+[profile.dev.package]
+ptts = { opt-level = 3 }
+tract-core = { opt-level = 3 }
+tract-data = { opt-level = 3 }
+tract-linalg = { opt-level = 3 }
+tract-gpu = { opt-level = 3 }
+tract-wgpu = { opt-level = 3 }
+xn = { opt-level = 3 }
+xn-gemm = { opt-level = 3 }
+xn-gemm-common = { opt-level = 3 }
+xn-gemm-f32 = { opt-level = 3 }
+robos-voice = { opt-level = 3 }
 
 # The interface for the browser: small, because it is downloaded.
 [profile.web]

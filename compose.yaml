@@ -16,6 +16,7 @@ services:
       ROBOS_BEHIND_PROXY: ${ROBOS_BEHIND_PROXY:-0}
       ROBOS_MAX_AGENTS: ${ROBOS_MAX_AGENTS:-8}
       ROBOS_PREVIEW_PORT: ${ROBOS_PREVIEW_PORT:-8471}
+      ROBOS_VOICE_URL: ${ROBOS_VOICE_URL-https://blob.exolynk.com/voice}
     volumes:
       - data:/data
     # Only what the start program needs to create the folders and to switch users.

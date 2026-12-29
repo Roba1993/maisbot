@@ -69,6 +69,7 @@ The volume `data` holds the history, the logins of the agents and the keys of to
 | `ROBOS_LISTEN`, `ROBOS_PREVIEW_LISTEN` | Where the ports 8470 and 8471 are reachable, for the proxy | only this computer |
 | `ROBOS_MAX_AGENTS` | Agents that may work at the same time; more tasks wait | 8 |
 | `ROBOS_PREVIEW_PORT` | Port under which browsers reach 8471, for previews of web pages in the VMs | 8471 |
+| `ROBOS_VOICE_URL` | Folder with the voice models; empty turns the voice off | `https://blob.exolynk.com/voice` |
 
 A backup contains history, files, passkeys, connected devices, plugins and the keys of tools, but not the logins of the agents. It can run at any time:
 
@@ -130,6 +131,18 @@ next message restores the files in a new one. Files that `.gitignore` excludes a
 
 Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Hooks, skills and MCP servers from a project never
 run on the server.
+
+## Voice
+
+The button beside an answer reads it aloud, the microphone beside Send writes down what you say. You can edit the
+text before you send it. Both work in the browser and in the app, in German and English.
+
+Everything is computed on your own device; no sound leaves it. When you use the voice for the first time, the server
+loads the models once and hands them to your device, which keeps them: 18 MB (English) or 70 MB (German) for reading
+aloud, 263 MB for dictating. Dictating needs a graphics unit (in browsers WebGPU) and, like every use of the
+microphone in browsers, HTTPS or localhost.
+
+Origin and licenses: [crates/voice/NOTICE.md](crates/voice/NOTICE.md).
 
 ## More tools for the agents
 

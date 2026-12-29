@@ -30,6 +30,7 @@ use crate::{
     look,
     panels::{Kind, Panel, SPANS, since},
     platform::{self, Connection, Event, Settings},
+    speech::Speech,
     text::Language,
 };
 
@@ -98,7 +99,7 @@ pub struct Robos {
     pub state: State,
     pub access: AccessView,
     pub connectors: ConnectorsView,
-    send: Option<UnboundedSender<String>>,
+    pub send: Option<UnboundedSender<String>>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     overview: Overview,
@@ -127,7 +128,8 @@ pub struct Robos {
     form: Option<Form>,
     name: Entity<InputState>,
     pub hub: Entity<InputState>,
-    message: Entity<TextareaState>,
+    pub message: Entity<TextareaState>,
+    pub speech: Speech,
     pub error: Option<SharedString>,
     connection: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -193,6 +195,7 @@ impl Robos {
             name,
             hub,
             message,
+            speech: Speech::default(),
             error: None,
             connection: Task::ready(()),
             _subscriptions: subscriptions,
@@ -204,6 +207,7 @@ impl Robos {
 
     pub fn log_out(&mut self, reason: Option<SharedString>, cx: &mut Context<Self>) {
         self.settings.key.clear();
+        self.end_speech(cx);
         self.access.clear();
         (self.panel, self.picker, self.menu) = (None, None, true);
         platform::save(&self.settings);
@@ -481,6 +485,7 @@ impl Robos {
     fn open(&mut self, session: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.chat.as_ref().is_none_or(|chat| chat.session != session) {
             self.close_views(window);
+            self.stop_reading(cx);
             self.chat = Some(Chat::new(session));
             self.changes.clear(cx);
             self.files = Files::default();
@@ -522,7 +527,7 @@ impl Robos {
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.message.read(cx).value().trim().to_string();
         // Without a connection the text stays in the field.
-        if text.is_empty() || self.send.is_none() || !self.may_edit() {
+        if text.is_empty() || self.send.is_none() || self.speech.is_hearing() || !self.may_edit() {
             return;
         }
         self.message.update(cx, |state, cx| state.set_value("", window, cx));
@@ -571,6 +576,8 @@ impl Robos {
 
     pub fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
         self.language = language;
+        // The voice speaks the language of the user.
+        self.end_speech(cx);
         self.settings.language = language.code().into();
         platform::save(&self.settings);
         let hint = language.get("message_hint");
@@ -1106,39 +1113,44 @@ impl Robos {
                 cx.notify();
             }))
         };
-        v_flex().size_full().min_w_0().child(chat.render(self.language, self.may_edit(), cx)).when(self.may_edit(), |view| {
-            view.child(
-                v_flex()
-                    .p_2()
-                    .gap_2()
-                    .bg(cx.theme().sidebar)
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(Textarea::new(&self.message).aria_label(text("message")))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(agent("agent-claude", Agent::Claude, cx))
-                            .child(agent("agent-codex", Agent::Codex, cx))
-                            .children(self.model_button(cx))
-                            .child(div().flex_1())
-                            .when(busy, |row| {
-                                let session = chat.session.clone();
-                                row.child(Button::new("stop").small().danger().label(text("stop")).on_click(cx.listener(
-                                    move |this, _, _, _| this.call(Call::Stop { session: session.clone() }, Pending::Nothing),
-                                )))
-                            })
-                            .child(
-                                Button::new("send")
-                                    .small()
-                                    .primary()
-                                    .disabled(self.send.is_none())
-                                    .label(text("send"))
-                                    .on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx))),
-                            ),
-                    ),
-            )
-        })
+        v_flex().size_full().min_w_0().child(chat.render(self.language, self.may_edit(), self.speech.reading(), cx)).when(
+            self.may_edit(),
+            |view| {
+                view.child(
+                    v_flex()
+                        .p_2()
+                        .gap_2()
+                        .bg(cx.theme().sidebar)
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(Textarea::new(&self.message).aria_label(text("message")).disabled(self.speech.is_hearing()))
+                        .children(self.render_speech(cx))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(agent("agent-claude", Agent::Claude, cx))
+                                .child(agent("agent-codex", Agent::Codex, cx))
+                                .children(self.model_button(cx))
+                                .child(div().flex_1())
+                                .when(busy, |row| {
+                                    let session = chat.session.clone();
+                                    row.child(Button::new("stop").small().danger().label(text("stop")).on_click(cx.listener(
+                                        move |this, _, _, _| this.call(Call::Stop { session: session.clone() }, Pending::Nothing),
+                                    )))
+                                })
+                                .child(self.dictate_button(cx))
+                                .child(
+                                    Button::new("send")
+                                        .small()
+                                        .primary()
+                                        .disabled(self.send.is_none() || self.speech.is_hearing())
+                                        .label(text("send"))
+                                        .on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx))),
+                                ),
+                        ),
+                )
+            },
+        )
     }
 }
 

@@ -36,7 +36,7 @@ RUN set -eu; apt-get update; apt-get install -y --no-install-recommends ca-certi
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target,id=web \
-    cd crates/ui && trunk build --locked --dist /web && gzip -k9 /web/*.wasm /web/*.js
+    cd crates/ui && trunk build --locked --dist /web && gzip -k9 /web/*.wasm /web/*.js /web/voice/*/*.wasm /web/voice/*/*.js
 
 FROM debian:13-slim
 

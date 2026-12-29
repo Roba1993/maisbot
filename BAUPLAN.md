@@ -276,3 +276,15 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 - Plugins sind ExS-Skripte in einer WebAssembly-Umgebung, mit Grenzen für Zeit, Speicher und erreichbare Adressen. Sie bieten Werkzeuge an, reagieren auf das Ende einer Aufgabe oder laufen regelmäßig.
 - robos ist selbst ein MCP-Server, für die eigenen KIs und mit einem eigenen Schlüssel für andere Programme.
 - Offen: Anmeldung an MCP-Servern über den Browser (OAuth), Plugins mit eigener Oberfläche, eine Sammlung fertiger Plugins.
+
+## 14. Sprache
+
+Vorlesen und Diktieren kommen aus Exolynk (`lynk-voice`) und liegen als eigenes Paket in `crates/voice`. Gleich
+geblieben sind Modelle, Stimme und Bedienung: Nichts startet von selbst, erkannter Text lässt sich vor dem Senden
+ändern, und während des Diktats wird nicht vorgelesen. Anders als dort:
+
+- **Browser und native App nutzen denselben Kern.** Im Browser rechnet ein Web Worker, in der App ein Thread. Die
+  Erkennung läuft auf der Grafikeinheit, über WebGPU oder nativ.
+- **Der Klang der Stimme entsteht im Kern** statt mit Bausteinen des Browsers, damit er überall gleich ist.
+- **Die Modelle kommen vom Hub.** Er lädt sie beim ersten Gebrauch einmal, prüft die Prüfsummen und behält sie. Browser
+  sprechen so weiter nur mit dem Hub, und die Quelle ist einstellbar.

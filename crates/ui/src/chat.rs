@@ -2,13 +2,13 @@
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     text::{TextView, TextViewState},
     v_flex,
 };
-use gpui_kit::{prelude::*, *};
+use gpui_kit::{assets::IconName, prelude::*, *};
 use robos_api::{Agent, Entry, Permission, Record};
 
 use crate::{app::Robos, panels::short, text::Language};
@@ -19,7 +19,12 @@ enum Item {
         agent: Agent,
         text: Entity<TextViewState>,
     },
-    Text(Entity<TextViewState>),
+    Text {
+        /// Number of the entry.
+        seq: i64,
+        source: SharedString,
+        text: Entity<TextViewState>,
+    },
     /// What the agent did between two texts.
     Tools {
         steps: Rc<Vec<SharedString>>,
@@ -74,7 +79,7 @@ impl Chat {
         let line = |key, detail: String, bad| Item::Line { key, detail: detail.into(), bad };
         let item = match record.entry {
             Entry::User { agent, text } => Item::User { agent, text: markdown(&text) },
-            Entry::Text { text } => Item::Text(markdown(&text)),
+            Entry::Text { text } => Item::Text { seq: record.seq, text: markdown(&text), source: text.into() },
             Entry::Tool { name, detail } => {
                 let step = SharedString::from(format!("{name} {detail}"));
                 if let Some(Item::Tools { steps, .. }) = self.items.last_mut() {
@@ -126,7 +131,13 @@ impl Chat {
         }
     }
 
-    pub fn render(&self, language: Language, may_answer: bool, cx: &mut Context<Robos>) -> impl IntoElement + use<> {
+    pub fn render(
+        &self,
+        language: Language,
+        may_answer: bool,
+        reading: Option<(i64, bool)>,
+        cx: &mut Context<Robos>,
+    ) -> impl IntoElement + use<> {
         let items = Rc::new(self.items.clone());
         let robos = cx.entity().downgrade();
         list(self.list.clone(), move |ix, _, cx| {
@@ -148,7 +159,25 @@ impl Chat {
                             .child(TextView::new(text).selectable(true)),
                     )
                     .into_any_element(),
-                Item::Text(text) => row.child(TextView::new(text).selectable(true)).into_any_element(),
+                Item::Text { seq, source, text } => {
+                    let (seq, source, robos) = (*seq, source.clone(), robos.clone());
+                    let state = reading.filter(|(entry, _)| *entry == seq);
+                    let (icon, hint) =
+                        if state.is_some() { (IconName::Square, "read_stop") } else { (IconName::Volume2, "read_aloud") };
+                    let read = Button::new(("read", ix)).xsmall().ghost().icon(Icon::new(icon)).tooltip(language.get(hint));
+                    let read = read.selected(state.is_some_and(|(_, heard)| heard)).on_click(move |_, window, cx| {
+                        _ = robos.update(cx, |this, cx| this.read_aloud(seq, source.clone(), window, cx));
+                    });
+                    row.child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_start()
+                            .child(div().flex_1().min_w_0().child(TextView::new(text).selectable(true)))
+                            .child(read),
+                    )
+                    .into_any_element()
+                }
                 Item::Tools { steps, open } => {
                     let robos = robos.clone();
                     let tools = if steps.len() == 1 { "tools_one" } else { "tools" };

@@ -341,7 +341,7 @@ impl Robos {
             let lines = edit.log.iter().rev().map(|line| {
                 v_flex()
                     .w_full()
-                    .child(self.hint(ago(line.at, self.language).into(), cx))
+                    .child(self.hint(ago(line.at, self.language), cx))
                     .child(div().text_sm().font_family(cx.theme().mono_font_family.clone()).child(line.text.clone()))
             });
             v_flex()

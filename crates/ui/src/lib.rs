@@ -11,6 +11,7 @@ mod folders;
 mod look;
 mod panels;
 mod platform;
+mod speech;
 mod text;
 mod typing;
 
@@ -18,7 +19,7 @@ use std::borrow::Cow;
 
 use gpui_kit::{prelude::*, *};
 
-gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, Folder, FolderOpen, Settings, Sun, Moon]);
+gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, Folder, FolderOpen, Settings, Sun, Moon, Mic, Square, Volume2]);
 
 pub fn launch(cx: &mut App) {
     gpui_kit::init(cx);

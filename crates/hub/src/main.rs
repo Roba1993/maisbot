@@ -13,6 +13,7 @@ mod plugins;
 mod preview;
 mod runner_link;
 mod turns;
+mod voice;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -88,6 +89,7 @@ struct Hub {
     bridge: watch::Sender<Option<mpsc::UnboundedSender<ToBridge>>>,
     state: Mutex<HubState>,
     plugins: plugins::Plugins,
+    models: Arc<voice::Models>,
 }
 
 #[derive(Default)]
@@ -152,7 +154,7 @@ fn random_code() -> String {
 }
 
 impl Hub {
-    fn new(auth: Auth, db: Db, files: Files, preview_port: u16, max_agents: usize) -> Result<Arc<Self>> {
+    fn new(auth: Auth, db: Db, files: Files, models: voice::Models, preview_port: u16, max_agents: usize) -> Result<Arc<Self>> {
         db.first_user()?;
         let (runners, bridge) = (Default::default(), watch::Sender::new(None));
         Ok(Arc::new(Self {
@@ -167,6 +169,7 @@ impl Hub {
             bridge,
             state: Default::default(),
             plugins: Default::default(),
+            models: Arc::new(models),
         }))
     }
 
@@ -746,6 +749,7 @@ fn app(hub: Arc<Hub>) -> Router {
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(hub.clone(), require_key))
         .route("/mcp", post(own::serve))
+        .route("/voice-models/{*name}", get(voice::serve))
         .route("/runner", get(runner_socket))
         .route("/client", get(client_socket))
         .merge(auth::routes())
@@ -756,7 +760,7 @@ fn app(hub: Arc<Hub>) -> Router {
 fn interface(app: Router, folder: Option<&Path>) -> Router {
     let Some(folder) = folder else { return app };
     // Only the hub itself may give this page code or receive data from it.
-    let policy = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; connect-src 'self'; \
+    let policy = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; \
                   style-src 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; \
                   frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
     let header = |name, value| SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value));
@@ -805,6 +809,7 @@ async fn main() -> Result<()> {
         Auth::new(&origin, behind_proxy, &data)?,
         Db::open(&data.join("robos.db"))?,
         Files::new(&data.join("files"))?,
+        voice::Models::new(data.join("voice"), env::var("ROBOS_VOICE_URL").ok()),
         preview_port,
         max_agents,
     )?;
@@ -851,7 +856,15 @@ mod tests {
         let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let folder = env::temp_dir().join(format!("robos-hub-{}-{count}", std::process::id()));
         let auth = Auth::new("http://localhost:8470", false, &folder).unwrap();
-        let hub = Hub::new(auth, Db::memory(), Files::new(&folder.join("files")).unwrap(), 0, 8).unwrap();
+        let hub = Hub::new(
+            auth,
+            Db::memory(),
+            Files::new(&folder.join("files")).unwrap(),
+            voice::Models::new(folder.join("voice"), Some(String::new())),
+            0,
+            8,
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let app = app(hub.clone()).into_make_service_with_connect_info::<SocketAddr>();
@@ -905,6 +918,9 @@ mod tests {
             }
         }
         assert!(first_line(&address, "/api/status", &app).await.contains("200"));
+        for (key, name, answer) in [("wrong", "vocab.txt.br", "401"), (&app, "secret", "404"), (&app, "vocab.txt.br", "502")] {
+            assert!(first_line(&address, &format!("/voice-models/nemotron-3/{name}"), key).await.contains(answer), "{name}");
+        }
         // Let in, but this is no WebSocket.
         assert!(first_line(&address, "/runner", &runner).await.contains("400"));
     }

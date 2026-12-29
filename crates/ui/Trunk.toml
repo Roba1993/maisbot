@@ -1,0 +1,3 @@
+[[hooks]]
+stage = "post_build"
+command = "../voice/build-worker.sh"

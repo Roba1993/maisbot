@@ -276,6 +276,12 @@ impl Hub {
         self.caller(key).filter(|caller| caller.kind == AccessKind::Browser)
     }
 
+    /// Enough for files that hold no secret. Browsers tell no origin when they load one.
+    pub fn logged_in(&self, headers: &HeaderMap) -> bool {
+        let browser = || cookies(headers).find(|(name, _)| *name == COOKIE_NAME).and_then(|(_, key)| self.caller(key));
+        self.bearer(headers).or_else(browser).is_some_and(|who| matches!(who.kind, AccessKind::App | AccessKind::Browser))
+    }
+
     /// Waits until the key no longer counts.
     pub async fn revoked(&self, key: &str) {
         let mut changed = self.auth.changed.subscribe();

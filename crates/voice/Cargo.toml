@@ -1,0 +1,60 @@
+[package]
+name = "robos-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Speech output and recognition, computed on the device of the user"
+
+[lints]
+workspace = true
+
+[features]
+# Beside the interface: starts the workers, plays the voice and records the microphone. The native app needs `compute` too.
+client = ["dep:futures", "dep:thiserror", "dep:gloo-timers", "dep:cpal"]
+# Text preparation and speech model.
+engine = ["dep:thiserror", "dep:fancy-regex", "dep:unicode-normalization", "dep:ptts", "dep:xn"]
+# The worker around the engine and the recognition.
+compute = ["engine", "dep:futures", "dep:getrandom", "dep:reqwest", "dep:tract-gpu", "dep:tract-onnx", "dep:tract-wgpu"]
+
+[dependencies]
+futures = { version = "0.3", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror = { version = "2", optional = true }
+
+# text preparation
+fancy-regex = { version = "0.17", optional = true }
+unicode-normalization = { version = "0.1", optional = true }
+
+# speech model
+ptts = { version = "=0.10.1", features = ["hf"], optional = true }
+xn = { version = "0.2.16", optional = true }
+
+# speech recognition. The part for graphics units is young and may change with every version.
+tract-gpu = { version = "=0.23.12", optional = true }
+tract-onnx = { version = "=0.23.12", default-features = false, optional = true }
+tract-wgpu = { version = "=0.23.12", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cpal = { version = "0.17", optional = true }
+reqwest = { workspace = true, features = ["blocking", "brotli"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"], optional = true }
+gloo-timers = { version = "0.4", features = ["futures"], optional = true }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AudioBuffer", "AudioBufferSourceNode", "AudioContext", "AudioContextOptions", "AudioContextState", "AudioDestinationNode",
+    "AudioNode", "AudioScheduledSourceNode", "AudioWorklet", "AudioWorkletNode", "AudioWorkletNodeOptions", "BaseAudioContext",
+    "Blob", "Cache", "CacheStorage", "DedicatedWorkerGlobalScope", "DomException", "ErrorEvent",
+    "FileReaderSync", "Headers", "MediaDevices", "MediaStream", "MediaStreamAudioSourceNode", "MediaStreamConstraints",
+    "MediaStreamTrack", "MediaTrackConstraints", "MessageChannel", "MessageEvent", "MessagePort", "Navigator", "Performance",
+    "ReadableStream", "ReadableStreamDefaultReader", "RequestCache", "RequestInit", "Response", "Window", "Worker",
+    "WorkerGlobalScope", "WorkerNavigator", "WorkerOptions", "WorkerType",
+] }
+
+[dev-dependencies]
+serde.workspace = true
