@@ -118,6 +118,8 @@ impl Permissions {
     /// A connector that changed has to be allowed again.
     pub fn forget_connector(&mut self, connector: &str) {
         self.allowed.retain(|(_, known, _)| known != connector);
+        // Nobody can answer for something that is no longer the same. This counts as a no.
+        self.open.retain(|_, question| question.connector != connector);
     }
 }
 
@@ -586,6 +588,7 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{login, start};
 
     #[test]
     fn tool_names_are_short_and_unique() {
@@ -610,6 +613,75 @@ mod tests {
         assert!(header("a\nb").is_err());
         assert_eq!(variable("TOKEN=a=b").unwrap(), ("TOKEN", "a=b"));
         assert!(variable("a b=c").is_err() && variable("abc").is_err() && variable("1A=c").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn questions_belong_to_the_owner_of_the_connector() {
+        let (_, hub) = start().await;
+        let (who, _) = login(&hub, AccessKind::App, None);
+        let ask = |id: &str| {
+            let (answer, answered) = oneshot::channel();
+            let question = Question {
+                session: "s".into(),
+                owner: who.user.clone(),
+                connector: "c".into(),
+                tool: "write".into(),
+                answer,
+            };
+            hub.state.lock().unwrap().permissions.open.insert(id.into(), question);
+            answered
+        };
+        let allowed = || hub.state.lock().unwrap().permissions.allowed.len();
+
+        let answered = ask("1");
+        let other = Caller { user: "other".into(), key: String::new(), kind: AccessKind::App, device: None };
+        assert!(hub.permit(&other, "s", "1", Permission::Session).is_err());
+        assert!(hub.permit(&who, "another session", "1", Permission::Session).is_err());
+        assert_eq!(allowed(), 0);
+        assert!(hub.permit(&who, "s", "1", Permission::Session).is_ok());
+        assert!(answered.await.unwrap());
+        assert_eq!(allowed(), 1);
+
+        // After a change everything has to be asked again, also what is open right now.
+        let answered = ask("2");
+        hub.state.lock().unwrap().permissions.forget_connector("other");
+        assert_eq!(allowed(), 1);
+        hub.state.lock().unwrap().permissions.forget_connector("c");
+        assert_eq!(allowed(), 0);
+        assert!(answered.await.is_err());
+        assert!(hub.permit(&who, "s", "2", Permission::Session).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reading_in_other_projects_is_asked() {
+        let (_, hub) = start().await;
+        let (who, _) = login(&hub, AccessKind::App, None);
+        let mut sessions = Vec::new();
+        for name in ["a", "b"] {
+            let project = own::call(&hub, &who, None, None, "create_project", &json!({"name": name})).await.unwrap();
+            let project = project.rsplit(' ').next().unwrap();
+            for title in ["one", "two"] {
+                let args = json!({"project": project, "title": title});
+                let session = own::call(&hub, &who, None, None, "create_session", &args).await.unwrap();
+                sessions.push(session.rsplit(' ').next().unwrap().to_owned());
+            }
+        }
+        let offer = |ask| Offer {
+            spec: ToolSpec { name: "robos__read_history".into(), description: String::new(), schema: "{}".into() },
+            name: "read_history".into(),
+            ask,
+            asks: false,
+            connector: "c".into(),
+            owner: who.user.clone(),
+            source: Arc::new(Source::Hub(who.clone(), None)),
+        };
+        let asks = |ask, other: &str| {
+            let Value::Object(arguments) = json!({"session": other}) else { unreachable!() };
+            hub.reads_elsewhere(&offer(ask), &sessions[0], &arguments)
+        };
+        assert!(!asks(AskWhen::Changes, &sessions[1]));
+        assert!(asks(AskWhen::Changes, &sessions[2]));
+        assert!(!asks(AskWhen::Never, &sessions[2]));
     }
 
     #[test]

@@ -665,6 +665,18 @@ fn on_time() -> Any | Error { ret robos::log("time"); }
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_endless_main_is_only_tried_once() {
+        let plugins = Plugins::default();
+        let broken = stored("u", "fn main() { while true {} }");
+        assert!(plugins.load(&broken).await.is_err());
+        let start = Instant::now();
+        assert!(plugins.load(&broken).await.is_err());
+        assert!(start.elapsed() < Duration::from_millis(50));
+        // Another source gets its chance at once.
+        assert!(plugins.load(&stored("u", "fn main() { ret {}; }")).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn mistakes_are_explained() {
         let plugins = Plugins::default();
         for (source, part) in [
