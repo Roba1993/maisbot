@@ -222,20 +222,17 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
                 None => None,
             })
         }
-        Call::ChangeProject { project, name, network, machine, port } => {
+        Call::ChangeProject { project, name, network, machine } => {
             hub.may_project(who, &project, Role::Owner)?;
             check_name(&name)?;
             check_network(&network)?;
-            if port == Some(0) {
-                return Err(bad_request("a port is a number from 1 to 65535"));
-            }
             if machine && hub.db.chats(&who.user)? == project {
                 return Err(bad_request("chats without a project have no files"));
             }
             if !machine && hub.db.folder(&project)?.is_some() {
                 return Err(bad_request("a project with a folder needs its files"));
             }
-            hub.db.change_project(&project, name.trim(), &network, machine, port)?;
+            hub.db.change_project(&project, name.trim(), &network, machine)?;
             Reply::Nothing
         }
         Call::RenameSession { session, title } => {

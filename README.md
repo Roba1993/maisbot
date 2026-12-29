@@ -123,6 +123,7 @@ Autostart keeps the variables that are set at that moment. `robos-runner autosta
 | `ROBOS_DEVICE` | Name of the device | host name |
 | `ROBOS_MAX_VMS` | VMs that may run at the same time; unused ones stop to make room | 4 |
 | `ROBOS_VM_CPUS`, `ROBOS_VM_MEMORY` | Size of each VM | 2, 2G |
+| `ROBOS_VM_PREFIX` | Start of the VM names; a second runner on the same computer needs another one, or they stop the VMs of each other | `robos-s-` |
 
 To make projects from folders of the device, allow each folder once on the device itself. The hub reaches
 nothing else outside of the VMs:
@@ -151,9 +152,8 @@ texts from the internet could lead an agent to change something there. All of th
 afterwards. The agent itself still reaches its model. A site that shares its
 servers with others can be used to get around such a list, so it lowers the risk but does not remove it.
 
-A web server in a VM opens in your own browser with *Open outside* in the browser tab. The port belongs to the project:
-set it in its settings, or choose it when you open a preview for the first time. The button is filled while a server
-answers there.
+A web server in a VM opens in your own browser with *Open outside* in the browser tab. robos finds its port by itself;
+the button is filled while a server runs. If there are several, you choose one.
 
 Under Load the interface shows what each device and each running VM uses: processor, memory, disk and network, with
 the last 10 minutes. The bar at the bottom shows the VM of the open session.

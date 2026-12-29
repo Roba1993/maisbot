@@ -117,6 +117,7 @@ struct HubState {
     tokens: HashMap<String, Grant>,
     permissions: Permissions,
     previews: preview::Targets,
+    servers: preview::Servers,
     syncs: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 

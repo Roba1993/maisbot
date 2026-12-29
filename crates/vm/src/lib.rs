@@ -30,12 +30,15 @@ pub struct Limits {
 
 pub struct Microsandbox {
     pub limits: Limits,
+    /// Runners on the same computer need different ones, or they stop the VMs of each other.
+    pub prefix: String,
 }
 
 const IMAGE: &str = "debian:13-slim";
 /// Change the number whenever base.sh or a file in guest/ changes.
 const BASE: &str = "robos-base-3";
-const PREFIX: &str = "robos-s-";
+/// What the names of the VMs begin with, unless the runner has a setting for it.
+pub const PREFIX: &str = "robos-s-";
 
 /// The setup of the base VM with the programs that it installs.
 fn base_script() -> String {
@@ -91,10 +94,10 @@ struct Metrics {
     uptime_secs: f64,
 }
 
-fn parse_metrics(json: &str) -> Result<Vec<(String, Load)>> {
+fn parse_metrics(prefix: &str, json: &str) -> Result<Vec<(String, Load)>> {
     let all: Vec<Metrics> = serde_json::from_str(json).context("unreadable measurements of msb")?;
     let load = |vm: Metrics| {
-        let name = vm.name.strip_prefix(PREFIX)?.to_owned();
+        let name = vm.name.strip_prefix(prefix)?.to_owned();
         let disk = vm.upper_used_bytes.unwrap_or_default();
         let load = Load {
             cpu: (vm.cpu_percent / f64::from(vm.cpus.max(1))).round().clamp(0., 100.) as u8,
@@ -112,11 +115,12 @@ fn parse_metrics(json: &str) -> Result<Vec<(String, Load)>> {
     Ok(all.into_iter().filter_map(load).collect())
 }
 
-fn valid(name: &str) -> Result<String> {
+/// The name of the VM. The prefix comes from the device itself.
+fn valid(prefix: &str, name: &str) -> Result<String> {
     if name.is_empty() || name.len() > 40 || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
         bail!("invalid VM name");
     }
-    Ok(format!("{PREFIX}{name}"))
+    Ok(format!("{prefix}{name}"))
 }
 
 async fn msb(args: &[&str]) -> Result<String> {
@@ -158,7 +162,7 @@ impl VmRuntime for Microsandbox {
     }
 
     async fn remove(&self, name: &str) -> Result<()> {
-        let vm = valid(name)?;
+        let vm = valid(&self.prefix, name)?;
         let Some((_, running)) = parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) else { return Ok(()) };
         if running {
             msb(&["stop", &vm]).await?;
@@ -167,7 +171,7 @@ impl VmRuntime for Microsandbox {
     }
 
     async fn ensure(&self, name: &str, reach: &Network) -> Result<bool> {
-        let vm = valid(name)?;
+        let vm = valid(&self.prefix, name)?;
         match parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) {
             Some((_, true)) => {}
             Some((_, false)) => drop(msb(&["start", &vm]).await?),
@@ -197,22 +201,22 @@ impl VmRuntime for Microsandbox {
     }
 
     async fn stop(&self, name: &str) -> Result<()> {
-        msb(&["stop", &valid(name)?]).await.map(drop)
+        msb(&["stop", &valid(&self.prefix, name)?]).await.map(drop)
     }
 
     async fn running(&self) -> Result<Vec<String>> {
         let list = parse_list(&msb(&["ls"]).await?);
-        Ok(list.into_iter().filter(|(_, up)| *up).filter_map(|(n, _)| n.strip_prefix(PREFIX).map(Into::into)).collect())
+        Ok(list.into_iter().filter(|(_, up)| *up).filter_map(|(n, _)| n.strip_prefix(&self.prefix).map(Into::into)).collect())
     }
 
     async fn load(&self) -> Result<Vec<(String, Load)>> {
-        parse_metrics(&msb(&["metrics", "--format", "json"]).await?)
+        parse_metrics(&self.prefix, &msb(&["metrics", "--format", "json"]).await?)
     }
 
     fn command(&self, name: &str, spec: &ExecSpec) -> Command {
         let mut command = Command::new("msb");
         // An invalid name cannot match any VM, so msb reports the error.
-        let vm = valid(name).unwrap_or_else(|_| format!("{PREFIX}invalid"));
+        let vm = valid(&self.prefix, name).unwrap_or_else(|_| format!("{}invalid", self.prefix));
         command.args(["exec", "-q", "--stream", "-u", "agent", "-w", &spec.cwd, &vm, "--"]).args(&spec.argv).kill_on_drop(true);
         command
     }
@@ -241,9 +245,9 @@ mod tests {
 
     #[test]
     fn names_cannot_smuggle_options() {
-        assert!(valid("abc123").is_ok());
+        assert!(valid(PREFIX, "abc123").is_ok());
         for bad in ["", "--help", "a b", "../x", "A"] {
-            assert!(valid(bad).is_err(), "{bad}");
+            assert!(valid(PREFIX, bad).is_err(), "{bad}");
         }
     }
 
@@ -255,7 +259,7 @@ mod tests {
                 "upper_free_bytes":4,"net_rx_bytes":1,"net_tx_bytes":2,"uptime_secs":9.5,"more":null}}"#
             )
         };
-        let found = parse_metrics(&format!("[{},{}]", vm("robos-s-a"), vm("other"))).unwrap();
+        let found = parse_metrics(PREFIX, &format!("[{},{}]", vm("robos-s-a"), vm("other"))).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].0.as_str(), found[0].1.cpu, found[0].1.disk_total, found[0].1.uptime), ("a", 49, 7, 9));
     }

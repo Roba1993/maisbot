@@ -128,13 +128,6 @@ impl Hub {
         find("project", name, self.overview()?.projects, |project| vec![project.id.clone(), project.name.clone()])
     }
 
-    /// Where the web server of the session listens, as set for its project.
-    pub fn port_of(&self, session: &str) -> Result<Option<u16>> {
-        let Overview { sessions, projects, .. } = self.overview()?;
-        let session = sessions.into_iter().find(|info| info.id == session);
-        Ok(session.and_then(|session| projects.into_iter().find(|project| project.id == session.project)?.port))
-    }
-
     pub fn device(&self, name: &str) -> Result<String> {
         let device = find("device", name, self.overview()?.devices, |device| vec![device.id.clone(), device.name.clone()])?;
         Ok(device.id)

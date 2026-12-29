@@ -39,10 +39,9 @@ pub const TABS: [(Kind, &str); 4] =
 pub struct Panel {
     pub kind: Kind,
     pub name: Entity<InputState>,
-    /// These three are only used for a project.
+    /// These two are only used for a project.
     pub network: NetworkForm,
     pub machine: bool,
-    pub port: Entity<InputState>,
     /// Where a session is to move.
     pub device: Option<String>,
     /// Deleting needs a second click.
@@ -107,9 +106,7 @@ impl Panel {
         let network = project.map(|project| project.network.clone()).unwrap_or_default();
         let network = NetworkForm::new(network, window, cx);
         let machine = project.is_none_or(|project| project.machine);
-        let port = project.and_then(|project| project.port).map(|port| port.to_string()).unwrap_or_default();
-        let port = cx.new(|cx| InputState::new(window, cx).placeholder("3000").default_value(port));
-        Self { kind, name, network, machine, port, device: None, confirm: false, busy: false, usage: Default::default() }
+        Self { kind, name, network, machine, device: None, confirm: false, busy: false, usage: Default::default() }
     }
 
     /// The empty page with its title.
@@ -177,12 +174,6 @@ impl Panel {
                     self.network.render(owner, find, language, cx)
                 });
                 let muted = cx.theme().muted_foreground;
-                let port = self.machine.then(|| {
-                    let input = Input::new(&self.port).disabled(!owner).aria_label(text("preview_port"));
-                    let hint = div().w_full().text_sm().text_color(muted).child(text("preview_port_hint"));
-                    let title = v_flex().w_full().items_start().gap_1().child(text("preview_port"));
-                    title.child(div().w(px(96.)).child(input)).child(hint)
-                });
                 page.child(div().w(px(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("project_name"))))
                     .children(
                         project.folder.as_ref().map(|folder| {
@@ -190,7 +181,6 @@ impl Panel {
                         }),
                     )
                     .children(machine)
-                    .children(port)
                     .children(network)
                     .when(owner, |page| {
                         page.child(self.save(language, cx)).child(self.delete("delete_project_hint", language, error, cx))

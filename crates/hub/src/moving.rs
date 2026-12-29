@@ -71,7 +71,7 @@ impl Hub {
             *link.ready(session).lock().await = false;
             // If it does not arrive, the device hears it with its next connection.
             link.remove_vm(session).await.ok();
-            // Two runners on one computer share their VMs, so the new one must not start before the old one is gone.
+            // Two runners on one computer can share their VMs, so the new one must not start before the old one is gone.
             let mut changes = self.db.changed.subscribe();
             let gone = async {
                 while self.db.removals(&link.id)?.iter().any(|gone| gone == session) {

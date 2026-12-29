@@ -1,7 +1,7 @@
 //! Shows servers of a VM in the user's own browser. Their pages are untrusted, so they have an own port
 //! and with it an own origin: they can neither read the login of the interface nor act in its name.
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::Duration,
 };
@@ -30,6 +30,7 @@ use crate::{
     ApiError, Hub,
     auth::{self, Caller, cookies},
     random_code,
+    runner_link::Link,
 };
 
 const COOKIE_NAME: &str = "robos_preview";
@@ -49,6 +50,8 @@ pub struct Target {
 }
 
 pub type Targets = HashMap<String, Target>;
+/// By session: the ports with a server, and whether it speaks HTTP.
+pub type Servers = HashMap<String, BTreeMap<u16, bool>>;
 
 /// Allows the user's browser to open the port. Returns the path to start with.
 pub fn open(hub: &Hub, who: &Caller, session: &str, port: u16) -> Result<String, ApiError> {
@@ -114,29 +117,58 @@ fn no_answer(port: u16, ports: &[u16], german: bool) -> String {
         }
         (false, true, false) => format!("Nothing runs on port {port} in the VM. Start a server there and load this page again."),
         (false, false, true) => {
-            format!("Auf Port {port} läuft in der VM nichts. Server gibt es auf: {others}. Ändere den Port in robos.")
+            format!("Auf Port {port} läuft in der VM nichts. Server gibt es auf: {others}. Öffne die Vorschau in robos neu.")
         }
         (false, false, false) => {
-            format!("Nothing runs on port {port} in the VM. There are servers on: {others}. Change the port in robos.")
+            format!("Nothing runs on port {port} in the VM. There are servers on: {others}. Open the preview in robos again.")
         }
     }
 }
 
-/// The ports of the session's VM that `connect` reaches. None if the VM does not run.
+/// Asks every port for its head only. A slow server counts too, because databases and the like answer at once.
+const PROBE: &str =
+    r#"for p; do (curl -sI -o /dev/null -m 3 "http://localhost:$p/"; case $? in 0|28) echo "$p";; esac) & done; wait"#;
+
+/// The ports of the session's VM with a web server. None if the VM does not run.
 pub async fn ports(hub: &Hub, session: &str) -> Result<Vec<u16>> {
-    let Some((device, _)) = hub.db.device_of(session)? else { return Ok(Vec::new()) };
-    let Some(link) = hub.runners.borrow().get(&device).cloned() else { return Ok(Vec::new()) };
+    let found = reachable(hub, session).await;
+    let Some((link, ports)) = found.as_ref().ok().and_then(Option::as_ref) else {
+        hub.state.lock().unwrap().servers.remove(session);
+        return found.map(|_| Vec::new());
+    };
+    // Every server is asked only once, so its log stays readable.
+    let known = hub.state.lock().unwrap().servers.get(session).cloned().unwrap_or_default();
+    let new: Vec<String> = ports.iter().filter(|port| !known.contains_key(port)).map(u16::to_string).collect();
+    let mut web = String::new();
+    if !new.is_empty() {
+        let probe = ["sh", "-c", PROBE, "probe"].into_iter().map(String::from).chain(new);
+        let result = link.open(session, ExecSpec::new(probe)).await?.collect(&[][..], 64 * 1024).await?;
+        web = String::from_utf8_lossy(&result.stdout).into_owned();
+    }
+    let answers = |port: &u16| web.lines().any(|line| line.parse() == Ok(*port));
+    let servers: BTreeMap<u16, bool> =
+        ports.iter().map(|port| (*port, known.get(port).copied().unwrap_or_else(|| answers(port)))).collect();
+    let web = servers.iter().filter(|(_, web)| **web).map(|(port, _)| *port).collect();
+    hub.state.lock().unwrap().servers.insert(session.into(), servers);
+    Ok(web)
+}
+
+/// The ports that `connect` reaches; nothing if the VM does not run.
+async fn reachable(hub: &Hub, session: &str) -> Result<Option<(Arc<Link>, BTreeSet<u16>)>> {
+    let Some((device, _)) = hub.db.device_of(session)? else { return Ok(None) };
+    let Some(link) = hub.runners.borrow().get(&device).cloned() else { return Ok(None) };
     // Locked while the VM starts.
     if !link.ready(session).try_lock().is_ok_and(|ready| *ready) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let spec = ExecSpec::new(["cat", "/proc/net/tcp", "/proc/net/tcp6"]);
     let result = link.open(session, spec).await?.collect(&[][..], 1024 * 1024).await?;
-    Ok(listening(&String::from_utf8_lossy(&result.stdout)))
+    let ports = listening(&String::from_utf8_lossy(&result.stdout));
+    Ok(Some((link, ports)))
 }
 
 /// Reads the tables of the kernel. Only servers that `localhost` reaches count.
-fn listening(tables: &str) -> Vec<u16> {
+fn listening(tables: &str) -> BTreeSet<u16> {
     const LISTENS: &str = "0A";
     // 127.0.0.1, all of IPv4, all of IPv6, ::1 and 127.0.0.1 as IPv6, in the byte order of the VM.
     const LOCAL: [&str; 5] = [
@@ -152,8 +184,7 @@ fn listening(tables: &str) -> Vec<u16> {
         let listens = words.nth(1)? == LISTENS && LOCAL.contains(&address);
         u16::from_str_radix(port, 16).ok().filter(|port| listens && *port != BROWSER)
     });
-    let ports: BTreeSet<u16> = ports.collect();
-    ports.into_iter().collect()
+    ports.collect()
 }
 
 /// A connection to a port of the VM.
@@ -279,7 +310,7 @@ mod tests {
    0: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A
    1: 00000000000000000000000000000000:1F40 00000000000000000000000000000000:0000 0A
 ";
-        assert_eq!(listening(tables), [3000, 8000]);
+        assert_eq!(listening(tables), BTreeSet::from([3000, 8000]));
     }
 
     #[test]

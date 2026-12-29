@@ -24,7 +24,7 @@ use robos_api::{
 use crate::{
     access::AccessView,
     ais::{self, AisView},
-    browser::{Browser, key_input, read_port},
+    browser::{Browser, key_input},
     changes::{Changes, Range},
     chat::Chat,
     connectors::{ConnectorsView, Wanted},
@@ -438,6 +438,8 @@ impl Robos {
                     if self.shows(&session) && self.browser.open {
                         // An error is no news: the VM is perhaps just stopping.
                         self.browser.ports = if let Ok(Reply::Ports(ports)) = result { Some(ports) } else { None };
+                        // Then the button does without a question.
+                        self.browser.asks &= self.browser.ports.as_ref().is_none_or(|ports| ports.len() != 1);
                     }
                 }
                 (Some(Pending::Preview), Ok(Reply::Preview { port, path })) => {
@@ -824,11 +826,7 @@ impl Robos {
                     self.error = Some(self.language.get("internet_hosts_wrong"));
                     return cx.notify();
                 };
-                let Ok(port) = read_port(&panel.port, cx) else {
-                    self.error = Some(self.language.get("port_wrong"));
-                    return cx.notify();
-                };
-                Call::ChangeProject { project, name, network, machine: panel.machine, port }
+                Call::ChangeProject { project, name, network, machine: panel.machine }
             }
             Kind::Session(session) => Call::RenameSession { session, title: name },
         };
@@ -1006,39 +1004,19 @@ impl Robos {
         }
     }
 
-    /// The settings of the open session's project.
-    fn project(&self) -> Option<&ProjectInfo> {
-        let session = self.current()?;
-        self.overview.projects.iter().find(|project| project.id == session.project)
-    }
-
-    /// Opens the project's port in the user's own browser, or asks for a port if nothing can be seen there.
-    pub fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let port = self.project().and_then(|project| project.port);
-        match port {
-            // Before the first answer nobody knows, so it is worth a try.
-            Some(port) if self.browser.serves(port) != Some(false) => self.open_preview(port),
-            _ => self.browser.ask_port(port, window, cx),
+    /// Opens the web server of the VM in the user's own browser. With several or none a small window tells more.
+    pub fn preview(&mut self, cx: &mut Context<Self>) {
+        match self.browser.ports.as_deref() {
+            Some(&[port]) => self.open_preview(port, cx),
+            _ => self.browser.asks = true,
         }
         cx.notify();
     }
 
-    fn open_preview(&mut self, port: u16) {
+    pub fn open_preview(&mut self, port: u16, cx: &mut Context<Self>) {
+        self.browser.asks = false;
         if let Some(chat) = &self.chat {
             self.call(Call::Preview { session: chat.session.clone(), port }, Pending::Preview);
-        }
-    }
-
-    /// Remembers the port for the project and opens it if a server is there.
-    pub fn use_port(&mut self, port: u16, cx: &mut Context<Self>) {
-        self.error = None;
-        if let Some(project) = self.project().filter(|project| project.role >= Role::Owner && project.port != Some(port)) {
-            let ProjectInfo { id, name, network, machine, .. } = project.clone();
-            self.call(Call::ChangeProject { project: id, name, network, machine, port: Some(port) }, Pending::Nothing);
-        }
-        if self.browser.serves(port) != Some(false) {
-            self.browser.asks = false;
-            self.open_preview(port);
         }
         cx.notify();
     }
@@ -1197,7 +1175,7 @@ impl Robos {
                 v_flex().size_full().children(self.folder_bar(cx)).child(view).into_any_element()
             }
             View::Files => self.files.render(self.language, narrow, cx),
-            View::Browser => self.browser.render(self.project().and_then(|project| project.port), self.language, cx),
+            View::Browser => self.browser.render(self.language, cx),
             View::Console => self.console.render(self.language, window, cx),
         };
         let error = self.error.clone().map(|error| {

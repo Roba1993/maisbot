@@ -240,13 +240,12 @@ ALTER TABLE new_removals RENAME TO removals;
 ALTER TABLE projects ADD COLUMN chats INTEGER NOT NULL DEFAULT 0;
 ";
 
-/// Where the web servers of a project listen.
-const PORTS: &str = "
-ALTER TABLE projects ADD COLUMN port INTEGER;
-";
+/// For a short time projects had a port for previews. Now the servers in the VM are found.
+const PORTS: &str = "ALTER TABLE projects ADD COLUMN port INTEGER;";
+const NO_PORTS: &str = "ALTER TABLE projects DROP COLUMN port;";
 
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 10] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES, SEEN, MOVES, PORTS];
+const UPDATES: [&str; 11] = [CONNECTORS, MCP_KEYS, PLUGIN_VALUES, HOSTS, LOGINS, AIS, MACHINES, SEEN, MOVES, PORTS, NO_PORTS];
 
 pub struct Db {
     connection: Mutex<Connection>,
@@ -758,7 +757,7 @@ impl Db {
     pub fn projects(&self, user: &str) -> Result<Vec<ProjectInfo>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine, p.chats, p.port
+                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine, p.chats
                  FROM projects p JOIN members m ON m.project = p.id LEFT JOIN folders f ON f.project = p.id
                  WHERE m.user = ?1 ORDER BY p.created, p.id",
             )?;
@@ -776,7 +775,6 @@ impl Db {
                     network: Network { internet: internet(row.get(5)?, row.get(6)?), local: row.get(7)? },
                     machine: row.get(8)?,
                     chats: row.get(9)?,
-                    port: row.get(10)?,
                 });
             }
             Ok(all)
@@ -864,12 +862,8 @@ impl Db {
         })
     }
 
-    pub fn change_project(&self, project: &str, name: &str, network: &Network, machine: bool, port: Option<u16>) -> Result<()> {
-        self.write(|tx| {
-            change_project(tx, project, name, network, machine)?;
-            tx.execute("UPDATE projects SET port = ?2 WHERE id = ?1", params![project, port])?;
-            Ok(())
-        })
+    pub fn change_project(&self, project: &str, name: &str, network: &Network, machine: bool) -> Result<()> {
+        self.write(|tx| change_project(tx, project, name, network, machine))
     }
 
     pub fn rename_session(&self, session: &str, title: &str) -> Result<()> {
@@ -1375,9 +1369,8 @@ mod tests {
             (Internet::All, false),
         ] {
             let network = Network { internet, local };
-            let port = local.then_some(3000);
-            db.change_project(&project, "a", &network, local, port).unwrap();
-            assert_eq!((known().network, known().machine, known().port), (network.clone(), local, port));
+            db.change_project(&project, "a", &network, local).unwrap();
+            assert_eq!((known().network, known().machine), (network.clone(), local));
             assert_eq!((db.network(&session).unwrap(), db.has_machine(&session).unwrap()), (network, local));
         }
     }

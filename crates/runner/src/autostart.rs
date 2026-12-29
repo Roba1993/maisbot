@@ -6,8 +6,16 @@ use anyhow::{Context, Result, bail, ensure};
 const NAME: &str = "robos-runner";
 const LABEL: &str = "org.robos.runner";
 /// Settings that the started runner keeps.
-const SETTINGS: [&str; 7] =
-    ["PATH", "ROBOS_DEVICE", "ROBOS_MAX_VMS", "ROBOS_RUNNER_DATA", "ROBOS_VM_CPUS", "ROBOS_VM_MEMORY", "RUST_LOG"];
+const SETTINGS: [&str; 8] = [
+    "PATH",
+    "ROBOS_DEVICE",
+    "ROBOS_MAX_VMS",
+    "ROBOS_RUNNER_DATA",
+    "ROBOS_VM_CPUS",
+    "ROBOS_VM_MEMORY",
+    "ROBOS_VM_PREFIX",
+    "RUST_LOG",
+];
 
 enum System {
     Launchd,

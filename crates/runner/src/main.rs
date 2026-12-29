@@ -22,7 +22,7 @@ use robos_protocol::{
     AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, Network, PairRequest, ToRunner, VERSION, VmError, decode,
     encode,
 };
-use robos_vm::{Limits, Microsandbox, VmRuntime};
+use robos_vm::{Limits, Microsandbox, PREFIX, VmRuntime};
 use serde_bytes::ByteBuf;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -450,8 +450,13 @@ async fn main() -> Result<()> {
     let login = Login::load(&data.join("hub.json")).context("not connected yet; run: robos-runner connect <address>")?;
     let device = Device::load(&data)?;
     let limits = Limits { cpus: setting("ROBOS_VM_CPUS", "2").parse()?, memory: setting("ROBOS_VM_MEMORY", "2G") };
+    let prefix = setting("ROBOS_VM_PREFIX", PREFIX);
+    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    if !prefix.starts_with(|c: char| c.is_ascii_lowercase()) || !prefix.ends_with('-') || !prefix.bytes().all(plain) {
+        bail!("ROBOS_VM_PREFIX has only small letters, digits and -, begins with a letter and ends with -");
+    }
     let runner = Arc::new(Runner {
-        vms: Box::new(Microsandbox { limits }),
+        vms: Box::new(Microsandbox { limits, prefix }),
         folders,
         max_vms: setting("ROBOS_MAX_VMS", "4").parse()?,
         usage: Default::default(),
