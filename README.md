@@ -151,6 +151,10 @@ texts from the internet could lead an agent to change something there. All of th
 afterwards. The agent itself still reaches its model. A site that shares its
 servers with others can be used to get around such a list, so it lowers the risk but does not remove it.
 
+A web server in a VM opens in your own browser with *Open outside* in the browser tab. The port belongs to the project:
+set it in its settings, or choose it when you open a preview for the first time. The button is filled while a server
+answers there.
+
 Under Load the interface shows what each device and each running VM uses: processor, memory, disk and network, with
 the last 10 minutes. The bar at the bottom shows the VM of the open session.
 

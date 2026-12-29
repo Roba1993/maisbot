@@ -1,6 +1,10 @@
 //! Shows servers of a VM in the user's own browser. Their pages are untrusted, so they have an own port
 //! and with it an own origin: they can neither read the login of the interface nor act in its name.
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -9,7 +13,7 @@ use axum::{
     extract::{Request, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{CONNECTION, COOKIE, HOST, LOCATION, SET_COOKIE, UPGRADE},
+        header::{ACCEPT_LANGUAGE, CONNECTION, COOKIE, HOST, LOCATION, SET_COOKIE, UPGRADE},
         uri::PathAndQuery,
     },
     response::{IntoResponse, Response},
@@ -31,6 +35,8 @@ use crate::{
 const COOKIE_NAME: &str = "robos_preview";
 /// How long a preview stays open after its last request.
 const LIFE: Duration = Duration::from_secs(12 * 3600);
+/// Where the browser of the VM is controlled; nothing to look at.
+const BROWSER: u16 = 9222;
 const START: &str = "/.robos/open/";
 
 #[derive(Clone)]
@@ -85,12 +91,69 @@ async fn serve(State(hub): State<Arc<Hub>>, request: Request) -> Response {
     let Some(target) = cookie(request.headers()).and_then(|code| find(&hub, code)) else {
         return (StatusCode::NOT_FOUND, "Open a preview in robos first.").into_response();
     };
+    let german = request.headers().get(ACCEPT_LANGUAGE).is_some_and(|languages| languages.as_bytes().starts_with(b"de"));
     match forward(&hub, &target, request).await {
         Ok(response) => response,
         Err(error) => {
-            (StatusCode::BAD_GATEWAY, format!("Port {} in the VM does not answer: {error:#}", target.port)).into_response()
+            tracing::info!(port = target.port, "preview: {error:#}");
+            let ports = ports(&hub, &target.session).await.unwrap_or_default();
+            (StatusCode::BAD_GATEWAY, no_answer(target.port, &ports, german)).into_response()
         }
     }
+}
+
+/// What to do when a port gives no answer; `ports` are those with a server.
+fn no_answer(port: u16, ports: &[u16], german: bool) -> String {
+    let others: Vec<String> = ports.iter().filter(|other| **other != port).map(u16::to_string).collect();
+    let others = others.join(", ");
+    match (ports.contains(&port), others.is_empty(), german) {
+        (true, _, true) => format!("Der Server auf Port {port} in der VM hat die Verbindung ohne Antwort beendet."),
+        (true, _, false) => format!("The server on port {port} in the VM closed the connection without an answer."),
+        (false, true, true) => {
+            format!("Auf Port {port} läuft in der VM nichts. Starte dort einen Server und lade diese Seite neu.")
+        }
+        (false, true, false) => format!("Nothing runs on port {port} in the VM. Start a server there and load this page again."),
+        (false, false, true) => {
+            format!("Auf Port {port} läuft in der VM nichts. Server gibt es auf: {others}. Ändere den Port in robos.")
+        }
+        (false, false, false) => {
+            format!("Nothing runs on port {port} in the VM. There are servers on: {others}. Change the port in robos.")
+        }
+    }
+}
+
+/// The ports of the session's VM that `connect` reaches. None if the VM does not run.
+pub async fn ports(hub: &Hub, session: &str) -> Result<Vec<u16>> {
+    let Some((device, _)) = hub.db.device_of(session)? else { return Ok(Vec::new()) };
+    let Some(link) = hub.runners.borrow().get(&device).cloned() else { return Ok(Vec::new()) };
+    // Locked while the VM starts.
+    if !link.ready(session).try_lock().is_ok_and(|ready| *ready) {
+        return Ok(Vec::new());
+    }
+    let spec = ExecSpec::new(["cat", "/proc/net/tcp", "/proc/net/tcp6"]);
+    let result = link.open(session, spec).await?.collect(&[][..], 1024 * 1024).await?;
+    Ok(listening(&String::from_utf8_lossy(&result.stdout)))
+}
+
+/// Reads the tables of the kernel. Only servers that `localhost` reaches count.
+fn listening(tables: &str) -> Vec<u16> {
+    const LISTENS: &str = "0A";
+    // 127.0.0.1, all of IPv4, all of IPv6, ::1 and 127.0.0.1 as IPv6, in the byte order of the VM.
+    const LOCAL: [&str; 5] = [
+        "0100007F",
+        "00000000",
+        "00000000000000000000000000000000",
+        "00000000000000000000000001000000",
+        "0000000000000000FFFF00000100007F",
+    ];
+    let ports = tables.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        let (address, port) = words.nth(1)?.split_once(':')?;
+        let listens = words.nth(1)? == LISTENS && LOCAL.contains(&address);
+        u16::from_str_radix(port, 16).ok().filter(|port| listens && *port != BROWSER)
+    });
+    let ports: BTreeSet<u16> = ports.collect();
+    ports.into_iter().collect()
 }
 
 /// A connection to a port of the VM.
@@ -204,6 +267,27 @@ fn clean(headers: &mut HeaderMap, upgrade: Option<&HeaderValue>, port: u16) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_servers() {
+        let tables = "  sl  local_address rem_address   st tx_queue rx_queue
+   0: 0100007F:2406 00000000:0000 0A 00000000:00000000
+   1: 0100007F:1F40 00000000:0000 0A 00000000:00000000
+   2: 0100007F:1F40 0100007F:9C40 01 00000000:00000000
+   3: 0201A8C0:0050 00000000:0000 0A 00000000:00000000
+  sl  local_address                         remote_address                        st
+   0: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A
+   1: 00000000000000000000000000000000:1F40 00000000000000000000000000000000:0000 0A
+";
+        assert_eq!(listening(tables), [3000, 8000]);
+    }
+
+    #[test]
+    fn names_the_right_ports() {
+        assert!(no_answer(8081, &[3000, 8000], true).contains("Server gibt es auf: 3000, 8000."));
+        assert!(no_answer(8081, &[], false).starts_with("Nothing runs on port 8081"));
+        assert!(no_answer(8081, &[8081], false).contains("closed the connection"));
+    }
 
     #[test]
     fn the_vm_never_sees_the_code() {

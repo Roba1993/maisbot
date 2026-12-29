@@ -120,7 +120,7 @@ robos committet in deinem echten Repo nicht. Pushes gibt es in Version 1 gar nic
 - Verliert der Runner den Hub länger als 5 Minuten (**Vorschlag**), hält er seine VMs an.
 - **Internet:** in den VMs offen, pro Projekt abschaltbar oder auf bestimmte Adressen begrenzbar. Das lokale Netz ist gesperrt und lässt sich pro Projekt freigeben. Das Gerät selbst und andere VMs sind immer gesperrt. Folge: Bösartiger Code in einem Projekt könnte dessen Dateien ins Internet schicken. Deine Logins und Ordner erreicht er nicht. Bevor später fremde Git-Issues Läufe starten, wird der Zugang für diese Läufe wieder enger.
 - **Browser:** Jede VM hat einen eigenen Browser. Die KI bedient ihn über Werkzeuge, du siehst ihn in der Oberfläche und kannst selbst klicken und tippen.
-- **Port-Vorschau:** Ein Webserver in der VM ist über den Hub erreichbar. Sein Inhalt gilt als fremd und läuft deshalb unter einem anderen Ursprung als die Oberfläche, ohne Zugriff auf deren Anmeldung.
+- **Port-Vorschau:** Ein Webserver in der VM ist über den Hub erreichbar. Der Port gehört zum Projekt; der Knopf zeigt, ob dort etwas läuft. Sein Inhalt gilt als fremd und läuft deshalb unter einem anderen Ursprung als die Oberfläche, ohne Zugriff auf deren Anmeldung.
 - microsandbox steckt hinter einer eigenen Schnittstelle und bleibt austauschbar.
 
 ## 7. Sicherheit

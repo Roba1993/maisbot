@@ -26,6 +26,10 @@ pub struct Browser {
     pub open: bool,
     pub closed: Option<SharedString>,
     address: Entity<InputState>,
+    /// The ports of the VM with a server, once they are known.
+    pub ports: Option<Vec<u16>>,
+    /// Whether the small window for the port is open.
+    pub asks: bool,
     port: Entity<InputState>,
     typing: Entity<Typing>,
     picture: Option<(Arc<RenderImage>, Size<f32>)>,
@@ -54,10 +58,30 @@ pub fn key_input(event: &Keystroke) -> Option<BrowserInput> {
     Some(BrowserInput::Key { key: key.into(), code, modifiers })
 }
 
+/// Nothing for an empty field, an error for what is no port.
+pub fn read_port(input: &Entity<InputState>, cx: &App) -> Result<Option<u16>, ()> {
+    match input.read(cx).value().trim() {
+        "" => Ok(None),
+        text => text.parse().ok().filter(|port| *port != 0).map(Some).ok_or(()),
+    }
+}
+
+impl Robos {
+    fn port_typed(&mut self, cx: &mut Context<Self>) {
+        match read_port(&self.browser.port, cx) {
+            Ok(Some(port)) => self.use_port(port, cx),
+            _ => {
+                self.error = Some(self.language.get("port_wrong"));
+                cx.notify();
+            }
+        }
+    }
+}
+
 impl Browser {
     pub fn new(window: &mut Window, cx: &mut Context<Robos>) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("localhost:3000"));
-        let port = cx.new(|cx| InputState::new(window, cx).placeholder("Port"));
+        let port = cx.new(|cx| InputState::new(window, cx).placeholder("3000"));
         cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::PressEnter { .. } => {
@@ -81,7 +105,7 @@ impl Browser {
         .detach();
         cx.subscribe_in(&port, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.preview(cx);
+                this.port_typed(cx);
             }
         })
         .detach();
@@ -95,6 +119,8 @@ impl Browser {
         Self {
             open: false,
             closed: None,
+            ports: None,
+            asks: false,
             address,
             port,
             typing,
@@ -114,8 +140,17 @@ impl Browser {
         if size.width < px(50.) { (1280, 800) } else { (f32::from(size.width) as u32, f32::from(size.height) as u32) }
     }
 
-    pub fn port(&self, cx: &App) -> Option<u16> {
-        self.port.read(cx).value().trim().parse().ok()
+    /// Whether a server listens there; nothing if that is not known yet.
+    pub fn serves(&self, port: u16) -> Option<bool> {
+        self.ports.as_ref().map(|ports| ports.contains(&port))
+    }
+
+    pub fn ask_port(&mut self, port: Option<u16>, window: &mut Window, cx: &mut Context<Robos>) {
+        self.asks = true;
+        self.port.update(cx, |state, cx| {
+            state.set_value(port.map(|port| port.to_string()).unwrap_or_default(), window, cx);
+            state.focus(window, cx);
+        });
     }
 
     pub fn clear(&mut self, window: &mut Window) {
@@ -125,6 +160,7 @@ impl Browser {
         self.open = false;
         self.closed = None;
         self.told = (0, 0);
+        (self.ports, self.asks) = (None, false);
     }
 
     pub fn show(&mut self, jpeg: &[u8], window: &mut Window) {
@@ -145,7 +181,8 @@ impl Browser {
         point(f32::from(at.x) as i32, f32::from(at.y) as i32)
     }
 
-    pub fn render(&self, language: Language, cx: &mut Context<Robos>) -> AnyElement {
+    /// `port`: the one of the project.
+    pub fn render(&self, port: Option<u16>, language: Language, cx: &mut Context<Robos>) -> AnyElement {
         let button = |id: &'static str, label: &'static str, input: BrowserInput, cx: &mut Context<Robos>| {
             Button::new(id).small().ghost().label(label).on_click(cx.listener(move |this, _, _, _| this.browse(input.clone())))
         };
@@ -159,13 +196,7 @@ impl Browser {
             .child(button("browser-forward", "›", BrowserInput::Forward, cx))
             .child(button("browser-reload", "↻", BrowserInput::Reload, cx))
             .child(div().flex_1().min_w_0().child(Input::new(&self.address).small().aria_label(language.get("address"))))
-            .child(div().w(px(64.)).child(Input::new(&self.port).small().aria_label("Port")))
-            .child(
-                Button::new("preview")
-                    .small()
-                    .label(language.get("open_outside"))
-                    .on_click(cx.listener(|this, _, _, cx| this.preview(cx))),
-            );
+            .child(self.preview_button(port, language, cx));
         let robos = cx.entity().downgrade();
         let picture = self.picture.clone();
         let typing = self.typing.clone();
@@ -241,7 +272,79 @@ impl Browser {
                 }
             }))
             .children(hint.map(|hint| div().absolute().top_4().left_4().text_color(cx.theme().muted_foreground).child(hint)));
-        v_flex().size_full().min_w_0().child(bar).child(view).into_any_element()
+        let asks = self.asks.then(|| self.render_ask(port, language, cx));
+        v_flex().relative().size_full().min_w_0().child(bar).child(view).children(asks).into_any_element()
+    }
+
+    /// Filled while a server answers on the project's port.
+    fn preview_button(&self, port: Option<u16>, language: Language, cx: &mut Context<Robos>) -> Button {
+        let on = port.is_some_and(|port| self.serves(port) == Some(true));
+        let label = language.get("open_outside");
+        let label = port.map_or(label.clone(), |port| format!("{label} · {port}").into());
+        let hint = match port {
+            None => "preview_none",
+            Some(_) if on => "preview_on",
+            Some(_) => "preview_off",
+        };
+        let button = Button::new("preview").small().label(label).tooltip(language.get(hint));
+        let button = if on { button.primary() } else { button };
+        button.on_click(cx.listener(|this, _, window, cx| this.preview(window, cx)))
+    }
+
+    /// The small window that asks for the port.
+    fn render_ask(&self, port: Option<u16>, language: Language, cx: &mut Context<Robos>) -> Div {
+        let text = |key| language.get(key);
+        let muted = cx.theme().muted_foreground;
+        let hint = |text: SharedString| div().w_full().text_sm().text_color(muted).child(text);
+        let ports = self.ports.as_deref().unwrap_or_default();
+        let nothing = port.filter(|port| self.serves(*port) == Some(false));
+        let nothing = nothing.map(|port| div().w_full().text_sm().child(format!("{} {port}", text("port_silent"))));
+        let found = ports.iter().take(8).map(|port| {
+            let port = *port;
+            let button = Button::new(("port", port as usize)).small().label(port.to_string());
+            button.on_click(cx.listener(move |this, _, _, cx| this.use_port(port, cx)))
+        });
+        let found: Vec<_> = found.collect();
+        let found = if found.is_empty() {
+            hint(text("ports_none"))
+        } else {
+            v_flex().gap_1().child(hint(text("ports_found"))).child(h_flex().flex_wrap().gap_1().children(found))
+        };
+        let save = Button::new("port-save").small().primary().label(text("save"));
+        let row = h_flex()
+            .gap_2()
+            .child(div().w(px(96.)).child(Input::new(&self.port).small().aria_label(text("preview_port"))))
+            .child(save.on_click(cx.listener(|this, _, _, cx| this.port_typed(cx))));
+        let close = cx.listener(|this: &mut Robos, _: &MouseDownEvent, _, cx| {
+            this.browser.asks = false;
+            cx.notify();
+        });
+        v_flex()
+            .absolute()
+            .top(px(44.))
+            .right_2()
+            .w(px(320.))
+            .p_3()
+            .gap_2()
+            .items_start()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(close)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.browser.asks = false;
+                    cx.notify();
+                }
+            }))
+            .child(text("preview_port"))
+            .children(nothing)
+            .child(found)
+            .child(row)
+            .child(hint(text("port_saved_hint")))
     }
 
     /// The new size if the browser does not have it yet.

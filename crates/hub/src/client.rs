@@ -110,6 +110,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::AwaitProof
                                 | Call::FindModels { .. }
                                 | Call::MoveSession { .. }
+                                | Call::Ports { .. }
                                 | Call::DeleteSession { .. }
                                 | Call::DeleteProject { .. }
                         ) =>
@@ -221,17 +222,20 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
                 None => None,
             })
         }
-        Call::ChangeProject { project, name, network, machine } => {
+        Call::ChangeProject { project, name, network, machine, port } => {
             hub.may_project(who, &project, Role::Owner)?;
             check_name(&name)?;
             check_network(&network)?;
+            if port == Some(0) {
+                return Err(bad_request("a port is a number from 1 to 65535"));
+            }
             if machine && hub.db.chats(&who.user)? == project {
                 return Err(bad_request("chats without a project have no files"));
             }
             if !machine && hub.db.folder(&project)?.is_some() {
                 return Err(bad_request("a project with a folder needs its files"));
             }
-            hub.db.change_project(&project, name.trim(), &network, machine)?;
+            hub.db.change_project(&project, name.trim(), &network, machine, port)?;
             Reply::Nothing
         }
         Call::RenameSession { session, title } => {
@@ -261,6 +265,10 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             Reply::Plan { plan, commit }
         }
         Call::Undo { session } => Reply::Undone(hub.undo(who, &session, true).await?),
+        Call::Ports { session } => {
+            hub.may_session(who, &session, Role::Editor)?;
+            Reply::Ports(preview::ports(hub, &session).await?)
+        }
         Call::Preview { session, port } => {
             let path = preview::open(hub, who, &session, port)?;
             Reply::Preview { port: hub.preview_port, path }

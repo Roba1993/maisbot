@@ -303,6 +303,8 @@ pub struct ProjectInfo {
     pub machine: bool,
     /// Whether it holds the chats that belong to no project.
     pub chats: bool,
+    /// Where the web server of a session listens in its VM, for previews.
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -616,7 +618,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 10;
+pub const API_VERSION: u32 = 11;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -677,6 +679,7 @@ pub enum Call {
         name: String,
         network: Network,
         machine: bool,
+        port: Option<u16>,
     },
     RenameSession {
         session: String,
@@ -751,6 +754,10 @@ pub enum Call {
     },
     /// Takes back the last `Apply` that wrote something.
     Undo {
+        session: String,
+    },
+    /// Which ports a preview could show right now. Does not start the VM.
+    Ports {
         session: String,
     },
     /// Makes a port of the VM reachable for this user's own browser.
@@ -935,6 +942,7 @@ pub enum Reply {
     Started(TurnStarted),
     Diff(String),
     Files(Vec<String>),
+    Ports(Vec<u16>),
     /// Nothing if the file is no text or too large to show.
     File(Option<String>),
     Folders(FolderList),

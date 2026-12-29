@@ -38,6 +38,7 @@ robos project new <name> --chat                   create one without files and V
 robos project rename <project> <name>
 robos project internet <project> all|none|<names> where its new VMs may connect to, such as example.com
 robos project local <project> on|off              whether its new VMs reach the network of their device
+robos project port <project> <port>|off           where the web servers of its sessions listen, for previews
 robos project files <project> on|off              whether its sessions have files and a VM, or are only chats
 robos project delete <project>                    with all its sessions
 robos folders <device> [folder]                   list folders that the device allows
@@ -64,7 +65,8 @@ robos undo <session>                              take back the last change of t
 VM of a session
 robos console <session>                           open a shell
 robos exec <session> <command> [arguments]        run a single command
-robos preview <session> <port>                    open a port of the VM through the hub
+robos preview <session> [<port>]                  open a port of the VM through the hub, without one that of the project
+robos ports <session>                             ports of the VM with a server
 robos browser <session> [steps]                   use its browser. Steps: open <address>, back, forward, reload,
                                                   click <x> <y>, type <text>, key <name>, scroll <pixels>,
                                                   picture <file>; the page has 1280 x 800 pixels
@@ -309,7 +311,9 @@ fn projects(hub: &Hub) -> Result<()> {
         };
         let role = format!("{:?}", project.role).to_lowercase();
         let local = if project.network.local { "local network" } else { "" };
-        let parts = if project.machine { [&*role, &folder, &internet, local] } else { [&*role, "only chats", "", ""] };
+        let port = project.port.map_or(String::new(), |port| format!("port {port}"));
+        let files = [&*role, &folder, &internet, local, &port];
+        let parts = if project.machine { files } else { [&*role, "only chats", "", "", ""] };
         println!("{}: {}\n  id {}", plain(&project.name), line(parts), project.id);
     }
     Ok(())
@@ -317,8 +321,8 @@ fn projects(hub: &Hub) -> Result<()> {
 
 fn change_project(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
     let save = |project: ProjectInfo| {
-        let ProjectInfo { id, name, network, machine, .. } = project;
-        hub.call(&Call::ChangeProject { project: id, name, network, machine })
+        let ProjectInfo { id, name, network, machine, port, .. } = project;
+        hub.call(&Call::ChangeProject { project: id, name, network, machine, port })
     };
     let on = |word: &str| match word {
         "on" => Ok(true),
@@ -350,6 +354,10 @@ fn change_project(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
             let mut project = hub.project(project)?;
             project.network.local = on(word)?;
             save(project)?;
+        }
+        ["port", project, word] => {
+            let port = if *word == "off" { None } else { Some(word.parse().context("the port is a number")?) };
+            save(ProjectInfo { port, ..hub.project(project)? })?;
         }
         ["files", project, word] => {
             save(ProjectInfo { machine: on(word)?, ..hub.project(project)? })?;
@@ -575,9 +583,17 @@ fn session(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
             show_plan(&plan);
         }
         ("console", []) => live::console(hub, id()?)?,
-        ("preview", [port]) => {
-            let port = port.parse().context("the port is a number")?;
-            let Reply::Preview { port, path } = hub.call(&Call::Preview { session: id()?, port })? else {
+        ("ports", []) => {
+            let Reply::Ports(ports) = hub.call(&Call::Ports { session: id()? })? else { return unexpected() };
+            ports.iter().for_each(|port| println!("{port}"));
+        }
+        ("preview", port @ ([] | [_])) => {
+            let session = id()?;
+            let port = match port {
+                [port] => port.parse().context("the port is a number")?,
+                _ => hub.port_of(&session)?.context("name a port, or set one with robos project port")?,
+            };
+            let Reply::Preview { port, path } = hub.call(&Call::Preview { session, port })? else {
                 return unexpected();
             };
             println!("{}", preview_url(&hub.url, port, &path).context("the address of the hub is not valid")?);

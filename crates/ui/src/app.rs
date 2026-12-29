@@ -24,7 +24,7 @@ use robos_api::{
 use crate::{
     access::AccessView,
     ais::{self, AisView},
-    browser::{Browser, key_input},
+    browser::{Browser, key_input, read_port},
     changes::{Changes, Range},
     chat::Chat,
     connectors::{ConnectorsView, Wanted},
@@ -64,6 +64,9 @@ const TABS: [(View, &str); 5] = [
     (View::Console, "console"),
 ];
 
+/// How often the browser page looks for servers in the VM.
+const PORTS_PAUSE: Duration = Duration::from_secs(3);
+
 /// What to do with the answer to a call.
 pub enum Pending {
     /// The new session gets this message.
@@ -81,6 +84,9 @@ pub enum Pending {
     File {
         session: String,
         path: String,
+    },
+    Ports {
+        session: String,
     },
     Preview,
     Folders,
@@ -167,6 +173,7 @@ pub struct Robos {
     /// What devices and VMs use, with the last minutes.
     pub load: Vec<DeviceLoad>,
     _watch_load: Task<()>,
+    _watch_ports: Task<()>,
     connection: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -244,6 +251,7 @@ impl Robos {
             error: None,
             load: Vec::new(),
             _watch_load: Self::watch_load(window, cx),
+            _watch_ports: Self::watch_ports(window, cx),
             connection: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -424,6 +432,12 @@ impl Robos {
                 (Some(Pending::File { session, path }), Ok(Reply::File(text))) => {
                     if self.shows(&session) {
                         self.files.show(path, text, cx);
+                    }
+                }
+                (Some(Pending::Ports { session }), result) => {
+                    if self.shows(&session) && self.browser.open {
+                        // An error is no news: the VM is perhaps just stopping.
+                        self.browser.ports = if let Ok(Reply::Ports(ports)) = result { Some(ports) } else { None };
                     }
                 }
                 (Some(Pending::Preview), Ok(Reply::Preview { port, path })) => {
@@ -810,7 +824,11 @@ impl Robos {
                     self.error = Some(self.language.get("internet_hosts_wrong"));
                     return cx.notify();
                 };
-                Call::ChangeProject { project, name, network, machine: panel.machine }
+                let Ok(port) = read_port(&panel.port, cx) else {
+                    self.error = Some(self.language.get("port_wrong"));
+                    return cx.notify();
+                };
+                Call::ChangeProject { project, name, network, machine: panel.machine, port }
             }
             Kind::Session(session) => Call::RenameSession { session, title: name },
         };
@@ -988,9 +1006,57 @@ impl Robos {
         }
     }
 
-    pub fn preview(&mut self, cx: &mut Context<Self>) {
-        if let (Some(chat), Some(port)) = (&self.chat, self.browser.port(cx)) {
+    /// The settings of the open session's project.
+    fn project(&self) -> Option<&ProjectInfo> {
+        let session = self.current()?;
+        self.overview.projects.iter().find(|project| project.id == session.project)
+    }
+
+    /// Opens the project's port in the user's own browser, or asks for a port if nothing can be seen there.
+    pub fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let port = self.project().and_then(|project| project.port);
+        match port {
+            // Before the first answer nobody knows, so it is worth a try.
+            Some(port) if self.browser.serves(port) != Some(false) => self.open_preview(port),
+            _ => self.browser.ask_port(port, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn open_preview(&mut self, port: u16) {
+        if let Some(chat) = &self.chat {
             self.call(Call::Preview { session: chat.session.clone(), port }, Pending::Preview);
+        }
+    }
+
+    /// Remembers the port for the project and opens it if a server is there.
+    pub fn use_port(&mut self, port: u16, cx: &mut Context<Self>) {
+        self.error = None;
+        if let Some(project) = self.project().filter(|project| project.role >= Role::Owner && project.port != Some(port)) {
+            let ProjectInfo { id, name, network, machine, .. } = project.clone();
+            self.call(Call::ChangeProject { project: id, name, network, machine, port: Some(port) }, Pending::Nothing);
+        }
+        if self.browser.serves(port) != Some(false) {
+            self.browser.asks = false;
+            self.open_preview(port);
+        }
+        cx.notify();
+    }
+
+    fn watch_ports(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            while this.update(cx, |this, _| this.ask_ports()).is_ok() {
+                cx.background_executor().timer(PORTS_PAUSE).await;
+            }
+        })
+    }
+
+    /// Asks while the browser of the VM is shown, one question at a time.
+    fn ask_ports(&mut self) {
+        let waits = self.pending.values().any(|pending| matches!(pending, Pending::Ports { .. }));
+        if let Some(chat) = self.chat.as_ref().filter(|_| self.browser.open && !waits) {
+            let session = chat.session.clone();
+            self.call(Call::Ports { session: session.clone() }, Pending::Ports { session });
         }
     }
 
@@ -1131,7 +1197,7 @@ impl Robos {
                 v_flex().size_full().children(self.folder_bar(cx)).child(view).into_any_element()
             }
             View::Files => self.files.render(self.language, narrow, cx),
-            View::Browser => self.browser.render(self.language, cx),
+            View::Browser => self.browser.render(self.project().and_then(|project| project.port), self.language, cx),
             View::Console => self.console.render(self.language, window, cx),
         };
         let error = self.error.clone().map(|error| {
