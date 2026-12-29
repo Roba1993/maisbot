@@ -384,3 +384,15 @@ ihre Session sehen darf.
 - War der Hub zur Uhrzeit aus, holt er den Lauf einmal nach.
 - Der Hub sieht alle 20 Sekunden nach Diensten in laufenden VMs. Als Absturz zählt nur, was mindestens drei Sekunden lief
   und mit einem Fehler endete. Nach drei Abstürzen in einer Stunde schaltet sich die Automatik aus.
+
+## 22. Suche, Archiv und Benachrichtigungen
+
+**Stand 2026-12-29:** umgesetzt. Ob die Meldungen des Systems (Mac und Browser) wirklich erscheinen, ist noch nicht ausprobiert.
+
+- **Suche:** SQLite führt einen Index über Nachrichten und Antworten (FTS5 mit Dreiergruppen, findet also auch Wortteile).
+  Schritte und Ausgaben von Werkzeugen sind nicht dabei. Auch KIs mit den Werkzeugen von Maisbot können suchen.
+- **Archiv:** Eine archivierte Session verschwindet aus Listen und aus der Übersicht für KIs, ihre VM stoppt. Die nächste
+  Nachricht holt sie zurück. Läufe einer Automatik, die keine Dateien geändert haben, wandern beim nächsten Lauf von selbst
+  dorthin.
+- **Benachrichtigungen** macht die Oberfläche selbst, solange sie offen ist. Fertige Aufgaben eines Plans melden sich nicht
+  einzeln, dafür spricht der Planer. Meldungen aufs Handy bei geschlossener Seite fehlen noch.

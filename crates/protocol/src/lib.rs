@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -116,6 +116,10 @@ pub enum ToRunner {
     },
     /// Deletes the VM of a deleted session. Answered by `VmRemoved`.
     RemoveVm {
+        session: String,
+    },
+    /// Stops the VM but keeps it. Not answered.
+    StopVm {
         session: String,
     },
     Open {

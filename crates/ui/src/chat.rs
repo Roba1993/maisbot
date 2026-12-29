@@ -23,6 +23,7 @@ use crate::{
 #[derive(Clone)]
 enum Item {
     User {
+        seq: i64,
         text: Entity<TextViewState>,
         /// Their ids.
         pictures: Vec<String>,
@@ -95,6 +96,8 @@ pub struct Chat {
     list: ListState,
     /// Number of the text that is still being written, and its place.
     draft: Option<(u64, usize)>,
+    /// Number of the entry that the user looks for.
+    goal: Option<i64>,
     /// The AI that works or worked last, and the one whose name was shown last.
     ai: SharedString,
     named: SharedString,
@@ -187,7 +190,16 @@ fn render_step(
 impl Chat {
     pub fn new(session: String) -> Self {
         let list = ListState::new(0, ListAlignment::Bottom, px(400.));
-        Self { session, last: 0, items: Vec::new(), list, draft: None, ai: Default::default(), named: Default::default() }
+        Self {
+            session,
+            last: 0,
+            items: Vec::new(),
+            list,
+            draft: None,
+            goal: None,
+            ai: Default::default(),
+            named: Default::default(),
+        }
     }
 
     fn push(&mut self, item: Item) {
@@ -300,6 +312,7 @@ impl Chat {
                     line("tasks_checked", String::new(), false)
                 } else {
                     Item::User {
+                        seq: record.seq,
                         text: markdown(&text.replace('\n', "  \n")),
                         pictures,
                         by: by.map(|by| if by == "automation" { "automatic" } else { "from_plan" }),
@@ -370,6 +383,21 @@ impl Chat {
         self.list.remeasure();
     }
 
+    /// Shows this entry, as soon as it is here.
+    pub fn reveal(&mut self, seq: i64) {
+        self.goal = Some(seq);
+        self.show_goal();
+    }
+
+    pub fn show_goal(&mut self) {
+        let Some(goal) = self.goal.filter(|goal| *goal <= self.last) else { return };
+        let wanted = |item: &Item| matches!(item, Item::User { seq, .. } | Item::Text { seq, .. } if *seq == goal);
+        if let Some(ix) = self.items.iter().position(wanted) {
+            self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+        }
+        self.goal = None;
+    }
+
     pub fn scroll_to_end(&self) {
         self.list.scroll_to_end();
     }
@@ -405,7 +433,7 @@ impl Chat {
             let small = || div().text_sm().text_color(theme.muted_foreground);
             match &items[ix] {
                 Item::Name(name) => row.pt_3().child(small().child(name.clone())).into_any_element(),
-                Item::User { text, pictures: ids, by } => row
+                Item::User { text, pictures: ids, by, .. } => row
                     .py_3()
                     .items_end()
                     .children(by.map(|by| div().px_4().text_xs().text_color(theme.muted_foreground).child(language.get(by))))

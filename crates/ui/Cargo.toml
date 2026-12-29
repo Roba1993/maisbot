@@ -29,6 +29,7 @@ image = { version = "0.25", default-features = false }
 gethostname = "1.1.0"
 jiff = "1.1"
 maisbot-pair.workspace = true
+notify-rust = "4"
 maisbot-voice = { workspace = true, features = ["client", "compute"] }
 tokio.workspace = true
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }

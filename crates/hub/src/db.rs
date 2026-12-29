@@ -332,8 +332,22 @@ CREATE TRIGGER automations_project AFTER DELETE ON projects BEGIN DELETE FROM au
 -- When the crash was that everybody knows about.
 ALTER TABLE services ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;";
 
+/// Old sessions can go out of sight, and all messages can be searched.
+const ARCHIVE: &str = "
+ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+CREATE VIRTUAL TABLE search USING fts5 (text, session UNINDEXED, mine UNINDEXED, tokenize = 'trigram');
+INSERT INTO search (rowid, text, session, mine)
+    SELECT seq, entry ->> 'text', session, entry ->> 'type' = 'user' AND entry ->> 'by' IS NULL FROM events WHERE entry ->> 'type' IN ('user', 'text');
+CREATE TRIGGER search_new AFTER INSERT ON events WHEN new.entry ->> 'type' IN ('user', 'text') BEGIN
+    INSERT INTO search (rowid, text, session, mine)
+        VALUES (new.seq, new.entry ->> 'text', new.session, new.entry ->> 'type' = 'user' AND new.entry ->> 'by' IS NULL);
+END;
+CREATE TRIGGER search_gone AFTER DELETE ON events WHEN old.entry ->> 'type' IN ('user', 'text') BEGIN
+    DELETE FROM search WHERE rowid = old.seq;
+END;";
+
 /// What each version added to the one before, starting with version 8.
-const UPDATES: [&str; 17] = [
+const UPDATES: [&str; 18] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -351,6 +365,7 @@ const UPDATES: [&str; 17] = [
     SERVICES,
     TASKS,
     AUTOMATIONS,
+    ARCHIVE,
 ];
 
 pub struct Db {
@@ -558,6 +573,7 @@ impl Db {
         by: Option<&str>,
     ) -> Result<(i64, i64)> {
         self.write(|tx| {
+            tx.execute("UPDATE sessions SET archived = 0 WHERE id = ?1 AND archived", [session])?;
             let mut ids = Vec::new();
             for picture in pictures {
                 let id = new_id();
@@ -1367,7 +1383,7 @@ impl Db {
                     EXISTS (SELECT 1 FROM applies WHERE session = s.id AND NOT undone),
                     coalesce((SELECT entry ->> 'type' FROM events WHERE session = s.id
                         AND entry ->> 'type' IN ('done', 'failed', 'stopped', 'interrupted') ORDER BY seq DESC LIMIT 1)
-                        IN ('failed', 'interrupted'), 0), s.device, s.planner
+                        IN ('failed', 'interrupted'), 0), s.device, s.planner, s.archived
                  FROM sessions s JOIN members m ON m.project = s.project
                  WHERE m.user = ?1 ORDER BY s.created, s.id",
             )?;
@@ -1385,6 +1401,7 @@ impl Db {
                     failed: row.get(9)?,
                     device_id: row.get(10)?,
                     planner: row.get(11)?,
+                    archived: row.get(12)?,
                     asks: false,
                     tools: Default::default(),
                 })
@@ -1516,7 +1533,7 @@ impl Db {
     /// Sessions on this device whose services should run, the newest first.
     pub fn with_services(&self, device: &str) -> Result<Vec<String>> {
         self.read(|connection| {
-            let sql = "SELECT id FROM sessions WHERE device = ?1 AND id IN (SELECT session FROM services WHERE wanted) \
+            let sql = "SELECT id FROM sessions WHERE device = ?1 AND NOT archived AND id IN (SELECT session FROM services WHERE wanted) \
                        ORDER BY created DESC";
             let mut statement = connection.prepare_cached(sql)?;
             Ok(statement.query_map([device], |row| row.get(0))?.collect::<Result<_, _>>()?)
@@ -1610,7 +1627,10 @@ mod tests {
         let project = db.create_project(&user, &NewProject::named("p"), None).unwrap();
         for id in sessions {
             db.write(|tx| {
-                tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?1, 0, NULL, '', 0)", [*id, &project])?;
+                tx.execute(
+                    "INSERT INTO sessions (id, project, title, created, base) VALUES (?1, ?2, ?1, 0, '')",
+                    [*id, &project],
+                )?;
                 Ok(())
             })
             .unwrap();

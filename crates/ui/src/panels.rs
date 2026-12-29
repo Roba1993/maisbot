@@ -4,6 +4,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
@@ -28,6 +29,7 @@ pub enum Kind {
     Access,
     Connectors,
     Load,
+    Find,
     Project(String),
     Session(String),
 }
@@ -115,6 +117,7 @@ impl Panel {
         let title = match self.kind {
             Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors => text("settings"),
             Kind::Load => text("load"),
+            Kind::Find => text("find"),
             Kind::Project(_) => text("project"),
             Kind::Session(_) => text("session"),
         };
@@ -149,7 +152,7 @@ impl Panel {
         let page = self.page(language, cx);
         match &self.kind {
             Kind::Settings => self.render_settings(page, overview, language, settings, cx).into_any_element(),
-            Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load => page.into_any_element(),
+            Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load | Kind::Find => page.into_any_element(),
             Kind::Project(id) => {
                 let Some(project) = overview.projects.iter().find(|project| project.id == *id) else {
                     return page.into_any_element();
@@ -193,6 +196,20 @@ impl Panel {
                 .child(div().w(scaled(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("session_name"))))
                 .child(self.save(language, cx))
                 .children(extra)
+                .child(
+                    v_flex()
+                        .pt_4()
+                        .gap_1()
+                        .items_start()
+                        .child(Button::new("panel-archive").small().disabled(self.busy).label(text("to_archive")).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(Kind::Session(session)) = this.panel.as_ref().map(|panel| panel.kind.clone()) {
+                                    this.archive(session, true, cx);
+                                }
+                            }),
+                        ))
+                        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(text("archive_hint"))),
+                )
                 .child(self.delete("delete_session_hint", language, error, cx))
                 .into_any_element(),
         }
@@ -301,6 +318,16 @@ impl Panel {
                 .child(h_flex().flex_wrap().gap_2().children(sizes))
                 .child(hint(text("language_name")))
                 .child(h_flex().gap_2().children(languages)),
+        )
+        .child(
+            section("news")
+                .child(
+                    Switch::new("news")
+                        .checked(!settings.quiet)
+                        .label(text("news_switch"))
+                        .on_click(cx.listener(|this, on: &bool, _, cx| this.set_quiet(!on, cx))),
+                )
+                .child(hint(text("news_hint"))),
         )
         .child(
             section("devices")

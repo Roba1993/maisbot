@@ -119,6 +119,11 @@ impl Runner {
         Ok(())
     }
 
+    async fn stop(&self, session: &str) -> Result<()> {
+        let _guard = self.changes.lock().await;
+        self.vms.stop(session).await
+    }
+
     /// Whether a service or another server runs in the VM. One that does not say so counts as busy.
     async fn runs_something(&self, session: &str) -> bool {
         let mut command = self.vms.command(session, &ExecSpec::new(["maisbot-service", "busy"]));
@@ -337,6 +342,14 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device) -> Result<(
                                 Ok(()) => drop(to.send(FromRunner::VmRemoved { session }).await),
                                 // The hub asks again with the next connection.
                                 Err(error) => tracing::warn!(session, "could not delete VM: {error:#}"),
+                            }
+                        });
+                    }
+                    ToRunner::StopVm { session } => {
+                        let runner = runner.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = runner.stop(&session).await {
+                                tracing::warn!(session, "could not stop VM: {error:#}");
                             }
                         });
                     }

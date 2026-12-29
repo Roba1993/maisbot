@@ -1,5 +1,6 @@
 //! The central server: connects clients, the agent bridge and runners.
 mod ais;
+mod archive;
 mod auth;
 mod automations;
 mod backup;

@@ -40,6 +40,8 @@ pub struct Settings {
     pub look: String,
     /// Of the text, in percent; see `look::SIZES`.
     pub size: u16,
+    /// No messages of the system about other sessions.
+    pub quiet: bool,
 }
 
 impl Settings {
@@ -292,6 +294,14 @@ pub fn less_motion() -> bool {
     }
     #[cfg(not(any(target_family = "wasm", target_os = "macos")))]
     false
+}
+
+/// Shows a message of the system. Nobody waits for it, and not every system can.
+pub fn notify(title: String, text: String) {
+    #[cfg(target_family = "wasm")]
+    wasm_bindgen_futures::spawn_local(async move { drop(page("news", vec![Some(title), Some(text)]).await) });
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::spawn(move || notify_rust::Notification::new().appname("Maisbot").summary(&title).body(&text).show().is_ok());
 }
 
 /// Name of the time zone where the user is.

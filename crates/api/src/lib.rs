@@ -365,6 +365,9 @@ pub struct SessionInfo {
     /// The chat of the project in which its work is planned. Every project has one.
     #[serde(default)]
     pub planner: bool,
+    /// Out of sight until somebody writes there again.
+    #[serde(default)]
+    pub archived: bool,
     /// Whether the last turn failed or was cut off.
     pub failed: bool,
     /// Number of the newest stored state of the files.
@@ -402,6 +405,19 @@ pub struct Task {
     pub model: Option<String>,
     pub state: TaskState,
     pub session: Option<String>,
+}
+
+/// A message or an answer that was found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hit {
+    pub session: String,
+    /// Number of the entry; 0 if only the title was found.
+    pub seq: i64,
+    pub at: i64,
+    /// The part around the first word.
+    pub text: String,
+    /// Whether the user wrote it.
+    pub mine: bool,
 }
 
 /// What an automation waits for.
@@ -806,7 +822,7 @@ pub struct Overview {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 19;
+pub const API_VERSION: u32 = 20;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -970,6 +986,16 @@ pub enum Call {
     /// Stops all tasks that run or wait.
     StopTasks {
         project: String,
+    },
+    /// Its VM stops. Sessions come back with the next message or without `archived`.
+    ArchiveSession {
+        session: String,
+        archived: bool,
+    },
+    /// Finds messages and answers with all the words, in one session or everywhere.
+    Search {
+        text: String,
+        session: Option<String>,
     },
     SaveAutomation(Automation),
     DeleteAutomation {
@@ -1196,6 +1222,7 @@ pub enum Reply {
     Diff(String),
     Files(Vec<String>),
     Ports(Vec<u16>),
+    Found(Vec<Hit>),
     Services(Services),
     ServiceLog(String),
     /// Nothing if the file is no text or too large to show.

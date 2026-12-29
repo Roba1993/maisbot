@@ -65,6 +65,10 @@ impl Link {
         self.to.send(ToRunner::RemoveVm { session: session.into() }).await.context("the runner is gone")
     }
 
+    pub async fn stop_vm(&self, session: &str) -> Result<()> {
+        self.to.send(ToRunner::StopVm { session: session.into() }).await.context("the runner is gone")
+    }
+
     /// Returns whether the VM did not run before, or nothing if the device has no place for it right now.
     pub async fn ensure_vm(&self, session: &str, network: Network) -> Result<Option<bool>> {
         let request = self.next.fetch_add(1, Ordering::Relaxed);

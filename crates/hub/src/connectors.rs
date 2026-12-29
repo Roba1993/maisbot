@@ -713,7 +713,11 @@ impl Hub {
             state.permissions.open.insert(id.clone(), question);
         }
         let asked = Asked(self, id.clone());
-        let detail = cut(&serde_json::to_string_pretty(arguments)?, DETAIL);
+        let detail = match &*offer.source {
+            Source::Planner => tasks::question(self, session, arguments)?,
+            _ => serde_json::to_string_pretty(arguments)?,
+        };
+        let detail = cut(&detail, DETAIL);
         self.db.append(session, Some(turn), &Entry::Ask { id: id.clone(), tool: tool.clone(), detail })?;
         let allowed = matches!(timeout(ANSWER, answered).await, Ok(Ok(true)));
         drop(asked);

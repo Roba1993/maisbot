@@ -73,6 +73,12 @@ window.maisbot = (() => {
       while (!waiting.length) await new Promise(resolve => wake = resolve);
       return readAll(waiting.splice(0));
     },
+    allow_news: async () => JSON.stringify(await globalThis.Notification?.requestPermission() ?? "denied"),
+    news: async (title, body) => {
+      // Phones only allow this to installed pages and throw.
+      try { if (globalThis.Notification?.permission === "granted") new Notification(title, {body, icon: "/apple-touch-icon.png"}); } catch {}
+      return "null";
+    },
     state: () => ask("state"),
     logout: () => ask("logout", {}),
     login: async () => {

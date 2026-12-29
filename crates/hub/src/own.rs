@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use maisbot_protocol::{AccessKind, Call, Entry, NewProject, NewSession, Record, Reply, Role, TurnRequest};
+use maisbot_protocol::{AccessKind, Call, Entry, Hit, NewProject, NewSession, Record, Reply, Role, TurnRequest};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -83,6 +83,13 @@ pub fn tools() -> Vec<OwnTool> {
             "Shows all file changes of a session since its start as a patch.",
             &["session"],
             json!({"session": session(), "from_character": number("Where to go on in a long patch")}),
+        ),
+        tool(
+            "search",
+            true,
+            "Finds messages and answers of all sessions, also of archived ones, that contain all the words.",
+            &["text"],
+            json!({"text": text("Words to look for")}),
         ),
         tool(
             "add_tasks",
@@ -213,7 +220,7 @@ pub async fn call(
             let who = Caller { kind: AccessKind::Mcp, ..who.clone() };
             let mut all = client::overview(hub, &who)?;
             all.projects.retain(|project| inside(Some(&project.id)).is_ok());
-            all.sessions.retain(|session| inside(Some(&session.project)).is_ok());
+            all.sessions.retain(|session| !session.archived && inside(Some(&session.project)).is_ok());
             all.tasks.clear();
             all.automations.clear();
             return Ok(serde_json::to_string(&all)?);
@@ -245,6 +252,15 @@ pub async fn call(
             return history(hub, &session, args["after"].as_i64().unwrap_or(0), wait).await;
         }
         "read_changes" => ask(Call::Diff { session: session()?, from: None, to: None }).await?,
+        "search" => {
+            let found = hub.db.search(&who.user, &text(args, "text")?, None, limit)?;
+            let line = |hit: &Hit| {
+                let (title, _) = hub.db.names_of(&hit.session)?;
+                anyhow::Ok(format!("session {} ({title}), {}: {}", hit.session, if hit.mine { "user" } else { "AI" }, hit.text))
+            };
+            let lines = found.iter().take(20).map(line).collect::<Result<Vec<_>>>()?;
+            return Ok(if lines.is_empty() { "nothing found".into() } else { lines.join("\n") });
+        }
         "add_tasks" => {
             let project = text(args, "project")?;
             inside(Some(&project))?;

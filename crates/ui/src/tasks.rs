@@ -1,6 +1,6 @@
 //! The page of a project beside its planner: the list of tasks and the sessions.
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -266,7 +266,27 @@ impl Maisbot {
         let mine = |info: &&maisbot_api::SessionInfo| !info.planner && Some(&info.project) == project.as_ref();
         let (border, hover, muted) = (cx.theme().border, cx.theme().accent, cx.theme().muted_foreground);
         // The newest first, because somebody looks for them.
-        let rows = self.overview().sessions.iter().rev().filter(mine).enumerate().map(|(ix, info)| {
+        let (old, new): (Vec<_>, Vec<_>) = self.overview().sessions.iter().rev().filter(mine).partition(|info| info.archived);
+        let archive = (!old.is_empty()).then(|| {
+            let button = Button::new("sessions-archive").small().ghost().selected(self.archive_open);
+            let button = button.label(format!("{} ({})", text("archive"), old.len()));
+            button.on_click(cx.listener(|this, _, _, cx| {
+                this.archive_open = !this.archive_open;
+                cx.notify();
+            }))
+        });
+        let shown = if self.archive_open { old } else { new };
+        let rows = shown.into_iter().enumerate().map(|(ix, info)| {
+            let away = !info.archived;
+            let put = self.may_edit().then(|| {
+                let id = info.id.clone();
+                let label = text(if away { "to_archive" } else { "from_archive" });
+                let button = Button::new(("session-archive", ix)).small().ghost().label(label);
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.archive(id.clone(), away, cx);
+                }))
+            });
             let id = info.id.clone();
             let state = match info.saved {
                 Some(number) => format!("{} {number}", text("state")).into(),
@@ -285,6 +305,7 @@ impl Maisbot {
                 .child(div().flex_1().min_w_0().truncate().child(format!("{}{}", sign(info), info.title)))
                 .child(div().text_sm().text_color(muted).child(state))
                 .children(info.device.clone().map(|device| div().text_sm().text_color(muted).child(device)))
+                .children(put)
                 .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)))
         });
         let rows: Vec<_> = rows.collect();
@@ -296,7 +317,12 @@ impl Maisbot {
                 }
             }))
         });
-        let list = v_flex().w_full().max_w(scaled(900.)).gap_2().items_start().children(new);
+        let list = v_flex()
+            .w_full()
+            .max_w(scaled(900.))
+            .gap_2()
+            .items_start()
+            .child(h_flex().w_full().gap_2().children(new).children(archive));
         let empty = rows.is_empty().then(|| self.hint(text("no_sessions"), cx));
         let page = v_flex().id("sessions").size_full().p_4().items_start().overflow_y_scroll();
         page.child(list.children(empty).children(rows))

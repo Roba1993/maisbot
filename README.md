@@ -319,6 +319,13 @@ Under Automation on the page of a project, an AI begins by itself: at a time on 
 finished task, or when a service has crashed. Every run is a session that you can open. After three crashes within an hour
 the automation switches itself off, so it cannot use up your AI.
 
+## Search, archive and notifications
+
+Search (Cmd+K or Ctrl+K) looks through all messages, answers and titles, and through a single session if you want. A click
+opens the place in the chat. Sessions that you no longer need go to the archive: their VM stops, nothing is lost, and a new
+message brings them back. When an AI in another session is done, has a question or fails, you get a notification of your
+system and a dot in the list. You can switch the notifications off in the settings.
+
 ## App
 
 The same interface as in the browser, as a native window. It connects with a code like a device:

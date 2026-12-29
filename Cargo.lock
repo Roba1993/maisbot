@@ -5849,6 +5849,7 @@ dependencies = [
  "maisbot-api",
  "maisbot-pair",
  "maisbot-voice",
+ "notify-rust",
  "serde",
  "serde_json",
  "tokio",

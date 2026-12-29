@@ -115,6 +115,8 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::MoveSession { .. }
                                 | Call::Ports { .. }
                                 | Call::StartTasks { .. }
+                                | Call::Search { .. }
+                                | Call::ArchiveSession { .. }
                                 | Call::RunAutomation { .. }
                                 | Call::Services { .. }
                                 | Call::StartService { .. }
@@ -298,6 +300,15 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.may_project(who, &project, Role::Editor)?;
             tasks::stop(hub, &project)?;
             Reply::Nothing
+        }
+        Call::ArchiveSession { session, archived } => {
+            hub.archive(who, &session, archived).await?;
+            Reply::Nothing
+        }
+        Call::Search { text, session } => {
+            let (hub, user) = (hub.clone(), who.user.clone());
+            let work = move || hub.db.search(&user, &text, session.as_deref(), None);
+            Reply::Found(tokio::task::spawn_blocking(work).await.map_err(anyhow::Error::from)??)
         }
         Call::SaveAutomation(new) => {
             hub.may_project(who, &new.project, Role::Editor)?;

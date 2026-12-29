@@ -189,6 +189,13 @@ async fn work(hub: &Arc<Hub>, one: &Automation, session: Option<&str>, before: O
         Some(session) => session.to_owned(),
         None => tasks::fresh_session(hub, &one.project, &one.name, before).await?,
     };
+    if let Some(last) = one.session.as_ref().filter(|last| **last != session)
+        && one.trigger != Trigger::ServiceFailed
+        && !hub.db.has_changes(last)?
+    {
+        // Runs that changed nothing would only pile up. One that is still at work stays.
+        hub.put_away(last).await.ok();
+    }
     hub.db.automation_ran(one.id, &session)?;
     let prompt = if reason.is_empty() { one.text.clone() } else { format!("{}\n\n{reason}", one.text) };
     let request =

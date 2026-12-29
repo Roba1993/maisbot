@@ -9,6 +9,7 @@ mod chat;
 mod connectors;
 mod console;
 mod files;
+mod find;
 mod folders;
 mod load;
 mod logo;
@@ -31,7 +32,7 @@ use std::borrow::Cow;
 
 use gpui_kit::{prelude::*, *};
 
-gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, File, Folder, FolderOpen, FolderPlus, SquarePen, Settings, Sun, Moon, Mic, Square, Volume2, ImagePlus, Loader]);
+gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, File, Folder, FolderOpen, FolderPlus, SquarePen, Search, Settings, Sun, Moon, Mic, Square, Volume2, ImagePlus, Loader]);
 
 pub fn launch(cx: &mut App) {
     gpui_kit::init(cx);
@@ -46,6 +47,7 @@ pub fn launch(cx: &mut App) {
     cx.set_reduce_motion(platform::less_motion());
     look::init(cx);
     typing::init(cx);
+    find::bind(cx);
     gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| app::Maisbot::new(window, cx)))
         .detach_and_log_err(cx);
     cx.activate(true);

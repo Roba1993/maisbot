@@ -17,19 +17,25 @@ pub struct Row {
     pub label: SharedString,
     pub indent: f32,
     pub selected: bool,
+    /// Something new that the user has not seen.
+    pub fresh: bool,
 }
 
 impl Row {
     pub fn new(icon: Option<IconName>, label: impl Into<SharedString>, indent: f32) -> Self {
-        Self { icon, label: label.into(), indent, selected: false }
+        Self { icon, label: label.into(), indent, selected: false, fresh: false }
     }
 
     /// The button for the name fills the line, so that it can be hit easily.
     pub fn render(self, button: Button, cx: &App) -> Div {
-        let Self { icon, label, indent, selected } = self;
+        let Self { icon, label, indent, selected, fresh } = self;
         // A button centers its own label, so the name comes as a child of full width.
         let name = h_flex().w_full().min_w_0().gap_1p5().children(icon.map(|icon| Icon::new(icon).small()));
         let name = name.child(div().flex_1().min_w_0().truncate().child(label.clone()));
+        let name = name.when(fresh, |name| {
+            let dot = div().flex_none().size(scaled(7.)).rounded_full().bg(cx.theme().primary);
+            name.font_weight(FontWeight::BOLD).child(dot)
+        });
         let button = button.accessibility_label(label).child(name);
         let theme = cx.theme();
         let (active, hover) = (theme.sidebar_accent, theme.accent);
@@ -108,8 +114,11 @@ impl Maisbot {
                 Button::new(("project-more", ix)).small().ghost().icon(Icon::new(IconName::Ellipsis)).tooltip(hint("settings"));
             more.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
         });
+        // A folded project speaks for its sessions.
+        let mine = |info: &&SessionInfo| info.project == project.id && (info.planner || !open);
+        let fresh = self.overview().sessions.iter().filter(mine).any(|info| self.unseen.contains(&info.id));
         let selected = settings || shown || self.starting() == Some(Start::Session(project.id.clone()));
-        let row = Row { selected, ..Row::new(None, label, 24.) }.render(button, cx).children(more).children(new);
+        let row = Row { selected, fresh, ..Row::new(None, label, 24.) }.render(button, cx).children(more).children(new);
         div().w_full().relative().child(row).child(div().absolute().left_1().top(scaled(4.)).child(fold))
     }
 
@@ -127,7 +136,11 @@ impl Maisbot {
             more.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
         });
         let label = format!("{}{}", sign(info), info.title);
-        let look = Row { selected: settings || (shown && !covered), ..Row::new(None, label, indent) };
+        let look = Row {
+            selected: settings || (shown && !covered),
+            fresh: self.unseen.contains(&info.id),
+            ..Row::new(None, label, indent)
+        };
         look.render(button, cx).children(more)
     }
 
@@ -139,21 +152,41 @@ impl Maisbot {
         let new = Button::new("new-project").on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)));
         let new = look(IconName::FolderPlus, "new_project", self.picker.is_some()).render(new, cx);
 
+        let finds = self.panel.as_ref().is_some_and(|panel| panel.kind == Kind::Find);
+        let find = Button::new("find").on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)));
+        let find = look(IconName::Search, "find", finds).render(find, cx);
+
         let title = |key| self.hint(text(key), cx).px_3().pt_4().pb_1().text_xs();
         let (projects, chats) = (title("projects"), title("chats"));
         let mut rows = Vec::new();
         for (ix, project) in self.projects().iter().enumerate().filter(|(_, project)| !project.chats) {
             rows.push(self.project_row(ix, project, cx));
             if self.unfolded.contains(&project.id) {
-                let sessions =
-                    self.overview().sessions.iter().enumerate().filter(|(_, info)| info.project == project.id && !info.planner);
+                let sessions = self
+                    .overview()
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, info)| info.project == project.id && !info.planner && !info.archived);
                 rows.extend(sessions.map(|(ix, info)| self.session_row(ix, info, 28., cx)));
             }
         }
         let chatty = |info: &SessionInfo| self.projects().iter().any(|project| project.chats && project.id == info.project);
         // The newest are the ones that somebody looks for.
         let talks = self.overview().sessions.iter().enumerate().rev().filter(|(_, info)| chatty(info));
-        let talks: Vec<_> = talks.map(|(ix, info)| self.session_row(ix, info, 8., cx)).collect();
+        let (old, talks): (Vec<_>, Vec<_>) = talks.partition(|(_, info)| info.archived);
+        let mut talks: Vec<_> = talks.into_iter().map(|(ix, info)| self.session_row(ix, info, 8., cx)).collect();
+        if !old.is_empty() {
+            let icon = if self.archive_open { IconName::ChevronDown } else { IconName::ChevronRight };
+            let button = Button::new("archive").on_click(cx.listener(|this, _, _, cx| {
+                this.archive_open = !this.archive_open;
+                cx.notify();
+            }));
+            talks.push(Row::new(Some(icon), format!("{} ({})", text("archive"), old.len()), 8.).render(button, cx));
+            if self.archive_open {
+                talks.extend(old.into_iter().map(|(ix, info)| self.session_row(ix, info, 28., cx)));
+            }
+        }
         let head = self.bar(cx).px_3().gap_2().child(crate::logo::small(cx)).child(self.hint("Maisbot".into(), cx));
         v_flex().size_full().bg(cx.theme().sidebar).child(head).child(
             v_flex()
@@ -163,6 +196,7 @@ impl Maisbot {
                 .py_1()
                 .items_start()
                 .overflow_y_scroll()
+                .child(find)
                 .child(chat)
                 .child(new)
                 .child(projects)

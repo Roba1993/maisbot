@@ -298,6 +298,21 @@ pub async fn start(hub: &Arc<Hub>, project: &str, ids: &[i64], ai: &str, model: 
     Ok(count)
 }
 
+/// The titles of the tasks that the planner wants to start, because the user sees no numbers.
+pub fn question(hub: &Hub, session: &str, args: &serde_json::Map<String, Value>) -> Result<String> {
+    let numbers = numbers(args.get("numbers"));
+    let all = hub.db.tasks(&hub.db.project_of(session)?)?;
+    let wanted = |task: &&Task| {
+        let waits = matches!(task.state, TaskState::Open | TaskState::Failed);
+        if numbers.is_empty() { waits } else { numbers.contains(&task.id) }
+    };
+    Ok(all.iter().filter(wanted).map(|task| format!("- {}", task.title)).collect::<Vec<_>>().join("\n"))
+}
+
+fn numbers(value: Option<&Value>) -> Vec<i64> {
+    value.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).collect()
+}
+
 /// Stops what runs; what waits is only planned again.
 pub fn stop(hub: &Hub, project: &str) -> Result<()> {
     for task in hub.db.tasks(project)? {
@@ -641,7 +656,7 @@ pub async fn call(hub: &Arc<Hub>, session: &str, tool: &str, args: &Value) -> Re
         }
         "remove_task" => hub.db.delete_task(&project, number()?).map(|()| "removed".into()),
         "start_tasks" => {
-            let ids: Vec<i64> = args["numbers"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+            let ids = numbers(args.get("numbers"));
             let (ai, model) = hub.db.last_ai(session)?.context("no AI")?;
             let count = start(hub, &project, &ids, &ai, model.as_deref()).await?;
             Ok(format!("{count} tasks started; you get a message when they have ended, so do not wait for them"))
