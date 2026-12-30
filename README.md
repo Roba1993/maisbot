@@ -175,6 +175,10 @@ the last 10 minutes. The Performance tab of a session shows the same for its own
 The arrow below each of your messages takes you back to it, with the files or only in the chat, so you can change the message
 and send it again. It can also branch off a new session from there. Nothing is lost: earlier states stay under Changes.
 
+When a chat gets too long for a model of your own, the older part is summed up and the newest part stays word for word. A line in
+the chat shows where, and opens the summary; for you the chat stays complete. Next to the message field you see how full the chat
+is for the model, and can have it summed up earlier. This needs the right context length in the settings of the AI.
+
 You can attach files of up to 20 MB with the paperclip, by pasting or by dropping them. Every AI gets the text and pictures of PDF,
 Word, Excel and PowerPoint files and of plain text, and can search long ones. The originals are in the VM under
 `/work/documents`. Of scanned pages the AI gets the first pictures, so the model has to understand pictures.

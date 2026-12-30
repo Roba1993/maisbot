@@ -6,7 +6,12 @@ use maisbot_protocol::{Agent, AgentEvent, Entry, Internet, Picture, ToBridge, Tu
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
-    Draft, Grant, Hub, command, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link,
+    Draft, Grant, Hub, command,
+    connectors::Toolbox,
+    db::TurnRow,
+    history::{self, with_missed},
+    plugins, random_code,
+    runner_link::Link,
     skills, talk, tasks,
 };
 
@@ -73,8 +78,11 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
         save(&hub, &link, &turn.session, Some(turn.id)).await;
     }
     hub.state.lock().unwrap().working.remove(&turn.session);
-    plugins::task_ended(&hub, &turn, &end);
-    tasks::turn_ended(&hub, &turn.session, &end);
+    // Nothing was done or answered there.
+    if !turn.wish.summarize {
+        plugins::task_ended(&hub, &turn, &end);
+        tasks::turn_ended(&hub, &turn.session, &end);
+    }
     if let Err(error) = start(&hub, &turn.session) {
         tracing::error!(session = turn.session, "could not start the next turn: {error:#}");
     }
@@ -148,11 +156,14 @@ async fn rules(hub: &Hub, turn: &TurnRow, agent: Agent) -> Result<Option<String>
 async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     let (agent, server) = hub.agent_of(turn)?;
     let record = |entry: Entry| hub.db.append(&turn.session, Some(turn.id), &entry);
-    if let Some(reason) = hub.missing_device(&turn.session)? {
+    if !turn.wish.summarize
+        && let Some(reason) = hub.missing_device(&turn.session)?
+    {
         record(Entry::Waiting { reason })?;
     }
     // First the device, so a missing one does not take a place from others.
-    let (machine, planner) = (hub.db.has_machine(&turn.session)?, hub.db.is_planner(&turn.session)?);
+    let summarize = turn.wish.summarize;
+    let (machine, planner) = (hub.db.has_machine(&turn.session)? && !summarize, hub.db.is_planner(&turn.session)?);
     if machine {
         hub.device(&turn.session).await?;
     }
@@ -196,7 +207,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     let (own, documents) = hub.db.attached_to(turn.id)?;
     let (mut pictures, earlier) = pictures(hub, turn, &own, &missed)?;
     let mut prompt = turn.prompt.clone();
-    if prompt.trim().is_empty() {
+    if prompt.trim().is_empty() && !summarize {
         prompt = if documents.is_empty() { "Look at the picture." } else { "Read what is attached and say in short what it is." }
             .into();
     }
@@ -230,6 +241,11 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         .chain(rules)
         .chain(skills::hint(&skills))
         .collect();
+    // It only sums up what it knows. The rest comes with the next message.
+    let up_to_date = missed.is_empty();
+    let missed = if summarize { Vec::new() } else { missed };
+    let limit = server.as_ref().map_or(history::LIMIT, |server| server.context.unwrap_or(32_768) as usize * 3 / 4);
+    let (prompt, earlier) = with_missed(missed, &prompt, limit.min(history::LIMIT), server.is_some());
     let message = Turn {
         id: turn.id,
         session: turn.session.clone(),
@@ -239,13 +255,15 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         server,
         model: turn.model.clone(),
         thread: hub.db.thread(&turn.session, &turn.ai)?,
-        prompt: with_missed(missed, &prompt),
+        prompt,
         pictures,
         rules: Some(notes.join("\n\n")).filter(|notes| !notes.is_empty()),
         tools,
         web,
         effort: turn.wish.effort,
         plan: turn.wish.plan,
+        summarize,
+        earlier,
     };
     if bridge.send(ToBridge::Turn(Box::new(message))).is_err() {
         return Ok(Entry::Interrupted);
@@ -257,7 +275,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         }
     };
     tokio::pin!(follow);
-    let (mut answered, mut drafting, mut drafts) = (false, false, 0);
+    let (mut answered, mut drafting, mut drafts, mut context) = (summarize && !up_to_date, false, 0, None);
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
@@ -298,7 +316,9 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
             | AgentEvent::Models { .. }
             | AgentEvent::Account { .. }
             | AgentEvent::Login { .. } => {}
-            AgentEvent::Done { usage } => return Ok(Entry::Done { usage }),
+            AgentEvent::Summary { text, before, after } => drop(record(Entry::Summary { text, before, after })?),
+            AgentEvent::Fill { fill } => context = Some(fill),
+            AgentEvent::Done { usage } => return Ok(Entry::Done { usage, context }),
             AgentEvent::Failed { error } => return Ok(Entry::Failed { error }),
         }
     }

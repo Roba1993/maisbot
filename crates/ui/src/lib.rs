@@ -26,6 +26,7 @@ mod services;
 mod skills;
 mod speech;
 mod start;
+mod summary;
 mod switches;
 mod talk;
 mod tasks;

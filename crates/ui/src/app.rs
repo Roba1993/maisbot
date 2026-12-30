@@ -464,7 +464,7 @@ impl Maisbot {
                             (*chat, back) = (new, true);
                             break;
                         }
-                        chat.add(record, cx);
+                        chat.add(record, self.language, cx);
                     }
                     chat.show_goal();
                     if back {
@@ -733,7 +733,7 @@ impl Maisbot {
         let plan = self.wishes.plan && !self.current().is_some_and(|info| info.planner);
         let effort = self.wishes.effort;
         let (pictures, documents) = (self.pictures.take(), self.pictures.papers.take());
-        let request = TurnRequest { session, ai, model, prompt, pictures, documents, effort, plan };
+        let request = TurnRequest { session, ai, model, prompt, pictures, documents, effort, plan, summarize: false };
         self.error = None;
         self.show_tab(View::Chat);
         self.call(Call::Send(request), Pending::Nothing);
@@ -1395,6 +1395,7 @@ impl Maisbot {
                     .children(whose.and_then(|whose| self.tools_button(whose, cx)))
                     .children(model.then(|| self.effort_button(cx)))
                     .children((!plans).then(|| self.plan_button(cx)))
+                    .children(self.fill_place(cx))
                     .child(div().flex_1())
                     .children(stop)
                     .child(self.attach_button(cx))

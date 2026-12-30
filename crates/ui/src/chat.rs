@@ -10,7 +10,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use maisbot_api::{Document, Entry, Memory, Permission, Record};
+use maisbot_api::{Document, Entry, Fill, Memory, Permission, Record};
 
 use crate::{
     app::Maisbot,
@@ -19,6 +19,7 @@ use crate::{
     memory::Change,
     panels::short,
     pictures::small as small_picture,
+    summary::{Summary, readable},
     talk::{self, Ways},
     text::Language,
 };
@@ -66,6 +67,7 @@ enum Item {
         open: bool,
     },
     Memory(Change),
+    Summary(Summary),
     /// The key of a text and what follows it.
     Line {
         key: &'static str,
@@ -129,6 +131,8 @@ pub struct Chat {
     /// The AI that works or worked last, and the one whose name was shown last.
     ai: SharedString,
     named: SharedString,
+    /// How full the chats of the AIs are, by their name.
+    fills: HashMap<SharedString, Fill>,
     /// The steps of the AI and the number of the current one.
     steps: Option<(Vec<SharedString>, usize)>,
     /// The user went back with this entry, and the history is on its way again. What comes before that is old.
@@ -138,7 +142,7 @@ pub struct Chat {
 /// Longer lines are hard to read.
 const WIDTH: f32 = 820.;
 
-fn toggle(maisbot: &WeakEntity<Maisbot>, ix: usize, step: Option<usize>, cx: &mut App) {
+pub fn toggle(maisbot: &WeakEntity<Maisbot>, ix: usize, step: Option<usize>, cx: &mut App) {
     _ = maisbot.update(cx, |this, cx| {
         if let Some(chat) = &mut this.chat {
             chat.toggle(ix, step);
@@ -231,6 +235,7 @@ impl Chat {
             goal: None,
             ai: Default::default(),
             named: Default::default(),
+            fills: HashMap::new(),
             steps: None,
             again: None,
         }
@@ -251,6 +256,10 @@ impl Chat {
             }
             _ => None,
         })
+    }
+
+    pub fn fill(&self, ai: &str) -> Option<Fill> {
+        self.fills.get(ai).copied()
     }
 
     pub fn steps(&self) -> Option<(&[SharedString], usize)> {
@@ -347,7 +356,7 @@ impl Chat {
         }
     }
 
-    pub fn add(&mut self, record: Record, cx: &mut Context<Maisbot>) {
+    pub fn add(&mut self, record: Record, language: Language, cx: &mut Context<Maisbot>) {
         if self.again.is_some_and(|back| record.seq > back) || record.seq <= self.last {
             return;
         }
@@ -362,7 +371,7 @@ impl Chat {
         if matches!(record.entry, Entry::Text { .. } | Entry::Tool { .. }) {
             self.name_ai();
         }
-        if matches!(record.entry, Entry::User { .. }) {
+        if matches!(&record.entry, Entry::User { by, .. } if by.as_deref() != Some("summary")) {
             self.close_question();
             self.steps = None;
         }
@@ -378,7 +387,9 @@ impl Chat {
                 };
                 self.ai = ai;
                 // Two spaces keep the line breaks, which Markdown would otherwise join.
-                if by.as_deref() == Some("check") {
+                if by.as_deref() == Some("summary") {
+                    line("summary_asked", text, false)
+                } else if by.as_deref() == Some("check") {
                     line("tasks_checked", String::new(), false)
                 } else {
                     Item::User {
@@ -417,7 +428,16 @@ impl Chat {
                 return;
             }
             Entry::Memory { id, user, text, old } => Item::Memory(Change { id, user, text, old }),
-            Entry::Back { .. } => return,
+            Entry::Summary { text, before, after } => {
+                let text = markdown(&readable(&text, language));
+                if let Some(fill) = self.fills.get_mut(&self.ai).filter(|_| after > 0) {
+                    fill.used = after;
+                }
+                self.fold_steps();
+                Item::Summary(Summary { text, sizes: (before, after), open: false })
+            }
+            // The AIs begin new chats.
+            Entry::Back { .. } => return self.fills.clear(),
             Entry::Tool { name, detail, id, more } => {
                 self.drop_draft();
                 // Older entries have no output.
@@ -444,8 +464,13 @@ impl Chat {
             Entry::Saved { number, files } => line("files_saved", format!("{files}|{number}"), false),
             Entry::Note { text } => line("", text, false),
             // A copied one.
-            Entry::Done { usage } if usage.output == 0 => return,
-            Entry::Done { usage } => line("done", format!("{} → {} Tokens", short(usage.input), short(usage.output)), false),
+            Entry::Done { usage, .. } if usage.output == 0 => return,
+            Entry::Done { usage, context } => {
+                if let Some(fill) = context {
+                    self.fills.insert(self.ai.clone(), fill);
+                }
+                line("done", format!("{} → {} Tokens", short(usage.input), short(usage.output)), false)
+            }
             Entry::Failed { error } => line("failed", error, true),
             Entry::Stopped => line("stopped", String::new(), false),
             Entry::Interrupted => line("interrupted", String::new(), true),
@@ -492,6 +517,10 @@ impl Chat {
 
     /// Opens or closes a group of steps, or one of them.
     fn toggle(&mut self, ix: usize, step: Option<usize>) {
+        if let Some(Item::Summary(summary)) = self.items.get_mut(ix) {
+            summary.open = !summary.open;
+            return self.redraw(ix);
+        }
         if let Some(Item::Tools { steps, open }) = self.items.get_mut(ix) {
             match step {
                 Some(step) => {
@@ -652,6 +681,7 @@ impl Chat {
                     let notes = (notes.0.as_str(), notes.1.as_deref());
                     row.child(change.render(ix, notes, language, &maisbot, cx)).into_any_element()
                 }
+                Item::Summary(summary) => row.child(summary.render(ix, language, &maisbot, cx)).into_any_element(),
                 Item::Line { key, detail, bad } => {
                     let text = match (*key, detail.split_once('|')) {
                         ("files_saved", Some((files, number))) => {

@@ -17,6 +17,8 @@ use crate::{
     documents,
 };
 
+/// What `Entry::User::by` says if the user only wants the chat summed up.
+pub const SUMMARY: &str = "summary";
 /// Most models of one AI. Some providers offer hundreds.
 const MODELS: usize = 1000;
 const ANSWER: usize = 4 * 1024 * 1024;
@@ -180,7 +182,7 @@ impl Hub {
     pub fn queue(&self, request: &TurnRequest, by: Option<&str>) -> Result<(i64, i64), ApiError> {
         request.model.as_deref().map_or(Ok(()), check_model)?;
         let pictures = &request.pictures;
-        if request.prompt.trim().is_empty() && pictures.is_empty() && request.documents.is_empty() {
+        if !request.summarize && request.prompt.trim().is_empty() && pictures.is_empty() && request.documents.is_empty() {
             return Err(bad_request("the message is empty"));
         }
         if pictures.iter().map(|picture| picture.data.len()).sum::<usize>() > Picture::LIMIT {
@@ -204,7 +206,11 @@ impl Hub {
         if !ai.enabled {
             return Err(bad_request("this AI is turned off"));
         }
-        let wish = Wish { effort: request.effort, plan: request.plan };
+        if request.summarize && !(ai.is_own() && self.db.thread(&request.session, &ai.id)?.is_some()) {
+            return Err(bad_request("there is nothing to sum up yet"));
+        }
+        let by = if request.summarize { Some(SUMMARY) } else { by };
+        let wish = Wish { effort: request.effort, plan: request.plan, summarize: request.summarize };
         let usual = ai.preferred().map(|model| model.name.as_str()).or(ai.standard.as_deref());
         let model = request.model.as_deref().or(usual);
         if ai.is_own() && model.is_none() {

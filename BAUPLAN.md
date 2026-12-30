@@ -325,8 +325,7 @@ ihre Session sehen darf.
 
 - Der Agent läuft in der Bridge und braucht weder Claude Code noch Codex. Er kennt vier Werkzeuge: Befehl ausführen, Lesen,
   Schreiben, Ändern. Alles geschieht in der VM. `maisbot-bridge check` prüft ihn wie die beiden anderen.
-- Er hält den Verlauf selbst. Wird es eng, kürzt er erst alte Ausgaben und fasst dann zusammen. Der letzte Auftrag bleibt
-  dabei im Wortlaut.
+- Er hält den Verlauf selbst und fasst ihn zusammen, wenn es eng wird (Abschnitt 31).
 - Wiederholt ein Modell immer denselben Aufruf, bekommt es erst einen Hinweis, dann endet die Aufgabe.
 - `maisbot` in der VM ist nur ein Bote. Der Hub startet dort je Aufgabe ein kleines Programm, das die Wünsche weiterreicht.
   Entschieden wird alles im Hub, die VM kennt keinen Schlüssel. Endet die Aufgabe, hört niemand mehr zu.
@@ -528,3 +527,24 @@ Mit einem echten Abo von Claude oder Codex ist es noch nicht ausprobiert.
 Verglichen wurde mit vier PDFs, einer Word- und einer Excel-Datei und einem Scan: Xberg 1.5.5 (Nachfolger von Kreuzberg, MIT, PDF in
 reinem Rust) las alles und hielt Spalten auseinander. **anydoc** 0.2.5 lehnte ein PDF mit wenig Text ab und mischte Spalten, wäre
 aber kleiner: ein Testprogramm hatte 11 statt 47 MB und 124 statt 363 Pakete.
+
+## 31. Lange Chats zusammenfassen
+
+**Stand 2026-12-30:** umgesetzt und mit einem lokalen Modell (Qwen 3 VL 8B) ausprobiert. Vorbild ist Pi, aber alle Grenzen sind
+Anteile des Kontexts, weil Pis feste Zahlen nicht in kleine Modelle passen.
+
+- Nur für eigene Modelle. Claude Code und Codex fassen ihre Chats selbst zusammen.
+- Ab 3/4 des Kontexts kürzt der Agent erst alte Ausgaben. Reicht das nicht bis zur Hälfte, fasst er zusammen. Das neueste Viertel
+  bleibt wörtlich, ebenso der laufende Auftrag. Aufrufe und ihre Ausgaben werden nie getrennt.
+- Feste Gliederung: Ziel, Wünsche, Erledigt, Offen, Angaben, Nächstes. Die nächste Zusammenfassung schreibt die vorige fort. Die
+  Liste der geänderten Dateien führt der Agent selbst, nicht das Modell.
+- Was zu lang ist, liest das Modell in Teilen, nichts fällt vorher weg. Abgebrochene, leere und zu lange Antworten zählen nicht;
+  nach vier Versuchen bleibt die alte Zusammenfassung mit dem Ende des Verlaufs, und der Chat sagt es.
+- Zum Zusammenfassen soll das Modell nicht nachdenken. Modelle, die immer denken (wie `qwen3-vl:8b` bei Ollama), brauchen im Test
+  eine halbe bis zwei Minuten. Dreht sich eines im Kreis, versucht es der Agent nur noch einmal.
+- Meldet der Server „zu lang“, nimmt der Agent an, dass der Kontext nur halb so groß ist, und versucht es noch einmal.
+- **Von Hand:** Neben dem Eingabefeld steht, wie voll der Chat der KI ist. Dort lässt er sich zusammenfassen, auf Wunsch mit dem
+  Text im Feld als Hinweis. Das ist ein Auftrag ohne Antwort (`TurnRequest::summarize`), also gelten Warteschlange und Stopp.
+- **Im Chat** steht eine Trennlinie zum Aufklappen (`Entry::Summary`). Für Menschen bleibt der Chat vollständig.
+- **Wechseln, Zurück, Abzweigen:** Was die KI verpasst hat und nicht hineinpasst, erzählt die letzte Zusammenfassung. Fehlt darin
+  etwas, fasst ein eigenes Modell es vorher zusammen. Claude und Codex erfahren dann nur, wie viele Einträge fehlen.

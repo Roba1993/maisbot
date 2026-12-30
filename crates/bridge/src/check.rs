@@ -371,6 +371,8 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
         web: case != Case::Usual,
         effort: None,
         plan: false,
+        summarize: false,
+        earlier: None,
     };
     let models = match agent {
         _ if own => Vec::new(),

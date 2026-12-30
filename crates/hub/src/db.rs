@@ -375,7 +375,10 @@ ALTER TABLE events ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE turns ADD COLUMN effort TEXT;
 ALTER TABLE turns ADD COLUMN plan INTEGER NOT NULL DEFAULT 0;";
 
-const UPDATES: [&str; 23] = [
+/// Turns in which an AI only sums up its chat.
+const SUMMARIES: &str = "ALTER TABLE turns ADD COLUMN summarize INTEGER NOT NULL DEFAULT 0;";
+
+const UPDATES: [&str; 24] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -399,6 +402,7 @@ const UPDATES: [&str; 23] = [
     BACK,
     crate::memory::TABLE,
     crate::documents::TABLE,
+    SUMMARIES,
 ];
 
 pub struct Db {
@@ -425,6 +429,8 @@ pub struct TurnRow {
 pub struct Wish {
     pub effort: Option<Effort>,
     pub plan: bool,
+    /// The AI only sums up its chat; there is no answer.
+    pub summarize: bool,
 }
 
 fn internet(open: bool, hosts: Option<String>) -> Internet {
@@ -627,13 +633,21 @@ impl Db {
                 ids.push(id);
             }
             tx.execute(
-                "INSERT INTO turns (session, agent, model, prompt, state, effort, plan) VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
-                params![session, ai.0, model, prompt, effort.as_ref().and_then(|effort| effort.as_str()), wish.plan],
+                "INSERT INTO turns (session, agent, model, prompt, state, effort, plan, summarize)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7)",
+                params![
+                    session,
+                    ai.0,
+                    model,
+                    prompt,
+                    effort.as_ref().and_then(|effort| effort.as_str()),
+                    wish.plan,
+                    wish.summarize
+                ],
             )?;
             let turn = tx.last_insert_rowid();
             let documents = crate::documents::attach(tx, session, documents)?;
-            let entry =
-                Entry::User { ai: ai.1.into(), text: prompt.into(), pictures: ids, documents, by: by.map(Into::into) };
+            let entry = Entry::User { ai: ai.1.into(), text: prompt.into(), pictures: ids, documents, by: by.map(Into::into) };
             Ok((turn, append(tx, session, Some(turn), &entry)?))
         })
     }
@@ -663,14 +677,14 @@ impl Db {
         self.write(|tx| {
             let row = tx
                 .query_row(
-                    "SELECT id, agent, model, prompt, state, effort, plan FROM turns WHERE session = ?1 AND state != 'ended'
+                    "SELECT id, agent, model, prompt, state, effort, plan, summarize FROM turns WHERE session = ?1 AND state != 'ended'
                      ORDER BY state = 'running' DESC, id LIMIT 1",
                     [session],
                     |row| {
                         let state: String = row.get(4)?;
                         let effort: Option<String> = row.get(5)?;
                         let effort = effort.and_then(|effort| serde_json::from_value(effort.into()).ok());
-                        let wish = Wish { effort, plan: row.get(6)? };
+                        let wish = Wish { effort, plan: row.get(6)?, summarize: row.get(7)? };
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, state, wish))
                     },
                 )
@@ -1380,7 +1394,7 @@ impl Db {
     pub fn has_question(&self, session: &str) -> Result<bool> {
         self.read(|connection| {
             let sql = "SELECT coalesce((SELECT entry ->> 'type' FROM events WHERE session = ?1 AND NOT gone
-                 AND entry ->> 'type' IN ('user', 'question') ORDER BY seq DESC LIMIT 1) = 'question', 0)";
+                 AND entry ->> 'type' IN ('user', 'question') AND entry ->> 'by' IS NOT 'summary' ORDER BY seq DESC LIMIT 1) = 'question', 0)";
             Ok(connection.query_row(sql, [session], |row| row.get(0))?)
         })
     }
@@ -1774,7 +1788,7 @@ mod tests {
         let (second, _) = db.queue_turn("a", ("codex", "Codex"), Some("m"), "two", &[], &[], None, Wish::default()).unwrap();
         assert_eq!(db.start_next("a").unwrap().unwrap().id, first);
         assert!(db.start_next("a").unwrap().is_none());
-        db.end_turn("a", first, &Entry::Done { usage: Usage::default() }).unwrap();
+        db.end_turn("a", first, &Entry::Done { usage: Usage::default(), context: None }).unwrap();
         let next = db.start_next("a").unwrap().unwrap();
         assert_eq!((next.id, next.ai.as_str(), next.model.as_deref()), (second, "codex", Some("m")));
     }
@@ -1796,7 +1810,7 @@ mod tests {
                 db.append("a", Some(turn.id), &Entry::Text { text: prompt.to_uppercase() }).unwrap();
                 db.set_seen(&turn).unwrap();
             }
-            db.end_turn("a", turn.id, &Entry::Done { usage: Usage::default() }).unwrap();
+            db.end_turn("a", turn.id, &Entry::Done { usage: Usage::default(), context: None }).unwrap();
             missed
         };
         assert_eq!(run("claude", "one", true), "");
@@ -1896,7 +1910,7 @@ mod tests {
         let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[], &[], None, Wish::default()).unwrap();
         db.start_next(&session).unwrap();
         db.add_snapshot(&session, Some(turn), &Snapshot::default(), 1).unwrap();
-        db.end_turn(&session, turn, &Entry::Done { usage: Usage { input: 5, output: 2 } }).unwrap();
+        db.end_turn(&session, turn, &Entry::Done { usage: Usage { input: 5, output: 2 }, context: None }).unwrap();
         assert_eq!(db.usage(&user, 0).unwrap()[0].usage, Usage { input: 5, output: 2 });
         assert!(db.usage(&user, i64::MAX).unwrap().is_empty() && db.usage("other", 0).unwrap().is_empty());
         db.delete_session(&session).unwrap();

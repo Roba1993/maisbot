@@ -1,14 +1,15 @@
 //! Maisbot's own agent, for model servers of the user. It has four tools for the VM and what the hub offers, keeps the
 //! chat itself, and says little to the model, because local models have little room.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
-use maisbot_protocol::{AgentEvent, Effort, ModelServer, Turn, Usage};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use maisbot_protocol::{AgentEvent, Earlier, Effort, Fill, ModelServer, Turn, Usage};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -16,6 +17,7 @@ use crate::{
     Events, Settings,
     offers::{Access, Offers},
     show,
+    summary::{self, Summary, is_from_user, shorten},
 };
 
 const PROMPT: &str = "You are an agent of Maisbot and work on the user's task until it is done. Use your tools instead of \
@@ -26,7 +28,7 @@ const PROMPT: &str = "You are an agent of Maisbot and work on the user's task un
 /// How much a model keeps in mind if the user did not say it.
 const CONTEXT: usize = 32_768;
 /// Characters per token, rather too few, so that the estimate is rather too high.
-const CHARS: usize = 3;
+pub const CHARS: usize = 3;
 /// A picture in tokens, about.
 const PICTURE: usize = 1_500;
 /// A computer at home may first load the model and read a long chat before it says anything.
@@ -35,23 +37,26 @@ const SILENCE: Duration = Duration::from_secs(15 * 60);
 const ROUNDS: usize = 300;
 /// Small models sometimes do the same thing again and again.
 const REPEATS: usize = 6;
-/// Messages at the end that stay whole when the chat gets too long.
-const FRESH: usize = 6;
-const SHORTENED: usize = 300;
 
 pub struct Own {
     http: reqwest::Client,
     folder: PathBuf,
     /// Address and name of models that refused pictures.
     blind: Mutex<HashSet<(String, String)>>,
-    /// The same for models that do not know how long they should think: how many ways of `think` they refused.
-    simple: Mutex<HashMap<(String, String), usize>>,
+    /// The same for models that do not know how long they should think: how many ways of `think` they refused,
+    /// with and without `quick`.
+    simple: Mutex<HashMap<(String, String, bool), usize>>,
 }
 
 /// Ways to say how long a model should think. Servers know both, only the first, or none.
-fn think(body: &mut Value, effort: Effort, refused: usize) {
+fn think(body: &mut Value, effort: Effort, quick: bool, refused: usize) {
     if refused < 2 {
-        body["reasoning_effort"] = json!(if effort == Effort::Low { "low" } else { "high" });
+        body["reasoning_effort"] = json!(match effort {
+            // For Ollama, "low" is thinking like any other. Not every server knows "none".
+            Effort::Low if quick && refused < 1 => "none",
+            Effort::Low => "low",
+            _ => "high",
+        });
     }
     if refused < 1 {
         // Local servers hand this to the model, for example Qwen, which can also answer without thinking.
@@ -218,7 +223,7 @@ fn picture(kind: &str, data: &str) -> Value {
 }
 
 /// Tokens of a message, about.
-fn size(message: &Value) -> usize {
+pub fn size(message: &Value) -> usize {
     let content = match &message["content"] {
         Value::Array(parts) => parts
             .iter()
@@ -230,12 +235,12 @@ fn size(message: &Value) -> usize {
     (content + calls) / CHARS + 8
 }
 
-fn sizes(chat: &[Value]) -> usize {
+pub fn sizes(chat: &[Value]) -> usize {
     chat.iter().map(size).sum()
 }
 
 /// Replaces pictures by a note. Returns whether there were any.
-fn without_pictures(chat: &mut [Value], note: &str) -> bool {
+pub fn without_pictures(chat: &mut [Value], note: &str) -> bool {
     let mut any = false;
     for part in chat.iter_mut().filter_map(|message| message["content"].as_array_mut()).flatten() {
         if part["type"] == "image_url" {
@@ -243,27 +248,6 @@ fn without_pictures(chat: &mut [Value], note: &str) -> bool {
         }
     }
     any
-}
-
-/// Shortens what tools said some time ago; the model can run them again.
-fn shorten(chat: &mut [Value]) {
-    let old = chat.len().saturating_sub(FRESH);
-    without_pictures(&mut chat[..old], "[an earlier picture]");
-    for message in &mut chat[..old] {
-        if message["role"] == "tool"
-            && let Some(text) = message["content"].as_str().filter(|text| text.len() > SHORTENED * 2)
-        {
-            message["content"] = json!(format!("[shortened] {}", show::middle_cut(text, SHORTENED)));
-        }
-        for call in message["tool_calls"].as_array_mut().into_iter().flatten() {
-            let arguments = &mut call["function"]["arguments"];
-            if arguments.as_str().is_some_and(|text| text.len() > SHORTENED * 4) {
-                // It has to stay readable as JSON.
-                *arguments =
-                    json!(json!({"shortened": show::middle_cut(arguments.as_str().unwrap_or_default(), SHORTENED)}).to_string());
-            }
-        }
-    }
 }
 
 /// A stopped turn leaves calls without an answer, which servers refuse.
@@ -279,34 +263,40 @@ fn repair(chat: &mut Vec<Value>) {
     }
 }
 
-/// The chat as a text that the model can sum up.
-fn written(chat: &[Value]) -> String {
-    let line = |message: &Value| {
-        let mut text = show::text_of(&message["content"]);
-        for call in message["tool_calls"].as_array().into_iter().flatten() {
-            let function = &call["function"];
-            let arguments = show::middle_cut(function["arguments"].as_str().unwrap_or_default(), SHORTENED);
-            text.push_str(&format!("\n[uses {} {arguments}]", function["name"].as_str().unwrap_or_default()));
-        }
-        format!("{}: {text}", message["role"].as_str().unwrap_or_default())
-    };
-    chat.iter().map(line).collect::<Vec<_>>().join("\n\n")
-}
-
 /// The name of the file is made here, but it comes back through the hub.
 fn is_thread(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn load(folder: &Path, thread: &str) -> Option<Vec<Value>> {
-    let text = is_thread(thread).then(|| std::fs::read(folder.join(thread)).ok())??;
-    serde_json::from_slice(&text).ok()
+/// The chat, and how many tokens it had for the model.
+#[derive(Default, Serialize, Deserialize)]
+struct Kept {
+    chat: Vec<Value>,
+    known: usize,
 }
 
-fn store(folder: &Path, thread: &str, chat: &[Value]) -> Result<()> {
+fn load(folder: &Path, thread: &str) -> Option<Kept> {
+    let text = is_thread(thread).then(|| std::fs::read(folder.join(thread)).ok())??;
+    // Earlier versions stored only the messages.
+    let old = || Some(Kept { chat: serde_json::from_slice(&text).ok()?, known: 0 });
+    serde_json::from_slice(&text).ok().or_else(old)
+}
+
+fn store(folder: &Path, thread: &str, chat: &[Value], known: usize) -> Result<()> {
     let (file, new) = (folder.join(thread), folder.join(format!("{thread}.new")));
-    std::fs::write(&new, serde_json::to_vec(chat)?)?;
+    std::fs::write(&new, json!({"chat": chat, "known": known}).to_string())?;
     Ok(std::fs::rename(new, file)?)
+}
+
+/// Why the chat should get shorter.
+#[derive(Clone, Copy, PartialEq)]
+enum Why<'a> {
+    /// Only if it has grown close to what the model can keep in mind.
+    Grown,
+    /// The server refused it.
+    TooLong,
+    /// The user wants it, and may say what matters.
+    Wished(Option<&'a str>),
 }
 
 /// Who answers, and what the requests have in common.
@@ -317,6 +307,8 @@ struct Talk<'a> {
     tools: Vec<Value>,
     context: usize,
     effort: Option<Effort>,
+    /// With little effort, it should not think at all.
+    quick: bool,
 }
 
 impl Own {
@@ -340,9 +332,10 @@ impl Own {
             body["tools"] = json!(talk.tools);
         }
         let eyes = (talk.server.address.clone(), talk.model.to_owned());
-        let refused = self.simple.lock().unwrap().get(&eyes).copied().unwrap_or(0);
+        let way = (eyes.0.clone(), eyes.1.clone(), talk.quick);
+        let refused = self.simple.lock().unwrap().get(&way).copied().unwrap_or(0);
         if let Some(effort) = talk.effort {
-            think(&mut body, effort, refused);
+            think(&mut body, effort, talk.quick, refused);
         }
         let mut call = self
             .http
@@ -367,7 +360,7 @@ impl Own {
                     Refused::TooLong
                 }
                 () if talk.effort.is_some() && refused < 2 && matches!(status.as_u16(), 400 | 422) => {
-                    self.simple.lock().unwrap().insert(eyes, refused + 1);
+                    self.simple.lock().unwrap().insert(way, refused + 1);
                     Refused::Effort
                 }
                 // Servers say this in many ways, so with pictures every refusal of the request counts.
@@ -423,45 +416,122 @@ impl Own {
         Ok(answer)
     }
 
-    /// Makes room if the chat has grown close to what the model can keep in mind.
-    async fn fit(&self, talk: &Talk<'_>, chat: &mut Vec<Value>, known: usize, force: bool, send: &Events) -> Result<()> {
+    /// Carries the summary on with what stands in these lines. False if the model did not manage it; then it stays as it was.
+    async fn sum_up(
+        &self,
+        talk: &Talk<'_>,
+        summary: &mut Summary,
+        lines: &[String],
+        hint: Option<&str>,
+        usage: &mut Usage,
+    ) -> Result<bool> {
+        let quick = Talk { system: summary::SYSTEM.into(), tools: Vec::new(), effort: Some(Effort::Low), quick: true, ..*talk };
+        let words = (talk.context / 16).clamp(150, 1_200);
+        let most = talk.context * CHARS / 5;
+        let mut parts: VecDeque<_> = summary::parts(lines, talk.context * CHARS / 2).into();
+        let mut text = summary.text.clone();
+        while let Some(part) = parts.pop_front() {
+            let (mut tries, mut new) = (0, None);
+            while new.is_none() {
+                tries += 1;
+                // One that got too long is wished shorter.
+                let wish = summary::request(&text, &part, hint, words / tries);
+                match self.ask(&quick, &[user(&wish, Vec::new())], false, |_| {}).await {
+                    Ok(answer) => {
+                        let more = answer.usage.unwrap_or_default();
+                        (usage.input, usage.output) = (usage.input + more.input, usage.output + more.output);
+                        let good = !answer.cut && !answer.text.trim().is_empty() && answer.text.len() <= most;
+                        new = good.then(|| answer.text.trim().to_owned());
+                    }
+                    Err(Refused::TooLong) if part.len() > 2_000 => {
+                        let halves = summary::parts(std::slice::from_ref(&part), part.chars().count().div_ceil(2));
+                        halves.into_iter().rev().for_each(|half| parts.push_front(half));
+                        break;
+                    }
+                    Err(Refused::Other(error)) => return Err(error),
+                    // Asked again in another way.
+                    Err(Refused::Effort) => tries -= 1,
+                    // This took minutes, so not as often.
+                    Err(Refused::Circles) => tries += 1,
+                    Err(_) => {}
+                }
+                if new.is_none() && tries >= 4 {
+                    return Ok(false);
+                }
+            }
+            text = new.unwrap_or(text);
+        }
+        summary.text = text;
+        Ok(true)
+    }
+
+    /// Makes room in the chat. `known` is how many tokens it has for the model, 0 if nobody has counted yet.
+    async fn fit(
+        &self,
+        talk: &Talk<'_>,
+        chat: &mut Vec<Value>,
+        known: &mut usize,
+        why: Why<'_>,
+        usage: &mut Usage,
+        send: &Events,
+    ) -> Result<()> {
         let fixed = (talk.system.len() + talk.tools.iter().map(|tool| tool.to_string().len()).sum::<usize>()) / CHARS;
-        let most = talk.context * 3 / 4;
         // What the server counted is better than an estimate.
-        let full = |chat: &[Value]| fixed + sizes(chat) > most;
-        if !force && known <= most && !(known == 0 && full(chat)) {
+        let estimate = fixed + sizes(chat);
+        let before = if *known > 0 { *known } else { estimate };
+        let now = |chat: &[Value]| before * (fixed + sizes(chat)) / estimate.max(1);
+        if why == Why::Grown && before <= talk.context * 3 / 4 {
             return Ok(());
         }
+        let (mut summary, first) = Summary::of(chat);
+        let mut lines: Vec<_> = chat.iter().map(summary::line).collect();
         shorten(chat);
-        if !full(chat) && !force {
+        *known = now(chat);
+        // Otherwise it would be full again after the next step.
+        if why == Why::Grown && *known <= talk.context / 2 {
             return Ok(());
         }
-        // The task itself and the last step stay as they are.
-        let task = chat.iter().rposition(|message| message["role"] == "user" && message["content"].is_string());
-        let task = task.map(|ix| show::middle_cut(chat[ix]["content"].as_str().unwrap_or_default(), talk.context / 4));
-        let step = chat.iter().rposition(|message| message["role"] == "assistant" && !message["tool_calls"].is_null());
-        let mut end = chat.split_off(step.filter(|step| *step + FRESH >= chat.len()).unwrap_or(chat.len()));
-        for message in end.iter_mut().filter(|message| message["role"] == "tool") {
-            let text = show::middle_cut(message["content"].as_str().unwrap_or_default(), talk.context / 2);
-            message["content"] = json!(text);
+        let keep = talk.context / 4;
+        let keep = if let Why::Wished(_) = why { keep.min(sizes(&chat[first..]) / 2) } else { keep };
+        let start = summary::cut(chat, first, keep);
+        if let Why::Wished(_) = why {
+            ensure!(start > first, "there is nothing to sum up yet");
         }
-        let story = show::middle_cut(&written(chat), talk.context * CHARS / 2);
-        let wish = format!(
-            "This is the chat of an agent with a user so far. Sum it up so that the agent can go on without the chat: the task and \
-             wishes of the user, decisions, which files matter and what was changed, what was learned, and what comes next. Only \
-             write the summary.\n\n{story}"
-        );
-        let talk = Talk { system: "You write exact and short summaries.".into(), tools: Vec::new(), effort: None, ..*talk };
-        let summary = match self.ask(&talk, &[user(&wish, Vec::new())], false, |_| {}).await {
-            Ok(answer) if !answer.text.trim().is_empty() => answer.text,
-            // The end of the story is better than nothing.
-            _ => show::middle_cut(&story, talk.context / 2),
-        };
-        let task = task.map(|task| format!("\n\nThe current task of the user, word for word:\n{task}")).unwrap_or_default();
-        *chat =
-            vec![user(&format!("Summary of the chat so far, because it became too long:\n{}{task}", summary.trim()), Vec::new())];
+        let mut end = chat.split_off(start);
+        summary::squeeze(&mut end, talk.context / 3);
+        if start > first {
+            let newer = chat[first..].iter().rfind(|message| is_from_user(message));
+            let stays = end.iter().any(is_from_user);
+            // The task that the summary held is over, so it is only a part of the story now.
+            if (stays || newer.is_some())
+                && let Some(old) = summary.task.take()
+            {
+                lines[first].insert_str(0, &format!("[User]: {old}\n\n"));
+            }
+            if !stays && let Some(task) = newer {
+                summary.task = Some(show::middle_cut(&show::text_of(&task["content"]), talk.context / 4));
+            }
+            summary.add_files(&chat[first..]);
+            let hint = if let Why::Wished(hint) = why { hint } else { None };
+            if !self.sum_up(talk, &mut summary, &lines[first..start], hint, usage).await? {
+                ensure!(!matches!(why, Why::Wished(_)), "{} did not manage to sum up the chat", talk.model);
+                // The end of it is better than nothing.
+                let story = lines[first..start].join("\n\n");
+                let skipped = story.chars().count().saturating_sub(talk.context * CHARS / 8);
+                let rest: String = story.chars().skip(skipped).collect();
+                summary.text = format!("{}\n\nThe end of what happened after that:\n{rest}", summary.text);
+                send.send(AgentEvent::Note {
+                    text: format!("{} did not manage to sum up the chat, so older parts of it are left out", talk.model),
+                });
+            }
+        }
+        let summed = start > first || first > 0;
+        *chat = if summed { summary.messages(end.first()) } else { Vec::new() };
         chat.append(&mut end);
-        send.send(AgentEvent::Note { text: "the chat became too long for the model and was summed up".into() });
+        *known = now(chat);
+        if start > first {
+            send.send(AgentEvent::Summary { text: summary.shown(), before: before as u64, after: *known as u64 });
+        }
         Ok(())
     }
 
@@ -497,35 +567,63 @@ impl Own {
             json!({"type": "function", "function": function})
         };
         let system = [PROMPT.into(), crate::hint(turn, access.is_some())].join("\n\n");
-        let talk = Talk {
+        let mut talk = Talk {
             server,
             model,
             system: system.trim_end().into(),
             tools: tools.into_iter().map(function).collect(),
             context: server.context.map_or(CONTEXT, |context| context as usize),
             effort: turn.effort,
+            quick: false,
         };
 
-        let (thread, mut chat) = match &turn.thread {
+        let (thread, Kept { mut chat, mut known }) = match &turn.thread {
             // The hub then sends what the new chat misses.
             Some(thread) => match load(&self.folder, thread) {
-                Some(chat) => (thread.clone(), chat),
+                Some(kept) => (thread.clone(), kept),
                 None => {
                     send.fail("no rollout found for thread".into());
                     return Ok(());
                 }
             },
-            None => (rand::random::<[u8; 16]>().iter().map(|byte| format!("{byte:02x}")).collect(), Vec::new()),
+            None => (rand::random::<[u8; 16]>().iter().map(|byte| format!("{byte:02x}")).collect(), Kept::default()),
         };
         repair(&mut chat);
+        let mut usage = Usage::default();
+        let fill = |known: usize, context: usize| AgentEvent::Fill { fill: Fill { used: known as u64, size: context as u64 } };
+        if turn.summarize {
+            let hint = Some(turn.prompt.trim()).filter(|hint| !hint.is_empty());
+            self.fit(&talk, &mut chat, &mut known, Why::Wished(hint), &mut usage, send).await?;
+            store(&self.folder, &thread, &chat, known)?;
+            send.send(fill(known, talk.context));
+            send.send(AgentEvent::Done { usage });
+            return Ok(());
+        }
+        let mut prompt = turn.prompt.clone();
+        if let Some(Earlier { summary, lines }) = &turn.earlier {
+            let mut summary = Summary::read(summary.as_deref().unwrap_or_default());
+            if !self.sum_up(&talk, &mut summary, lines, None, &mut usage).await? {
+                send.send(AgentEvent::Note { text: format!("{model} did not manage to sum up what came before") });
+            } else {
+                send.send(AgentEvent::Summary { text: summary.shown(), before: 0, after: 0 });
+            }
+            if chat.is_empty() {
+                chat = summary.messages(None);
+            } else if !summary.text.is_empty() {
+                prompt = format!("Summary of what happened first while you were away:\n{}\n\n{prompt}", summary.shown());
+            }
+        }
         let pictures = turn.pictures.iter().map(|one| picture(&one.kind, &one.data)).collect();
-        chat.push(user(&turn.prompt, pictures));
-        store(&self.folder, &thread, &chat)?;
+        chat.push(user(&prompt, pictures));
+        if known > 0 {
+            known += size(&chat[chat.len() - 1]);
+        }
+        store(&self.folder, &thread, &chat, known)?;
         send.send(AgentEvent::Thread { id: thread.clone() });
 
         let eyes = (server.address.clone(), model.to_owned());
-        let (mut usage, mut known, mut last, mut repeats) = (Usage::default(), 0, Vec::new(), 0);
-        let (mut squeezed, mut circles, mut empty) = (false, 0, false);
+        let (mut last, mut repeats) = (Vec::new(), 0);
+        let (mut squeezed, mut circles, mut empty) = (0, 0, false);
         for _ in 0..ROUNDS {
             const DECIDE: &str = "[You thought for very long without doing anything. Decide now: use a tool or answer.]";
             const GO_ON: &str = "[Your answer was empty. Do the next step, or say in a sentence what you did.]";
@@ -534,7 +632,7 @@ impl Own {
             if blind && without_pictures(&mut chat, UNSEEN) {
                 send.send(AgentEvent::Note { text: format!("the model {model} cannot see pictures") });
             }
-            self.fit(&talk, &mut chat, known, false, send).await?;
+            self.fit(&talk, &mut chat, &mut known, Why::Grown, &mut usage, send).await?;
             let hint = if circles > 0 { Some(DECIDE) } else { empty.then_some(GO_ON) };
             if let Some(hint) = hint {
                 chat.push(user(hint, Vec::new()));
@@ -559,15 +657,17 @@ impl Own {
                     self.blind.lock().unwrap().insert(eyes.clone());
                     continue;
                 }
-                Err(Refused::TooLong) if !squeezed => {
-                    squeezed = true;
-                    self.fit(&talk, &mut chat, usize::MAX, true, send).await?;
+                Err(Refused::TooLong) if squeezed < 2 => {
+                    squeezed += 1;
+                    // It keeps less in mind than the settings say.
+                    talk.context = (talk.context / 2).max(4_096);
+                    self.fit(&talk, &mut chat, &mut known, Why::TooLong, &mut usage, send).await?;
                     continue;
                 }
                 Err(Refused::Other(error)) => return Err(error),
                 Err(_) => bail!("the chat is too long for {model}; give it more context or start a new session"),
             };
-            (squeezed, circles) = (false, 0);
+            (squeezed, circles) = (0, 0);
             let new = answer.usage.unwrap_or_default();
             (usage.input, usage.output) = (usage.input + new.input, usage.output + new.output);
             let nothing = answer.calls.is_empty() && answer.text.trim().is_empty() && !answer.cut;
@@ -581,7 +681,8 @@ impl Own {
                 bail!("the model gave an empty answer");
             }
             chat.push(answer.message());
-            store(&self.folder, &thread, &chat)?;
+            known = (new.input + new.output) as usize;
+            store(&self.folder, &thread, &chat, known)?;
             if !answer.text.trim().is_empty() {
                 send.send(AgentEvent::Text { text: answer.text.trim().into() });
             }
@@ -589,6 +690,7 @@ impl Own {
                 if answer.cut {
                     bail!("the answer broke off, because the model has no more room; give it more context");
                 }
+                send.send(fill(known, talk.context));
                 send.send(AgentEvent::Done { usage });
                 return Ok(());
             }
@@ -614,14 +716,17 @@ impl Own {
             }
             if !seen.is_empty() {
                 // Answers of tools can only hold text.
-                chat.push(user("The picture of the last tool:", seen));
+                chat.push(user(summary::SEEN, seen));
             }
-            store(&self.folder, &thread, &chat)?;
+            if known > 0 {
+                known += sizes(&chat[before..]);
+            }
+            store(&self.folder, &thread, &chat, known)?;
             if asked {
+                send.send(fill(known, talk.context));
                 send.send(AgentEvent::Done { usage });
                 return Ok(());
             }
-            known = if new.input > 0 { (new.input + new.output) as usize + sizes(&chat[before..]) } else { 0 };
             last = answer.calls;
         }
         bail!("the task took more than {ROUNDS} steps; write that it should go on if you want that")
@@ -634,15 +739,17 @@ mod tests {
 
     #[test]
     fn says_less_about_thinking_after_each_refusal() {
-        let said = |effort, refused| {
+        let said = |effort, quick, refused| {
             let mut body = json!({});
-            think(&mut body, effort, refused);
+            think(&mut body, effort, quick, refused);
             body
         };
         let all = json!({"reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": false}});
-        assert_eq!(said(Effort::Low, 0), all);
-        assert_eq!(said(Effort::Max, 1), json!({"reasoning_effort": "high"}));
-        assert_eq!(said(Effort::High, 2), json!({}));
+        assert_eq!(said(Effort::Low, false, 0), all);
+        assert_eq!(said(Effort::Max, false, 1), json!({"reasoning_effort": "high"}));
+        assert_eq!(said(Effort::High, false, 2), json!({}));
+        assert_eq!(said(Effort::Low, true, 0)["reasoning_effort"], "none");
+        assert_eq!(said(Effort::Low, true, 1), json!({"reasoning_effort": "low"}));
     }
 
     fn read(events: &[Value]) -> (Answer, String) {
@@ -692,25 +799,30 @@ mod tests {
     }
 
     #[test]
-    fn old_answers_of_tools_are_shortened_and_stopped_ones_repaired() {
-        let long = "x".repeat(5000);
-        let step = |id: &str| {
-            let call = json!({"id": id, "type": "function", "function": {"name": "Bash", "arguments": "{}"}});
-            [
-                json!({"role": "assistant", "content": "", "tool_calls": [call]}),
-                json!({"role": "tool", "tool_call_id": id, "content": long}),
-            ]
-        };
-        let mut chat: Vec<_> = ["1", "2", "3", "4", "5"].into_iter().flat_map(step).collect();
-        let before = sizes(&chat);
-        shorten(&mut chat);
-        assert!(sizes(&chat) < before * 2 / 3);
-        assert_eq!(chat[9]["content"], long);
-        chat.pop();
+    fn stopped_calls_get_an_answer() {
+        let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "Bash", "arguments": "{}"}});
+        let mut chat = vec![
+            json!({"role": "assistant", "content": "", "tool_calls": [call("1"), call("2")]}),
+            json!({"role": "tool", "tool_call_id": "1", "content": "x"}),
+        ];
         repair(&mut chat);
-        assert_eq!((chat.len(), &chat[9]["tool_call_id"]), (10, &json!("5")));
+        assert_eq!((chat.len(), &chat[2]["tool_call_id"]), (3, &json!("2")));
         repair(&mut chat);
-        assert_eq!(chat.len(), 10);
+        assert_eq!(chat.len(), 3);
+    }
+
+    #[test]
+    fn chats_of_earlier_versions_can_be_read() {
+        let folder = std::env::temp_dir().join(format!("maisbot-own-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir(&folder).unwrap();
+        let (id, chat) = ("0a".repeat(16), vec![json!({"role": "user", "content": "x"})]);
+        std::fs::write(folder.join(&id), json!(chat).to_string()).unwrap();
+        let kept = load(&folder, &id).unwrap();
+        assert_eq!((&kept.chat, kept.known), (&chat, 0));
+        store(&folder, &id, &chat, 7).unwrap();
+        let kept = load(&folder, &id).unwrap();
+        assert_eq!((kept.chat, kept.known), (chat, 7));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

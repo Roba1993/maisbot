@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -221,6 +221,18 @@ pub struct Turn {
     pub effort: Option<Effort>,
     /// The agent only makes a plan, so it may not change files.
     pub plan: bool,
+    /// The agent only sums up its chat. The prompt then says what matters, if the user said so.
+    pub summarize: bool,
+    /// Only for own models: what happened before `prompt`, which has no room for it.
+    pub earlier: Option<Earlier>,
+}
+
+/// What an agent missed and what is too long to be told whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Earlier {
+    pub summary: Option<String>,
+    /// What came after the summary.
+    pub lines: Vec<String>,
 }
 
 /// A tool that the hub offers to agents, for example from an MCP server.
@@ -269,6 +281,16 @@ pub enum AgentEvent {
     },
     Note {
         text: String,
+    },
+    /// See `Entry::Summary`.
+    Summary {
+        text: String,
+        before: u64,
+        after: u64,
+    },
+    /// How full the chat of the agent is, told before the end of the turn.
+    Fill {
+        fill: Fill,
     },
     Done {
         usage: Usage,

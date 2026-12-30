@@ -41,6 +41,9 @@ pub struct TurnRequest {
     /// The AI shows a plan first and changes nothing.
     #[serde(default)]
     pub plan: bool,
+    /// The AI only sums up its chat to make room. The prompt may say what matters. Only for own models.
+    #[serde(default)]
+    pub summarize: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +93,13 @@ pub struct Usage {
     /// Including what came from the provider's cache.
     pub input: u64,
     pub output: u64,
+}
+
+/// Tokens of a chat, and how many the model can keep in mind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fill {
+    pub used: u64,
+    pub size: u64,
 }
 
 /// How much of a subscription is used up.
@@ -234,7 +244,7 @@ pub enum Entry {
         pictures: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         documents: Vec<Document>,
-        /// What wrote it if nobody typed it, for example `plan`.
+        /// What wrote it if nobody typed it, for example `plan`. `summary`: the user only wants the chat summed up.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },
@@ -302,12 +312,22 @@ pub enum Entry {
         text: Option<String>,
         old: Option<String>,
     },
+    /// The older part of the chat, as the AI knows it from now on. For people the chat stays as it is.
+    Summary {
+        text: String,
+        /// Tokens of the AI's chat before and after. Both 0 if it is about what others did before.
+        before: u64,
+        after: u64,
+    },
     /// The user went back before the message with this number. It and what followed no longer count.
     Back {
         to: i64,
     },
     Done {
         usage: Usage,
+        /// Only for own models.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<Fill>,
     },
     Failed {
         error: String,
@@ -962,7 +982,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 26;
+pub const API_VERSION: u32 = 27;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]

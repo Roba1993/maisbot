@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use axum::http::StatusCode;
-use maisbot_protocol::{Entry, Role, Usage};
+use maisbot_protocol::{Entry, Role};
 use rusqlite::{OptionalExtension as _, params};
 
 use crate::{
@@ -78,7 +78,7 @@ impl Db {
                 match &mut entry {
                     Entry::Saved { .. } | Entry::Back { .. } => continue,
                     // These tokens were used only once.
-                    Entry::Done { usage } => *usage = Usage::default(),
+                    Entry::Done { usage, context } => (*usage, *context) = Default::default(),
                     Entry::User { pictures, documents, .. } => {
                         for picture in pictures {
                             let id = new_id();
@@ -195,6 +195,8 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
+    use maisbot_protocol::Usage;
+
     use super::*;
     use crate::db::Wish;
 
@@ -210,7 +212,7 @@ mod tests {
         let (turn, seq) = db.queue_turn(session, ("own", "Own"), None, text, &[], &[], None, Wish::default()).unwrap();
         db.start_next(session).unwrap();
         db.append(session, Some(turn), &Entry::Text { text: format!("re {text}") }).unwrap();
-        db.end_turn(session, turn, &Entry::Done { usage: Usage { input: 5, output: 5 } }).unwrap();
+        db.end_turn(session, turn, &Entry::Done { usage: Usage { input: 5, output: 5 }, context: None }).unwrap();
         let number = db.last_snapshot(session).unwrap().map_or(0, |last| last.number) + 1;
         let state = Snapshot { number, commit: commit.into(), ..Default::default() };
         db.add_snapshot(session, Some(turn), &state, 1).unwrap();

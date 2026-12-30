@@ -7,6 +7,7 @@ mod login;
 mod offers;
 mod own;
 mod show;
+mod summary;
 mod tools;
 mod web;
 
