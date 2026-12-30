@@ -35,6 +35,7 @@ use crate::{
     find::{FindView, OpenSearch},
     folders::{self, Picker, Plan, last_name},
     look::{self, scaled},
+    memory::MemoryView,
     panels::{self, Kind, Panel, SPANS, since},
     pictures::Pictures,
     platform::{self, Connection, Event, Settings},
@@ -64,6 +65,8 @@ pub const TAB_HEIGHT: f32 = 28.;
 
 /// What to do with the answer to a call.
 pub enum Pending {
+    /// A note is saved.
+    Memory,
     /// The new session gets this message.
     Start {
         message: String,
@@ -168,6 +171,7 @@ pub struct Maisbot {
     /// Whether the side bar and the page of the project show archived sessions.
     pub archive_open: bool,
     pub automations: AutomationsView,
+    pub memory: MemoryView,
     /// A new project that opens as soon as it is known.
     wanted: Option<String>,
     /// Open while a new project is described.
@@ -268,6 +272,7 @@ impl Maisbot {
             unseen: HashSet::new(),
             archive_open: false,
             automations: AutomationsView::new(window, cx),
+            memory: MemoryView::new(window, cx),
             wanted: None,
             picker: None,
             panel: None,
@@ -562,6 +567,7 @@ impl Maisbot {
                 (Some(Pending::Search { text }), Ok(Reply::Found(hits))) => self.found(&text, hits),
                 (Some(Pending::Task), Ok(_)) => self.tasks.close(),
                 (Some(Pending::Automation), Ok(_)) => self.automations.close(),
+                (Some(Pending::Memory), Ok(_)) => self.memory.close(),
                 (Some(Pending::Services(wanted)), result) => self.services_answer(wanted, result, window, cx),
                 (Some(Pending::Ais(wanted, call)), result) => self.ais_answer(wanted, *call, result, window, cx),
                 (Some(Pending::Panel), Ok(_)) => self.panel = None,
@@ -877,7 +883,9 @@ impl Maisbot {
 
     pub fn open_panel(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         let (name, project) = match &kind {
-            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load | Kind::Find => (String::new(), None),
+            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Memory | Kind::Load | Kind::Find => {
+                (String::new(), None)
+            }
             Kind::Project(id) => {
                 let project = self.overview.projects.iter().find(|project| project.id == *id);
                 (project.map(|project| project.name.clone()).unwrap_or_default(), project.cloned())
@@ -897,6 +905,7 @@ impl Maisbot {
             self.access.confirmed = false;
             self.call(Call::Access, Pending::Access);
         }
+        self.memory.close();
         if kind == Kind::Ais {
             self.ais.close();
         }
@@ -913,7 +922,7 @@ impl Maisbot {
         let Some(panel) = &mut self.panel else { return };
         let name = panel.name.read(cx).value().trim().to_owned();
         let call = match panel.kind.clone() {
-            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load | Kind::Find => return,
+            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Memory | Kind::Load | Kind::Find => return,
             Kind::Project(project) => {
                 let Some(network) = panel.network.read(cx) else {
                     self.error = Some(self.language.get("internet_hosts_wrong"));
@@ -945,7 +954,7 @@ impl Maisbot {
             return;
         }
         let call = match panel.kind.clone() {
-            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load | Kind::Find => return,
+            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Memory | Kind::Load | Kind::Find => return,
             Kind::Project(project) => Call::DeleteProject { project },
             Kind::Session(session) => Call::DeleteSession { session },
         };
@@ -1248,6 +1257,7 @@ impl Maisbot {
                     Kind::Access => self.render_access(panel.page(self.language, cx), cx).into_any_element(),
                     Kind::Ais => self.render_ais(panel.page(self.language, cx), cx).into_any_element(),
                     Kind::Connectors => self.render_connectors(panel.page(self.language, cx), cx).into_any_element(),
+                    Kind::Memory => self.render_all_memory(panel.page(self.language, cx), cx).into_any_element(),
                     Kind::Find => self.render_find(panel.page(self.language, cx), cx).into_any_element(),
                     Kind::Load => self.render_loads(panel.page(self.language, cx), cx).into_any_element(),
                     _ => panel.render(
@@ -1276,6 +1286,7 @@ impl Maisbot {
             View::Automations => self.render_automations(cx).into_any_element(),
             View::Sessions => self.render_sessions(cx).into_any_element(),
             View::Skills => self.render_skills(cx).into_any_element(),
+            View::Memory => self.render_memory(cx).into_any_element(),
             View::Changes => {
                 let view = match (&self.plan, &self.publish) {
                     (_, Some(publish)) => self.render_publish(publish, cx),
@@ -1397,7 +1408,9 @@ impl Maisbot {
             self.render_new_plan(cx).into_any_element()
         } else {
             let ways = Ways { files, back: self.may_edit() && !busy, fork: self.may_edit() && !planner };
-            chat.render(self.language, self.may_edit(), ways, self.speech.reading(), self.known_pictures(), cx).into_any_element()
+            let project = self.current().map(|info| info.project.clone()).unwrap_or_default();
+            let notes = (project, self.may_edit().then(|| self.overview.memories.clone()));
+            chat.render(self.language, ways, notes, self.speech.reading(), self.known_pictures(), cx).into_any_element()
         };
         let tasks = if planner { self.render_task_bar(cx) } else { None };
         let archived = self.current().is_some_and(|info| info.archived);

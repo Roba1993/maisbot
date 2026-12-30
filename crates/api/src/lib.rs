@@ -270,6 +270,14 @@ pub enum Entry {
         steps: Vec<String>,
         current: usize,
     },
+    /// The agent keeps a note for later sessions, or has removed it if there is no text.
+    Memory {
+        id: i64,
+        /// Whether it is about the user and not about the project.
+        user: bool,
+        text: Option<String>,
+        old: Option<String>,
+    },
     /// The user went back before the message with this number. It and what followed no longer count.
     Back {
         to: i64,
@@ -712,10 +720,27 @@ pub struct ToolInfo {
 /// Searching the web and reading pages. It is always there and has no connector.
 pub const WEB: &str = "web";
 
+/// What AIs keep for later sessions. It is switched like a tool.
+pub const MEMORY: &str = "memory";
+
+/// A note that every AI hears in later sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Memory {
+    pub id: i64,
+    /// Nothing means that it is about the user.
+    pub project: Option<String>,
+    pub text: String,
+    /// Title of the session that it comes from.
+    pub from: Option<String>,
+    /// Whether an AI wrote it.
+    pub ai: bool,
+    pub at: i64,
+}
+
 /// Something that can be switched on and off for the user, a project or a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tool {
-    /// `WEB` or the id of a connector.
+    /// `WEB`, `MEMORY` or the id of a connector.
     pub id: String,
     pub name: String,
     /// Nothing means all projects of the user.
@@ -860,6 +885,8 @@ pub struct Overview {
     /// The user's logins for Git servers, without their keys.
     #[serde(default)]
     pub git: Vec<GitLogin>,
+    #[serde(default)]
+    pub memories: Vec<Memory>,
 }
 
 /// Instructions for certain work that a project brings along.
@@ -911,7 +938,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 24;
+pub const API_VERSION: u32 = 25;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1122,6 +1149,15 @@ pub enum Call {
     Search {
         text: String,
         session: Option<String>,
+    },
+    /// A new note, or another text for the one with this number. Without a project it is about the user.
+    SaveMemory {
+        project: Option<String>,
+        id: Option<i64>,
+        text: String,
+    },
+    DeleteMemory {
+        id: i64,
     },
     SaveAutomation(Automation),
     DeleteAutomation {

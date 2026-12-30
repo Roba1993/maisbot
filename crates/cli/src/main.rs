@@ -159,6 +159,8 @@ fn print(record: &Record) {
             Some(step) => println!("[step {current} of {}] {}", steps.len(), plain(step)),
             None => println!("[all {} steps done]", steps.len()),
         },
+        Entry::Memory { text: Some(text), .. } => println!("[remembers: {text}]"),
+        Entry::Memory { old, .. } => println!("[forgets: {}]", old.as_deref().unwrap_or_default()),
         Entry::Back { .. } => println!("[went back to an earlier message]"),
         Entry::Note { text } => println!("[note] {}", plain(text)),
         Entry::Done { usage } => println!("[done] {} tokens in, {} out", usage.input, usage.output),

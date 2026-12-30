@@ -490,3 +490,26 @@ Mit einem echten Abo von Claude oder Codex ist es noch nicht ausprobiert.
 - Eine Aufgabe des Planers mit offener Frage gilt weiter als laufend.
 - **Nachdenken:** Kurz, Normal, Gründlich, Maximal. Claude bekommt `--effort`, Codex `effort`, eigene Server `reasoning_effort` und
   `enable_thinking`. Lehnt ein Server das ab, lässt der Agent es weg. Manche Modelle beachten es nicht.
+
+## 29. Gedächtnis
+
+**Stand 2026-12-30:** umgesetzt und mit einem lokalen Modell (Qwen 3 VL 8B) ausprobiert.
+
+- Kurze Notizen, je höchstens 300 Zeichen: über ein Projekt (zusammen 4000 Zeichen) oder über den Benutzer (2000). Jede KI hört
+  sie zu Beginn jeder Antwort vom Hub. Die Grenzen halten den Kontext lokaler Modelle klein.
+- **Werkzeuge** für alle KIs: `remember` und `forget`. Die KI merkt sich Dinge selbst, der Chat zeigt es mit „Ändern“ und
+  „Rückgängig“.
+- **Vorher gefragt** wird, wenn die KI sagt, dass der Text aus einer Datei oder Seite stammt, und immer dann, wenn sie in der
+  Session im Web war oder ein verbundenes Werkzeug benutzt hat. Sonst könnte eine fremde Seite spätere Sessions lenken. Bei
+  Dateien hängt das an der Angabe der KI, das ist also kein sicherer Schutz.
+- Notizen über den Benutzer kommen nicht in Projekte mit anderen Mitgliedern, denn die könnten sie sonst lesen.
+- Zurückspringen im Chat ändert das Gedächtnis nicht.
+- Zu sehen auf der Seite des Projekts und in den Einstellungen. Ausschalten lässt es sich wie ein Werkzeug: überall, für ein
+  Projekt oder für eine Session.
+
+## 30. Anhänge (Vorschlag, noch nicht gebaut)
+
+Verglichen am 2026-12-30 mit vier PDFs aus Exolynk, einer Word- und einer Excel-Datei und einem Scan. **Xberg** 1.5.5 (Nachfolger
+von Kreuzberg, MIT, PDF in reinem Rust) las alles, hielt Spalten auseinander und gab Bilder heraus, auch das eines Scans.
+**anydoc** 0.2.5 lehnte ein PDF mit wenig Text ab und mischte Spalten. Xberg ist dafür größer: ein Testprogramm hatte 47 statt
+11 MB und 363 statt 124 Pakete.

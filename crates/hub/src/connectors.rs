@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
 use maisbot_protocol::{
-    AccessKind, AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, Permission, ToolInfo, ToolResult,
-    ToolSpec, WEB,
+    AccessKind, AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, MEMORY, Permission, ToolInfo,
+    ToolResult, ToolSpec, WEB,
 };
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
@@ -33,7 +33,7 @@ use crate::{
     auth::Caller,
     bad_request, check_name, command,
     db::new_id,
-    git, oauth, own,
+    git, memory, oauth, own,
     plugins::{self, Plugin},
     runner_link::Link,
     services, talk, tasks,
@@ -86,6 +86,7 @@ enum Source {
     Planner,
     /// How every agent asks and tells the user something.
     Talk,
+    Memory,
 }
 
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -410,6 +411,9 @@ impl Toolbox {
         };
         let talk = Arc::new(Source::Talk);
         let talk = talk::tools(planner).into_iter().map(|tool| (tool, talk.clone(), true));
+        let memory = Arc::new(Source::Memory);
+        let notes = hub.memory_places(session)?.map(|places| memory::tools(&places)).unwrap_or_default();
+        let talk = talk.chain(notes.into_iter().map(|tool| (tool, memory.clone(), true)));
         let source = Arc::new(own.0);
         for (tool, source, direct) in talk.chain(own.1.into_iter().map(|tool| (tool, source.clone(), planner))) {
             used.insert(tool.name.into());
@@ -582,7 +586,7 @@ impl Drop for Asked<'_> {
 impl Hub {
     /// Fails if it is neither the web nor a connector of the user.
     pub fn known_tool(&self, who: &Caller, tool: &str) -> Result<(), ApiError> {
-        let known = tool == WEB || self.db.connector(&who.user, tool)?.is_some();
+        let known = tool == WEB || tool == MEMORY || self.db.connector(&who.user, tool)?.is_some();
         if known { Ok(()) } else { Err(bad_request("this connection no longer exists")) }
     }
 
@@ -646,6 +650,19 @@ impl Hub {
                     Err(error) => failure(&format!("{error:#}")),
                 };
             }
+            if matches!(&*offer.source, Source::Memory) {
+                let asks = memory::question(self, session, &offer.name, &Value::Object(arguments.clone()));
+                let allowed = match asks {
+                    // Each time, because the next note says something else.
+                    Ok(Some(text)) => self.question(session, turn, offer, &text, false).await,
+                    asks => asks.map(|_| true),
+                };
+                match allowed {
+                    Ok(true) => {}
+                    Ok(false) => return failure("the user does not want you to keep this"),
+                    Err(error) => return failure(&format!("{error:#}")),
+                }
+            }
             if offer.asks || self.reads_elsewhere(offer, session, &arguments) {
                 match self.ask(session, turn, offer, &arguments).await {
                     Ok(true) => {}
@@ -661,11 +678,12 @@ impl Hub {
                 Source::Plugin(stored, plugin) => {
                     return plugins::call_tool(self, stored, plugin, session, &offer.name, Value::Object(arguments)).await;
                 }
-                own @ (Source::Machine | Source::Planner | Source::Talk) => {
+                own @ (Source::Machine | Source::Planner | Source::Talk | Source::Memory) => {
                     let arguments = Value::Object(arguments);
                     let result = match own {
                         Source::Planner => tasks::call(self, session, &offer.name, &arguments).await,
                         Source::Talk => talk::call(self, (session, turn), &offer.name, &arguments),
+                        Source::Memory => memory::call(self, (session, turn), &offer.name, &arguments),
                         _ => services::call(self, session, &offer.name, &arguments).await,
                     };
                     return match result {

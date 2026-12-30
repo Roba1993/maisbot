@@ -14,6 +14,7 @@ mod folders;
 mod load;
 mod logo;
 mod look;
+mod memory;
 mod network;
 mod newyear;
 mod panels;
@@ -36,7 +37,7 @@ use std::borrow::Cow;
 
 use gpui_kit::{prelude::*, *};
 
-gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, File, Folder, FolderOpen, FolderPlus, SquarePen, Search, Settings, Sun, Moon, Mic, Square, Volume2, ImagePlus, Loader, Undo2, ListTodo, Brain]);
+gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, File, Folder, FolderOpen, FolderPlus, SquarePen, Search, Settings, Sun, Moon, Mic, Square, Volume2, ImagePlus, Loader, Undo2, ListTodo, Brain, Bookmark]);
 
 pub fn launch(cx: &mut App) {
     gpui_kit::init(cx);

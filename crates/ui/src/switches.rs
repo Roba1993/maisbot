@@ -6,7 +6,7 @@ use gpui_kit::component::{
     switch::Switch,
 };
 use gpui_kit::{prelude::*, *};
-use maisbot_api::{Call, ProjectInfo, Role, Scope, Tool, WEB};
+use maisbot_api::{Call, MEMORY, ProjectInfo, Role, Scope, Tool, WEB};
 
 use crate::{
     app::{Maisbot, Pending},
@@ -25,7 +25,11 @@ pub enum Whose {
 
 impl Maisbot {
     pub fn tool_name(&self, tool: &Tool) -> SharedString {
-        if tool.id == WEB { self.language.get("web") } else { tool.name.clone().into() }
+        match tool.id.as_str() {
+            WEB => self.language.get("web"),
+            MEMORY => self.language.get("memory"),
+            _ => tool.name.clone().into(),
+        }
     }
 
     fn switch_tool(&mut self, whose: &Whose, tool: String, on: bool) {

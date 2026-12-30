@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, bail};
 use maisbot_protocol::{
     Access, AccessKind, CLAUDE, CODEX, Connector, Effort, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, Network, NewProject,
-    PasskeyInfo, Picture, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow, WEB,
+    PasskeyInfo, Picture, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow,
 };
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 use tokio::sync::watch;
@@ -375,7 +375,7 @@ ALTER TABLE events ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE turns ADD COLUMN effort TEXT;
 ALTER TABLE turns ADD COLUMN plan INTEGER NOT NULL DEFAULT 0;";
 
-const UPDATES: [&str; 21] = [
+const UPDATES: [&str; 22] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -397,6 +397,7 @@ const UPDATES: [&str; 21] = [
     GIT,
     LARGE,
     BACK,
+    crate::memory::TABLE,
 ];
 
 pub struct Db {
@@ -996,6 +997,23 @@ impl Db {
         })
     }
 
+    /// Whether others than the owner are in the project.
+    pub fn is_shared(&self, project: &str) -> Result<bool> {
+        self.read(|connection| {
+            let sql = "SELECT count(*) > 1 FROM members WHERE project = ?1";
+            Ok(connection.query_row(sql, [project], |row| row.get(0))?)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn add_member(&self, project: &str, user: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("INSERT INTO users (id, name, created) VALUES (?1, ?1, 0)", [user])?;
+            tx.execute("INSERT INTO members VALUES (?1, ?2, 'viewer')", [project, user])?;
+            Ok(())
+        })
+    }
+
     /// What the user may do in the project; nothing if it is not theirs or does not exist.
     pub fn role_in_project(&self, user: &str, project: &str) -> Result<Option<Role>> {
         self.role(user, "SELECT role FROM members WHERE user = ?1 AND project = ?2", project)
@@ -1120,7 +1138,7 @@ impl Db {
     /// Forgets a project without sessions.
     pub fn delete_project(&self, project: &str) -> Result<()> {
         self.write(|tx| {
-            for table in ["folders", "members", "connectors"] {
+            for table in ["folders", "members", "connectors", "memories"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE project = ?1"), [project])?;
             }
             tx.execute("DELETE FROM projects WHERE id = ?1", [project])?;
@@ -1201,8 +1219,8 @@ impl Db {
         })
     }
 
-    /// Whether agents may use the web in the session, whatever the network of the project allows.
-    pub fn web(&self, session: &str) -> Result<bool> {
+    /// Whether agents may use `WEB` or `MEMORY` in the session, whatever the network of the project allows.
+    pub fn switched_on(&self, session: &str, tool: &str) -> Result<bool> {
         self.read(|connection| {
             let sql = "SELECT coalesce(
                     (SELECT state FROM switches WHERE tool = ?2 AND place = s.id),
@@ -1210,7 +1228,7 @@ impl Db {
                     (SELECT min(w.state) FROM switches w JOIN members m ON m.user = w.place
                         WHERE w.tool = ?2 AND m.project = s.project AND m.role = 'owner'), 1)
                 FROM sessions s WHERE s.id = ?1";
-            Ok(connection.query_row(sql, [session, WEB], |row| row.get(0))?)
+            Ok(connection.query_row(sql, [session, tool], |row| row.get(0))?)
         })
     }
 
@@ -1701,6 +1719,8 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
+    use maisbot_protocol::WEB;
+
     use super::*;
 
     /// A database with a user and sessions of the given names.
@@ -1905,7 +1925,7 @@ mod tests {
             login: false,
         };
         db.set_connector(&Stored { connector, user: user.clone(), secret: None }).unwrap();
-        let state = |session: &str| (db.web(session).unwrap(), db.connectors_for(session).unwrap().len());
+        let state = |session: &str| (db.switched_on(session, WEB).unwrap(), db.connectors_for(session).unwrap().len());
         assert_eq!(state("a"), (true, 1));
         db.switch(&user, WEB, Some(false)).unwrap();
         db.set_enabled("c", false).unwrap();

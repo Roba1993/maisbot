@@ -139,6 +139,8 @@ fn line(record: &Record) -> String {
         Entry::Answered { allowed, .. } => if *allowed { "the user allowed it" } else { "not allowed" }.into(),
         Entry::Question { text, options, .. } => format!("asks the user: {text} {options:?}"),
         Entry::Steps { steps, current } => format!("is at step {current} of {steps:?}"),
+        Entry::Memory { text: Some(text), .. } => format!("keeps in its memory: {text}"),
+        Entry::Memory { .. } => "removed a note from its memory".into(),
         Entry::Back { .. } => "the user went back to an earlier message".into(),
         Entry::Done { .. } => "[task done]".into(),
         Entry::Failed { error } => format!("[task failed] {error}"),

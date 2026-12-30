@@ -16,6 +16,7 @@ mod git;
 mod history;
 mod live;
 mod load;
+mod memory;
 mod moving;
 mod oauth;
 mod own;

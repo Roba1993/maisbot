@@ -31,6 +31,7 @@ pub enum View {
     Automations,
     Sessions,
     Skills,
+    Memory,
     Changes,
     Files,
     Live(Live),
@@ -40,7 +41,7 @@ pub enum View {
 }
 
 /// The page of a project: its planner with what belongs to it.
-const PROJECT: [View; 5] = [View::Chat, View::Tasks, View::Automations, View::Sessions, View::Skills];
+const PROJECT: [View; 6] = [View::Chat, View::Tasks, View::Automations, View::Sessions, View::Skills, View::Memory];
 const ALWAYS: [View; 3] = [View::Chat, View::Changes, View::Files];
 
 impl View {
@@ -52,6 +53,7 @@ impl View {
             Self::Automations => "automations",
             Self::Sessions => "sessions",
             Self::Skills => "skills",
+            Self::Memory => "memory",
             Self::Changes => "changes",
             Self::Files => "files",
             Self::Live(Live::Browser(1)) => "browser",
@@ -203,6 +205,9 @@ impl Maisbot {
             tab.suffix(div().ml(scaled(-6.)).pr_1().child(close))
         });
         let bar = TabBar::new("tabs")
+            // Otherwise it grows with its tabs, and nobody can scroll to the last ones.
+            .flex_1()
+            .min_w_0()
             .selected_index(shown.iter().position(|view| *view == open).unwrap_or_default())
             .children(tabs.collect::<Vec<_>>())
             .last_empty_space(div().h_full().flex().items_center().px_1().children(self.render_more(cx)))

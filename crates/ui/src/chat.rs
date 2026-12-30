@@ -10,11 +10,12 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use maisbot_api::{Entry, Permission, Record};
+use maisbot_api::{Entry, Memory, Permission, Record};
 
 use crate::{
     app::Maisbot,
     look::{CODE, scaled},
+    memory::Change,
     panels::short,
     pictures::small as small_picture,
     talk::{self, Ways},
@@ -22,7 +23,7 @@ use crate::{
 };
 
 /// Their calls are shown as what they mean.
-const SHOWN: [&str; 3] = ["ask_user", "propose_plan", "steps"];
+const SHOWN: [&str; 5] = ["ask_user", "propose_plan", "steps", "remember", "forget"];
 
 #[derive(Clone)]
 enum Item {
@@ -44,13 +45,31 @@ enum Item {
     /// Name of the AI that goes on, if it is another one than before.
     Name(SharedString),
     /// What the agent did between two texts.
-    Tools { steps: Rc<Vec<Step>>, open: bool },
+    Tools {
+        steps: Rc<Vec<Step>>,
+        open: bool,
+    },
     /// A tool that waits for the user, or what the user answered.
-    Ask { id: String, tool: SharedString, detail: SharedString, answer: Answer },
+    Ask {
+        id: String,
+        tool: SharedString,
+        detail: SharedString,
+        answer: Answer,
+    },
     /// What the AI wants to know, or a plan. `open` until the next message.
-    Question { text: Entity<TextViewState>, options: Vec<SharedString>, plan: bool, open: bool },
+    Question {
+        text: Entity<TextViewState>,
+        options: Vec<SharedString>,
+        plan: bool,
+        open: bool,
+    },
+    Memory(Change),
     /// The key of a text and what follows it.
-    Line { key: &'static str, detail: SharedString, bad: bool },
+    Line {
+        key: &'static str,
+        detail: SharedString,
+        bad: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -392,6 +411,7 @@ impl Chat {
                 self.steps = (current <= steps.len()).then_some((steps, current));
                 return;
             }
+            Entry::Memory { id, user, text, old } => Item::Memory(Change { id, user, text, old }),
             Entry::Back { .. } => return,
             Entry::Tool { name, detail, id, more } => {
                 self.drop_draft();
@@ -483,12 +503,14 @@ impl Chat {
     pub fn render(
         &self,
         language: Language,
-        may_answer: bool,
         ways: Ways,
+        // The project, and all notes if the user may change something.
+        notes: (String, Option<Vec<Memory>>),
         reading: Option<(i64, bool)>,
         pictures: HashMap<String, Arc<Image>>,
         cx: &mut Context<Maisbot>,
     ) -> impl IntoElement + use<> {
+        let may_answer = notes.1.is_some();
         let items = Rc::new(self.items.clone());
         let maisbot = cx.entity().downgrade();
         list(self.list.clone(), move |ix, _, cx| {
@@ -583,7 +605,11 @@ impl Chat {
                             .rounded_md()
                             .border_1()
                             .border_color(if state.is_none() { theme.warning } else { theme.border })
-                            .child(format!("{} {tool}", language.get("may_use")))
+                            .child(if tool == "remember" {
+                                language.get("memory_ask")
+                            } else {
+                                format!("{} {tool}", language.get("may_use")).into()
+                            })
                             .child(
                                 div()
                                     .id(("ask-detail", ix))
@@ -600,8 +626,10 @@ impl Chat {
                                         .gap_2()
                                         .flex_wrap()
                                         .child(button("allow_once", Permission::Once).primary())
-                                        // Every push brings something else.
-                                        .when(tool != "publish", |row| row.child(button("allow_session", Permission::Session)))
+                                        // Every push or note brings something else.
+                                        .when(tool != "publish" && tool != "remember", |row| {
+                                            row.child(button("allow_session", Permission::Session))
+                                        })
                                         .child(button("refuse", Permission::No)),
                                 )
                             }),
@@ -611,6 +639,10 @@ impl Chat {
                 Item::Question { text, options, plan, open } => {
                     let state = (*plan, *open && may_answer);
                     row.child(talk::question(ix, text, options, state, language, &maisbot, cx)).into_any_element()
+                }
+                Item::Memory(change) => {
+                    let notes = (notes.0.as_str(), notes.1.as_deref());
+                    row.child(change.render(ix, notes, language, &maisbot, cx)).into_any_element()
                 }
                 Item::Line { key, detail, bad } => {
                     let text = match (*key, detail.split_once('|')) {

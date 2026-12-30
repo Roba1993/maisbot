@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use maisbot_protocol::{Agent, AgentEvent, Entry, Internet, Picture, ToBridge, Turn};
+use maisbot_protocol::{Agent, AgentEvent, Entry, Internet, Picture, ToBridge, Turn, WEB};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
@@ -173,7 +173,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         record(Entry::Waiting { reason: "the agents are starting".into() })?;
     }
     // A project that may not reach the whole internet must not get around that.
-    let web = hub.db.web(&turn.session)? && hub.db.network(&turn.session)?.internet == Internet::All;
+    let web = hub.db.switched_on(&turn.session, WEB)? && hub.db.network(&turn.session)?.internet == Internet::All;
     let bridge = hub.bridge.subscribe().wait_for(Option::is_some).await?.clone().context("no agents")?;
 
     let (toolbox, problems) = Toolbox::open(hub, link.as_ref(), &turn.session).await?;
@@ -215,6 +215,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     let notes: Vec<_> = own
         .into_iter()
         .chain(turn.wish.plan.then(|| talk::PLANNING.into()))
+        .chain(hub.memory_hint(&turn.session)?)
         .chain(hint)
         .chain(rules)
         .chain(skills::hint(&skills))

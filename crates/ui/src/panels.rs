@@ -28,6 +28,7 @@ pub enum Kind {
     Ais,
     Access,
     Connectors,
+    Memory,
     Load,
     Find,
     Project(String),
@@ -35,8 +36,13 @@ pub enum Kind {
 }
 
 /// The parts of the settings, with their names.
-pub const TABS: [(Kind, &str); 4] =
-    [(Kind::Settings, "general"), (Kind::Ais, "ais"), (Kind::Connectors, "connectors"), (Kind::Access, "access")];
+pub const TABS: [(Kind, &str); 5] = [
+    (Kind::Settings, "general"),
+    (Kind::Ais, "ais"),
+    (Kind::Connectors, "connectors"),
+    (Kind::Memory, "memory"),
+    (Kind::Access, "access"),
+];
 
 pub struct Panel {
     pub kind: Kind,
@@ -117,7 +123,7 @@ impl Panel {
     pub fn page(&self, language: Language, cx: &mut Context<Maisbot>) -> Stateful<Div> {
         let text = |key| language.get(key);
         let title = match self.kind {
-            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors => text("settings"),
+            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Memory => text("settings"),
             Kind::Load => text("load"),
             Kind::Find => text("find"),
             Kind::Project(_) => text("project"),
@@ -154,7 +160,7 @@ impl Panel {
         let page = self.page(language, cx);
         match &self.kind {
             Kind::Settings => self.render_settings(page, overview, language, settings, cx).into_any_element(),
-            Kind::Ais | Kind::Access | Kind::Connectors | Kind::Load | Kind::Find => page.into_any_element(),
+            Kind::Ais | Kind::Access | Kind::Connectors | Kind::Memory | Kind::Load | Kind::Find => page.into_any_element(),
             Kind::Project(id) => {
                 let Some(project) = overview.projects.iter().find(|project| project.id == *id) else {
                     return page.into_any_element();

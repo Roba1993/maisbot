@@ -178,6 +178,10 @@ and send it again. It can also branch off a new session from there. Nothing is l
 An AI can ask you with buttons for the answers, show a plan to agree to, and show the step it is at. With *Plan first* it
 changes no files until you agree. Next to it you choose how long the AI thinks; not every model follows that.
 
+The AIs keep short notes for later sessions, about a project or about you. The chat shows each note with a way to undo it, and
+you can read, change and delete all of them under *Memory*. Before an AI keeps something after it was on the web, it asks. You
+can switch the memory off for everything, a project or a session.
+
 You can change the AI or the model in the middle of a session. With your next message the other AI gets what it missed:
 messages, answers and which tools were used, at most about 10,000 tokens of the newest. This also goes to its provider.
 

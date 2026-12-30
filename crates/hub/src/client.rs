@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use maisbot_protocol::{
-    API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, Entry, LOGIN_NEEDED, Login, Overview,
-    Reply, Role, Scope, ServerMessage, Tool, TurnStarted, WEB,
+    API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, Entry, LOGIN_NEEDED, Login, MEMORY,
+    Overview, Reply, Role, Scope, ServerMessage, Tool, TurnStarted, WEB,
 };
 use serde::Serialize;
 use tokio::{
@@ -16,8 +16,8 @@ use tokio::{
 };
 
 use crate::{
-    ApiError, Hub, PING, auth::Caller, automations, bad_request, check_name, check_network, live, plugins, preview, services,
-    tasks, turns,
+    ApiError, Hub, PING, auth::Caller, automations, bad_request, check_name, check_network, live, memory::Place, plugins,
+    preview, services, tasks, turns,
 };
 
 /// Changes that come close together are sent as one.
@@ -348,6 +348,26 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             let work = move || hub.db.search(&user, &text, session.as_deref(), None);
             Reply::Found(tokio::task::spawn_blocking(work).await.map_err(anyhow::Error::from)??)
         }
+        Call::SaveMemory { project, id, text } => {
+            let place = match &project {
+                Some(project) => {
+                    hub.may_project(who, project, Role::Editor)?;
+                    Place::Project(project)
+                }
+                None => Place::User(&who.user),
+            };
+            hub.db.remember(place, id, &text, None).map_err(|error| bad_request(&format!("{error}")))?;
+            Reply::Nothing
+        }
+        Call::DeleteMemory { id } => {
+            match hub.db.memory_place(id)? {
+                Some((_, Some(project))) => hub.may_project(who, &project, Role::Editor)?,
+                Some((user, _)) if user.as_ref() == Some(&who.user) => {}
+                _ => return Err(ApiError(axum::http::StatusCode::NOT_FOUND, "not found".into())),
+            }
+            hub.db.forget(id)?;
+            Reply::Nothing
+        }
         Call::SaveAutomation(new) => {
             hub.may_project(who, &new.project, Role::Editor)?;
             hub.db.save_automation(&new)?;
@@ -420,7 +440,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.known_tool(who, &tool)?;
             // What an owner connected works in their name, so only they decide about it.
             match (&scope, on) {
-                (Scope::Usual, on) if tool == WEB => hub.db.switch(&who.user, WEB, on)?,
+                (Scope::Usual, on) if tool == WEB || tool == MEMORY => hub.db.switch(&who.user, &tool, on)?,
                 (Scope::Usual, Some(on)) => hub.db.set_enabled(&tool, on)?,
                 (Scope::Usual, None) => return Err(bad_request("say whether it should be on")),
                 (Scope::Project(project), on) => {
@@ -515,7 +535,8 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
     let connectors = hub.db.connectors(&who.user)?.into_iter();
     let connectors = connectors.map(|c| Tool { id: c.id, name: c.name, project: c.project, on: c.enabled });
     let web = Tool { id: WEB.into(), name: "web".into(), project: None, on: true };
-    let mut tools: Vec<_> = [web].into_iter().chain(connectors).collect();
+    let memory = Tool { id: MEMORY.into(), name: "memory".into(), project: None, on: true };
+    let mut tools: Vec<_> = [web, memory].into_iter().chain(connectors).collect();
     for (place, tool, on) in hub.db.switches(&who.user)? {
         if place == who.user {
             tools.iter_mut().filter(|known| known.id == tool).for_each(|known| known.on = on);
@@ -538,6 +559,7 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
         tasks: hub.db.all_tasks(&who.user)?,
         automations: hub.db.all_automations(&who.user)?,
         git: hub.db.git_logins(&who.user)?.into_iter().map(|stored| stored.login).collect(),
+        memories: hub.db.memories(&who.user)?,
     })
 }
 
