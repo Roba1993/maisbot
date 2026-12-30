@@ -1,5 +1,5 @@
 //! Runs the turns of all sessions: one at a time per session, independent of any client.
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use maisbot_protocol::{Agent, AgentEvent, Entry, Internet, Picture, ToBridge, Turn, WEB};
@@ -10,7 +10,7 @@ use crate::{
     connectors::Toolbox,
     db::TurnRow,
     history::{self, with_missed},
-    plugins, random_code,
+    plugins, random_code, room,
     runner_link::Link,
     skills, talk, tasks,
 };
@@ -54,6 +54,7 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
         result = work(&hub, &turn) => result.unwrap_or_else(|error| Entry::Failed { error: format!("{error:#}") }),
         _ = stopped => Entry::Stopped,
     };
+    sums_up(&hub, &turn.session, false);
     // What the AI had written before it was cut off is worth keeping.
     let mut begun = None;
     hub.drafts.send_if_modified(|all| {
@@ -86,6 +87,12 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
     if let Err(error) = start(&hub, &turn.session) {
         tracing::error!(session = turn.session, "could not start the next turn: {error:#}");
     }
+}
+
+/// Interfaces show it as long as it lasts.
+fn sums_up(hub: &Hub, session: &str, now: bool) {
+    let change = |all: &mut HashSet<String>| if now { all.insert(session.into()) } else { all.remove(session) };
+    hub.summing.send_if_modified(change);
 }
 
 /// Files that cannot be stored are no reason to stop working, but the user must know.
@@ -154,7 +161,7 @@ async fn rules(hub: &Hub, turn: &TurnRow, agent: Agent) -> Result<Option<String>
 }
 
 async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
-    let (agent, server) = hub.agent_of(turn)?;
+    let (agent, mut server) = hub.agent_of(turn)?;
     let record = |entry: Entry| hub.db.append(&turn.session, Some(turn.id), &entry);
     if !turn.wish.summarize
         && let Some(reason) = hub.missing_device(&turn.session)?
@@ -185,6 +192,14 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     // A project that may not reach the whole internet must not get around that.
     let web = hub.db.switched_on(&turn.session, WEB)? && hub.db.network(&turn.session)?.internet == Internet::All;
     let bridge = hub.bridge.subscribe().wait_for(Option::is_some).await?.clone().context("no agents")?;
+
+    if let Some(server) = &mut server {
+        let found = room::ask(server, turn.model.as_deref().unwrap_or_default()).await;
+        server.context = Some(room::agree(server.context, found));
+        if found.is_some_and(|found| found < room::LITTLE) && hub.db.thread(&turn.session, &turn.ai)?.is_none() {
+            record(Entry::Note { text: room::TOO_LITTLE.into() })?;
+        }
+    }
 
     let (toolbox, problems) = Toolbox::open(hub, link.as_ref(), &turn.session).await?;
     for text in problems {
@@ -244,7 +259,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     // It only sums up what it knows. The rest comes with the next message.
     let up_to_date = missed.is_empty();
     let missed = if summarize { Vec::new() } else { missed };
-    let limit = server.as_ref().map_or(history::LIMIT, |server| server.context.unwrap_or(32_768) as usize * 3 / 4);
+    let limit = server.as_ref().map_or(history::LIMIT, |server| server.context.unwrap_or(room::USUAL) as usize * 3 / 4);
     let (prompt, earlier) = with_missed(missed, &prompt, limit.min(history::LIMIT), server.is_some());
     let message = Turn {
         id: turn.id,
@@ -287,6 +302,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
             answered = true;
             hub.db.set_seen(turn)?;
         }
+        sums_up(hub, &turn.session, matches!(event, AgentEvent::SummingUp));
         if let AgentEvent::Delta { text } = event {
             drafts += u64::from(!drafting);
             drafting = true;
@@ -312,6 +328,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
             AgentEvent::Output { id, text, failed } => drop(record(Entry::Output { id, text, failed })?),
             AgentEvent::Note { text } => drop(record(Entry::Note { text })?),
             AgentEvent::Delta { .. }
+            | AgentEvent::SummingUp
             | AgentEvent::Limits { .. }
             | AgentEvent::Models { .. }
             | AgentEvent::Account { .. }

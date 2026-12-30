@@ -187,7 +187,7 @@ pub struct Ai {
     pub address: Option<String>,
     /// Whether the hub has a key for that server. The key itself never leaves the hub.
     pub secret: bool,
-    /// How many tokens the models of that server can keep in mind.
+    /// How many tokens of a chat its models get at most. The hub asks the server how many it has.
     pub context: Option<u32>,
     pub models: Vec<Model>,
     /// The user's choice for messages without a model.
@@ -982,7 +982,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 27;
+pub const API_VERSION: u32 = 28;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1575,6 +1575,11 @@ pub enum ServerMessage {
         number: u64,
         /// Goes to the end of what came before.
         text: String,
+    },
+    /// Whether the AI of the followed session sums up its chat at the moment.
+    SummingUp {
+        session: String,
+        now: bool,
     },
     /// The hub has newer files of the followed session.
     FilesChanged {

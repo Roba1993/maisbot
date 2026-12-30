@@ -599,7 +599,8 @@ async fn send_overview(hub: Arc<Hub>, who: Caller, to: mpsc::Sender<Message>) {
 async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender<Message>) {
     let (mut latest, mut data) = (hub.db.latest.subscribe(), hub.db.changed.subscribe());
     let mut files = None;
-    let mut drafts = hub.drafts.subscribe();
+    let (mut drafts, mut summing) = (hub.drafts.subscribe(), hub.summing.subscribe());
+    let mut sums_up = false;
     // Number of the draft that the client has, and how much of it.
     let mut draft = (0, 0);
     loop {
@@ -627,6 +628,13 @@ async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender
                 return;
             }
         }
+        let now = summing.borrow_and_update().contains(&session);
+        if now != sums_up {
+            sums_up = now;
+            if to.send(text(&ServerMessage::SummingUp { session: session.clone(), now })).await.is_err() {
+                return;
+            }
+        }
         let now = hub.db.live(&session).ok().flatten().map(|live| (live.commit, live.head));
         if now != files {
             files = now;
@@ -634,6 +642,6 @@ async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender
                 return;
             }
         }
-        tokio::select! { _ = latest.changed() => {}, _ = drafts.changed() => sleep(GATHER / 2).await, _ = data.changed() => sleep(GATHER / 4).await }
+        tokio::select! { _ = latest.changed() => {}, _ = summing.changed() => {}, _ = drafts.changed() => sleep(GATHER / 2).await, _ = data.changed() => sleep(GATHER / 4).await }
     }
 }

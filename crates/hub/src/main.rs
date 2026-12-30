@@ -23,6 +23,7 @@ mod oauth;
 mod own;
 mod plugins;
 mod preview;
+mod room;
 mod runner_link;
 mod services;
 mod skills;
@@ -32,7 +33,7 @@ mod turns;
 mod voice;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     env, fs,
     net::SocketAddr,
@@ -106,6 +107,8 @@ struct Hub {
     state: Mutex<HubState>,
     /// What the AIs are writing right now, by session.
     drafts: watch::Sender<HashMap<String, Draft>>,
+    /// Sessions whose chat an AI sums up at the moment.
+    summing: watch::Sender<HashSet<String>>,
     plugins: plugins::Plugins,
     models: Arc<voice::Models>,
     logins: oauth::Logins,
@@ -206,6 +209,7 @@ impl Hub {
             bridge,
             state: Default::default(),
             drafts: Default::default(),
+            summing: Default::default(),
             plugins: Default::default(),
             models: Arc::new(models),
             logins: Default::default(),

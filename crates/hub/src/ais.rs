@@ -84,11 +84,23 @@ fn address(text: &str) -> Result<String, ApiError> {
     Ok(url.as_str().trim_end_matches('/').into())
 }
 
-fn header(secret: &str) -> Result<reqwest::header::HeaderValue, ApiError> {
+pub fn header(secret: &str) -> Result<reqwest::header::HeaderValue, ApiError> {
     let mut value: reqwest::header::HeaderValue =
         format!("Bearer {secret}").parse().map_err(|_| bad_request("the key has characters that are not possible"))?;
     value.set_sensitive(true);
     Ok(value)
+}
+
+/// The answer of a model server, up to a limit.
+pub async fn read(mut answer: reqwest::Response) -> Result<Vec<u8>, ApiError> {
+    let mut data = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(|_| bad_request("the server is not reachable"))? {
+        data.extend_from_slice(&chunk);
+        if data.len() > ANSWER {
+            return Err(bad_request("the answer of the server is too long"));
+        }
+    }
+    Ok(data)
 }
 
 /// Lists the models of a server and finds out whether an agent can work with it.
@@ -101,20 +113,13 @@ async fn find_models(address: &str, secret: Option<&str>) -> Result<Vec<String>,
         let request = key.iter().fold(request, |request, key| request.header("authorization", key.clone()));
         request.send().await.map_err(|_| bad_request("the server is not reachable"))
     };
-    let mut answer = ask(http.get(format!("{address}/models"))).await?;
+    let answer = ask(http.get(format!("{address}/models"))).await?;
     match answer.status().as_u16() {
         200..300 => {}
         401 | 403 => return Err(bad_request("the server refuses the key")),
         _ => return Err(bad_request("the server has no OpenAI interface at this address")),
     }
-    let mut data = Vec::new();
-    while let Some(chunk) = answer.chunk().await.map_err(|_| bad_request("the server is not reachable"))? {
-        data.extend_from_slice(&chunk);
-        if data.len() > ANSWER {
-            return Err(bad_request("the answer of the server is too long"));
-        }
-    }
-    let list: Value = serde_json::from_slice(&data).unwrap_or_default();
+    let list: Value = serde_json::from_slice(&read(answer).await?).unwrap_or_default();
     let Some(list) = list["data"].as_array() else {
         return Err(bad_request("the server has no OpenAI interface at this address"));
     };

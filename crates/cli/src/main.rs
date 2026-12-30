@@ -77,9 +77,9 @@ AIs
 maisbot ais                                         list them with logins, limits and models
 maisbot ai login <AI> [--console|--key]             log in with a subscription, or to pay by use
 maisbot ai logout|cancel <AI>                       log out, or give up a login that has started
-maisbot ai add <name> <address> [--context N] [--key]
+maisbot ai add <name> <address> [--context N|auto] [--key]
                                                   add a server with an OpenAI interface, such as Ollama
-maisbot ai change <AI> [--name N] [--address A] [--context N] [--key|--no-key]
+maisbot ai change <AI> [--name N] [--address A] [--context N|auto] [--key|--no-key]
 maisbot ai models <AI>                              ask an own server for its models again
 maisbot ai show|hide <AI> <model>                   whether a model is offered for tasks
 maisbot ai standard <AI> [model]                    the model for tasks without one

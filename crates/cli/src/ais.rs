@@ -11,8 +11,6 @@ use crate::{
 
 /// So many models are offered at once if a server has more.
 const FEW: usize = 20;
-/// Enough for the instructions of Codex, and many computers can do it.
-const CONTEXT: u32 = 32_768;
 
 pub fn limits(limits: &[Limit], id: &str) -> Vec<String> {
     let agent = match id {
@@ -43,7 +41,8 @@ pub fn list(hub: &Hub) -> Result<()> {
         println!("{}: {}", plain(&ai.name), state(ai));
         println!("  id {}", ai.id);
         if ai.is_own() {
-            let context = ai.context.map_or("context unknown".into(), |count| format!("context {count} tokens"));
+            let context =
+                ai.context.map_or("context as the server says".into(), |count| format!("context at most {count} tokens"));
             println!("  {context}{}", if ai.secret { ", with key" } else { "" });
         }
         limits(&all, &ai.id).iter().for_each(|limit| println!("  {limit}"));
@@ -92,8 +91,13 @@ fn key(args: &mut Vec<String>) -> Result<Option<String>> {
     Ok(if flag(args, "--key") { Some(secret("Key of the server: ")?) } else { None })
 }
 
-fn context(args: &mut Vec<String>) -> Result<Option<u32>> {
-    option(args, "--context")?.map(|text| text.parse().context("the context is a number of tokens")).transpose()
+/// An upper limit, or `auto` for what the server has.
+fn context(args: &mut Vec<String>) -> Result<Option<Option<u32>>> {
+    let read = |text: String| match &*text {
+        "auto" => Ok(None),
+        text => text.parse().map(Some).context("the context is a number of tokens, or auto"),
+    };
+    option(args, "--context")?.map(read).transpose()
 }
 
 pub fn run(hub: &Hub, mut args: Vec<String>) -> Result<bool> {
@@ -110,7 +114,7 @@ pub fn run(hub: &Hub, mut args: Vec<String>) -> Result<bool> {
         return log_in(hub, get(hub, name)?, way).map(|()| true);
     }
     if word == "add" {
-        let (secret, context) = (key(&mut args)?, context(&mut args)?.or(Some(CONTEXT)));
+        let (secret, context) = (key(&mut args)?, context(&mut args)?.flatten());
         let [_, name, address] = &args[..] else { return Ok(false) };
         let address = Some(address.clone());
         let mut ai = Ai { name: name.clone(), enabled: true, address, context, ..Default::default() };
@@ -127,7 +131,7 @@ pub fn run(hub: &Hub, mut args: Vec<String>) -> Result<bool> {
         }
         ai.name = name.unwrap_or(ai.name);
         ai.address = address.or(ai.address);
-        ai.context = context.or(ai.context);
+        ai.context = context.unwrap_or(ai.context);
         return save(hub, ai, secret).map(|()| true);
     }
     let words: Vec<&str> = args.iter().map(String::as_str).collect();

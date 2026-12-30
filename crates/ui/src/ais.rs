@@ -21,8 +21,6 @@ use crate::{
 
 /// Providers with hundreds of models would fill the menu, so the user picks from more than this.
 const FEW: usize = 20;
-/// Enough for the instructions of Codex, and many computers can do it.
-const CONTEXT: u32 = 32_768;
 
 pub struct AisView {
     edit: Option<Edit>,
@@ -142,7 +140,7 @@ impl Maisbot {
             name: input(ai.name.clone(), "Ollama"),
             address: input(ai.address.clone().unwrap_or_default(), "http://host.docker.internal:11434"),
             secret: input(String::new(), ""),
-            context: input(context, ""),
+            context: input(context, "auto"),
             model: input(String::new(), if ai.id == CLAUDE { "claude-opus-5-6" } else { "" }),
             ai,
             found: None,
@@ -263,7 +261,7 @@ impl Maisbot {
         let manages = self.overview().manages_ais;
         let cards: Vec<_> = self.overview().ais.iter().map(|ai| self.render_card(ai, manages, cx)).collect();
         let add = manages.then(|| {
-            let new = Ai { enabled: true, context: Some(CONTEXT), ..Default::default() };
+            let new = Ai { enabled: true, ..Default::default() };
             let button = Button::new("ai-add").small().label(text("add_ai"));
             let button = button.on_click(cx.listener(move |this, _, window, cx| this.edit_ai(new.clone(), window, cx)));
             v_flex().w_full().gap_1().items_start().child(button).child(self.hint(text("add_ai_hint"), cx))

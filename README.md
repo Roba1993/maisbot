@@ -66,7 +66,9 @@ offers.
 Only the owner of the server can change AIs, and logins and keys need the passkey again. If a model server runs on the
 same computer as the container, its address is `http://host.docker.internal:11434` instead of `localhost`, and it must
 listen on more than `localhost` itself. Give it a context of at least 32768 tokens; for Ollama this is
-`OLLAMA_CONTEXT_LENGTH=32768`. Small models often fail at using tools.
+`OLLAMA_CONTEXT_LENGTH=32768`. Maisbot asks the server how much is set there (Ollama, llama.cpp, vLLM, LM Studio and others).
+A context length in the settings of the AI is only an upper limit; if the server tells nothing, it counts alone. Small
+models often fail at using tools.
 
 The same logins without the interface: `docker compose exec maisbot maisbot-login claude`, or `codex`.
 
@@ -177,7 +179,7 @@ and send it again. It can also branch off a new session from there. Nothing is l
 
 When a chat gets too long for a model of your own, the older part is summed up and the newest part stays word for word. A line in
 the chat shows where, and opens the summary; for you the chat stays complete. Next to the message field you see how full the chat
-is for the model, and can have it summed up earlier. This needs the right context length in the settings of the AI.
+is for the model, and can have it summed up earlier.
 
 You can attach files of up to 20 MB with the paperclip, by pasting or by dropping them. Every AI gets the text and pictures of PDF,
 Word, Excel and PowerPoint files and of plain text, and can search long ones. The originals are in the VM under

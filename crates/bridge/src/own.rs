@@ -424,7 +424,9 @@ impl Own {
         lines: &[String],
         hint: Option<&str>,
         usage: &mut Usage,
+        send: &Events,
     ) -> Result<bool> {
+        send.send(AgentEvent::SummingUp);
         let quick = Talk { system: summary::SYSTEM.into(), tools: Vec::new(), effort: Some(Effort::Low), quick: true, ..*talk };
         let words = (talk.context / 16).clamp(150, 1_200);
         let most = talk.context * CHARS / 5;
@@ -513,7 +515,7 @@ impl Own {
             }
             summary.add_files(&chat[first..]);
             let hint = if let Why::Wished(hint) = why { hint } else { None };
-            if !self.sum_up(talk, &mut summary, &lines[first..start], hint, usage).await? {
+            if !self.sum_up(talk, &mut summary, &lines[first..start], hint, usage, send).await? {
                 ensure!(!matches!(why, Why::Wished(_)), "{} did not manage to sum up the chat", talk.model);
                 // The end of it is better than nothing.
                 let story = lines[first..start].join("\n\n");
@@ -602,7 +604,7 @@ impl Own {
         let mut prompt = turn.prompt.clone();
         if let Some(Earlier { summary, lines }) = &turn.earlier {
             let mut summary = Summary::read(summary.as_deref().unwrap_or_default());
-            if !self.sum_up(&talk, &mut summary, lines, None, &mut usage).await? {
+            if !self.sum_up(&talk, &mut summary, lines, None, &mut usage, send).await? {
                 send.send(AgentEvent::Note { text: format!("{model} did not manage to sum up what came before") });
             } else {
                 send.send(AgentEvent::Summary { text: summary.shown(), before: 0, after: 0 });

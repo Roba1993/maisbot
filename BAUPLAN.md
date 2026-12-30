@@ -264,6 +264,7 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 | microsandbox ist noch Beta | laufend | Austausch hinter der Schnittstelle `vm` |
 | Codex-Schnittstelle für VMs ist als experimentell markiert | bei jedem Update | Version festhalten, eigene Werkzeuge wie bei Claude |
 | Lange Claude-Sessions sind mit ersetzten Werkzeugen schlechter | Meilenstein 6 | Claude in der VM ausführen, mit eigenem Schutz für den Login |
+| Wasmtime 47 (in `exs` 0.3.0) beendet den Hub auf dem Mac, wenn ein Signal seinen Hilfsthread trifft, etwa am Ende von `git` | gelöst am 30.12.2026 | `exs` ab 0.3.1 mit Wasmtime 52, nicht zurückgehen |
 | Handy im Browser funktioniert nicht gut genug | nach Meilenstein 3 | Handy zunächst nur zum Lesen, App später |
 
 ## 12. Entschieden und noch offen
@@ -315,6 +316,10 @@ ihre Session sehen darf.
 - **Codex:** Anmeldung über den `app-server`, mit Gerätecode oder API-Schlüssel.
 - **Eigene KIs:** jeder Server mit OpenAI-Schnittstelle (`/v1/chat/completions`). Damit arbeitet der eigene Agent, siehe
   Abschnitt 17.
+- **Kontextlänge:** Der Hub fragt den Modellserver vor jedem Auftrag, denn sie hängt von dessen Einstellung ab und nicht vom
+  Modell. Ollama nennt sie erst, wenn das Modell geladen ist, darum lädt der Hub es vorher. llama.cpp, vLLM, LM Studio und
+  OpenRouter haben eigene Felder. Der Wert in den Einstellungen ist nur noch eine Obergrenze. Sagt der Server nichts, gilt er
+  allein, sonst 32.768. Unter 16.384 steht im Chat ein Hinweis.
 - Der Schlüssel gehört zur Adresse: Ändert sie sich, muss er neu eingegeben werden.
 - Nur der Besitzer des Servers verwaltet KIs. Anmeldungen, Adressen und Schlüssel verlangen den Passkey erneut.
 - Offen: KIs je Nutzer, sobald es das Teilen gibt.
@@ -545,6 +550,7 @@ Anteile des Kontexts, weil Pis feste Zahlen nicht in kleine Modelle passen.
 - Meldet der Server „zu lang“, nimmt der Agent an, dass der Kontext nur halb so groß ist, und versucht es noch einmal.
 - **Von Hand:** Neben dem Eingabefeld steht, wie voll der Chat der KI ist. Dort lässt er sich zusammenfassen, auf Wunsch mit dem
   Text im Feld als Hinweis. Das ist ein Auftrag ohne Antwort (`TurnRequest::summarize`), also gelten Warteschlange und Stopp.
+- Solange es dauert, steht im Chat „Fasst den Chat zusammen …“ (`AgentEvent::SummingUp`, wird nicht gespeichert).
 - **Im Chat** steht eine Trennlinie zum Aufklappen (`Entry::Summary`). Für Menschen bleibt der Chat vollständig.
 - **Wechseln, Zurück, Abzweigen:** Was die KI verpasst hat und nicht hineinpasst, erzählt die letzte Zusammenfassung. Fehlt darin
   etwas, fasst ein eigenes Modell es vorher zusammen. Claude und Codex erfahren dann nur, wie viele Einträge fehlen.

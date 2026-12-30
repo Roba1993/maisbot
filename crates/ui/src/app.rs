@@ -477,6 +477,11 @@ impl Maisbot {
                     chat.write(number, &text, cx);
                 }
             }
+            ServerMessage::SummingUp { session, now } => {
+                if let Some(chat) = self.chat.as_mut().filter(|chat| chat.session == session) {
+                    chat.sums_up = now;
+                }
+            }
             ServerMessage::FilesChanged { session } => {
                 if self.chat.as_ref().is_some_and(|chat| chat.session == session) {
                     self.load_changes();
@@ -1416,10 +1421,11 @@ impl Maisbot {
         let Some(chat) = &self.chat else { return div() };
         let busy = self.current().is_some_and(|info| info.working || info.waiting > 0);
         let files = self.current().is_some_and(|info| self.has_machine(&info.project));
-        let works = self.current().is_some_and(|info| info.working) && !chat.is_lively();
+        let works = self.current().is_some_and(|info| info.working) && (chat.sums_up || !chat.is_lively());
         let works = works.then(|| {
             let line = h_flex().w_full().max_w(scaled(820.)).px_4().py_1().gap_2();
-            line.child(Spinner::new().small()).child(self.hint(self.language.get("works"), cx))
+            line.child(Spinner::new().small())
+                .child(self.hint(self.language.get(if chat.sums_up { "sums_up" } else { "works" }), cx))
         });
         let composer = self.may_edit().then(|| {
             let composer = self.render_composer(busy.then(|| chat.session.clone()), true, cx);

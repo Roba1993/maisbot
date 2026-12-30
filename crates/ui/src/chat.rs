@@ -126,6 +126,8 @@ pub struct Chat {
     list: ListState,
     /// Number of the text that is still being written, and its place.
     draft: Option<(u64, usize)>,
+    /// Whether the AI sums up the chat at the moment.
+    pub sums_up: bool,
     /// Number of the entry that the user looks for.
     goal: Option<i64>,
     /// The AI that works or worked last, and the one whose name was shown last.
@@ -232,6 +234,7 @@ impl Chat {
             items: Vec::new(),
             list,
             draft: None,
+            sums_up: false,
             goal: None,
             ai: Default::default(),
             named: Default::default(),
@@ -687,7 +690,8 @@ impl Chat {
                         ("files_saved", Some((files, number))) => {
                             format!("{}: {files}, {} {number}", language.get(key), language.get("state"))
                         }
-                        ("", _) => detail.to_string(),
+                        // Some have a translation.
+                        ("", _) => language.get(detail).to_string(),
                         _ if detail.is_empty() => language.get(key).to_string(),
                         _ => format!("{}: {detail}", language.get(key)),
                     };
