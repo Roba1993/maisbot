@@ -3,6 +3,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message, WebSocket};
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use maisbot_protocol::{
     API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, Entry, LOGIN_NEEDED, Login, MEMORY,
@@ -102,6 +103,8 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                             call,
                             Call::CreateProject(_)
                                 | Call::CreateSession(_)
+                                | Call::AddDocument { .. }
+                                | Call::Document { .. }
                                 | Call::Diff { .. }
                                 | Call::Folders { .. }
                                 | Call::ScanFolder(_)
@@ -233,6 +236,12 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         Call::Picture { session, id } => {
             hub.may_session(who, &session, Role::Viewer)?;
             Reply::Picture(hub.db.picture(&session, &id)?.ok_or_else(|| bad_request("there is no such picture"))?)
+        }
+        Call::AddDocument { name, data } => Reply::Document(hub.add_document(who, &name, &data).await?),
+        Call::Document { session, id } => {
+            hub.may_session(who, &session, Role::Viewer)?;
+            let data = hub.db.document(&session, &id)?.ok_or_else(|| bad_request("there is no such document"))?;
+            Reply::Data(BASE64_STANDARD.encode(data))
         }
         Call::File { session, path } => {
             hub.may_session(who, &session, Role::Viewer)?;

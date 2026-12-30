@@ -59,7 +59,7 @@ impl Db {
             let rows = statement.query_map(params![from, turn, message], |row| {
                 Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
             })?;
-            let mut turns = std::collections::HashMap::new();
+            let (mut turns, mut copies) = (std::collections::HashMap::new(), Vec::new());
             for row in rows {
                 let (turn, at, entry) = row?;
                 let turn = match turn {
@@ -79,12 +79,23 @@ impl Db {
                     Entry::Saved { .. } | Entry::Back { .. } => continue,
                     // These tokens were used only once.
                     Entry::Done { usage } => *usage = Usage::default(),
-                    Entry::User { pictures, .. } => {
+                    Entry::User { pictures, documents, .. } => {
                         for picture in pictures {
                             let id = new_id();
                             let sql = "INSERT INTO pictures SELECT ?1, ?2, kind, data FROM pictures WHERE id = ?3";
                             tx.execute(sql, [id.as_str(), to, picture.as_str()])?;
                             *picture = id;
+                        }
+                        for document in documents {
+                            // One that was sent twice is copied once.
+                            let known = copies.iter().find(|(old, _)| *old == document.id).map(|(_, new)| new);
+                            if let Some(new) = known {
+                                document.id = String::clone(new);
+                                continue;
+                            }
+                            let old = document.id.clone();
+                            crate::documents::copy(tx, document, to)?;
+                            copies.push((old, document.id.clone()));
                         }
                     }
                     _ => {}
@@ -196,7 +207,7 @@ mod tests {
     }
 
     fn ask(db: &Db, session: &str, text: &str, commit: &str) -> (i64, i64) {
-        let (turn, seq) = db.queue_turn(session, ("own", "Own"), None, text, &[], None, Wish::default()).unwrap();
+        let (turn, seq) = db.queue_turn(session, ("own", "Own"), None, text, &[], &[], None, Wish::default()).unwrap();
         db.start_next(session).unwrap();
         db.append(session, Some(turn), &Entry::Text { text: format!("re {text}") }).unwrap();
         db.end_turn(session, turn, &Entry::Done { usage: Usage { input: 5, output: 5 } }).unwrap();
@@ -239,7 +250,7 @@ mod tests {
         assert_eq!(db.last_text(&session).unwrap().as_deref(), Some("re one"));
         assert_eq!(db.turn_of(&session, message).unwrap(), None);
         // A new message gets only what still counts.
-        db.queue_turn(&session, ("own", "Own"), None, "four", &[], None, Wish::default()).unwrap();
+        db.queue_turn(&session, ("own", "Own"), None, "four", &[], &[], None, Wish::default()).unwrap();
         let turn = db.start_next(&session).unwrap().unwrap();
         let missed = db.missed(&turn).unwrap();
         assert_eq!(missed.iter().filter(|entry| matches!(entry, Entry::User { .. } | Entry::Text { .. })).count(), 2);

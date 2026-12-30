@@ -507,9 +507,24 @@ Mit einem echten Abo von Claude oder Codex ist es noch nicht ausprobiert.
 - Zu sehen auf der Seite des Projekts und in den Einstellungen. Ausschalten lässt es sich wie ein Werkzeug: überall, für ein
   Projekt oder für eine Session.
 
-## 30. Anhänge (Vorschlag, noch nicht gebaut)
+## 30. Anhänge
 
-Verglichen am 2026-12-30 mit vier PDFs aus Exolynk, einer Word- und einer Excel-Datei und einem Scan. **Xberg** 1.5.5 (Nachfolger
-von Kreuzberg, MIT, PDF in reinem Rust) las alles, hielt Spalten auseinander und gab Bilder heraus, auch das eines Scans.
-**anydoc** 0.2.5 lehnte ein PDF mit wenig Text ab und mischte Spalten. Xberg ist dafür größer: ein Testprogramm hatte 47 statt
-11 MB und 363 statt 124 Pakete.
+**Stand 2026-12-30:** umgesetzt und mit einem lokalen Modell (Qwen 3 VL 8B) ausprobiert.
+
+- Jede Datei bis 20 MB, 20 je Nachricht, über die Büroklammer, Einfügen oder Hineinziehen. Der Hub liest sie sofort: Text direkt,
+  PDF, Word, Excel und PowerPoint mit **Xberg**. Was er nicht lesen kann, bleibt als Datei nutzbar, und das Feld sagt es.
+- Xberg läuft in einem eigenen Prozess des Hubs, ohne dessen Variablen, 60 Sekunden lang, zwei zugleich. Eine kaputte oder böse
+  Datei trifft so nicht den Hub. Eine echte Sandbox ist das nicht. Die Version ist fest, Texterkennung ist nicht dabei.
+- **Jede KI** bekommt den Text vor der Frage, zusammen höchstens 16.000 Zeichen. Zahlen und Zeichen zählen dreifach, weil sie mehr
+  Tokens brauchen. Von Tabellen kommt mit VM nur der Anfang, den Rest rechnet die KI dort mit einem Programm.
+- `read_document` liest den Rest, sucht darin oder zeigt ein Bild. Es wird nur angeboten, wenn es noch mehr zu lesen gibt, weil
+  kleine Modelle es sonst für schon Gezeigtes nehmen.
+- **Scans** ohne Text: Die ersten 4 Bilder gehen mit. Der Hinweis darauf steht nach der Frage, sonst sieht Qwen sie nicht an. Das
+  Modell muss Bilder verstehen.
+- Die Originale liegen in der VM unter `/work/documents`, umgewandelter Text daneben als `NAME.txt`.
+- Inhalte aus Anhängen gelten als fremd: `remember` fragt in so einer Session vorher.
+- Nicht gesendete Anhänge vergisst der Hub nach einem Tag.
+
+Verglichen wurde mit vier PDFs, einer Word- und einer Excel-Datei und einem Scan: Xberg 1.5.5 (Nachfolger von Kreuzberg, MIT, PDF in
+reinem Rust) las alles und hielt Spalten auseinander. **anydoc** 0.2.5 lehnte ein PDF mit wenig Text ab und mischte Spalten, wäre
+aber kleiner: ein Testprogramm hatte 11 statt 47 MB und 124 statt 363 Pakete.

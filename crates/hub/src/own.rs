@@ -126,8 +126,9 @@ fn part(text: &str, from: usize) -> String {
 
 fn line(record: &Record) -> String {
     let text = match &record.entry {
-        Entry::User { ai, text, pictures, .. } => {
-            format!("user to {ai}: {}{text}", "[picture] ".repeat(pictures.len()))
+        Entry::User { ai, text, pictures, documents, .. } => {
+            let documents: String = documents.iter().map(|document| format!("[{}] ", document.name)).collect();
+            format!("user to {ai}: {}{documents}{text}", "[picture] ".repeat(pictures.len()))
         }
         Entry::Text { text } => format!("agent: {text}"),
         Entry::Tool { name, detail, .. } => format!("used {name} {detail}"),

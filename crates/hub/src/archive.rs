@@ -119,7 +119,8 @@ mod tests {
         let (one, two) =
             (db.create_session(&project, "Übersicht bauen", None, None), db.create_session(&project, "b", None, None));
         let (one, two) = (one.unwrap(), two.unwrap());
-        db.queue_turn(&one, ("codex", "Codex"), None, "Bitte die Farbe \"Blau\" ändern", &[], None, Default::default()).unwrap();
+        db.queue_turn(&one, ("codex", "Codex"), None, "Bitte die Farbe \"Blau\" ändern", &[], &[], None, Default::default())
+            .unwrap();
         db.append(&two, None, &Entry::Text { text: "Die FARBE ist jetzt rot, ok".into() }).unwrap();
         db.append(&two, None, &Entry::Note { text: "farbe in a note".into() }).unwrap();
         let find = |text: &str, session: Option<&str>| {
@@ -148,7 +149,7 @@ mod tests {
         let archived = || db.sessions(&user).unwrap().iter().any(|info| info.archived);
         db.set_archived(&session, true).unwrap();
         assert!(archived());
-        db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[], None, Default::default()).unwrap();
+        db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[], &[], None, Default::default()).unwrap();
         assert!(!archived());
     }
 

@@ -135,13 +135,14 @@ impl Db {
         })
     }
 
-    /// Whether the AI has read something in the session that others may have written: pages or answers of connected tools.
+    /// Whether the AI has read something in the session that others may have written: pages, documents or answers of connected tools.
     fn has_read_others(&self, session: &str) -> Result<bool> {
         self.read(|connection| {
             let sql = "SELECT EXISTS (SELECT 1 FROM events WHERE session = ?1 AND NOT gone AND entry ->> 'type' = 'tool' AND (
                 entry ->> 'name' IN ('WebSearch', 'web_search', 'WebFetch', 'run_tool') OR instr(entry ->> 'name', '__')
                 OR instr(entry ->> 'detail', '://') OR instr(entry ->> 'detail', 'maisbot ')
-                OR instr(entry ->> 'more', '://') OR instr(entry ->> 'more', 'maisbot ')))";
+                OR instr(entry ->> 'more', '://') OR instr(entry ->> 'more', 'maisbot ')))
+                OR EXISTS (SELECT 1 FROM documents WHERE session = ?1)";
             Ok(connection.query_row(sql, [session], |row| row.get(0))?)
         })
     }
@@ -271,7 +272,7 @@ mod tests {
         let (a, b, chats) = (project("a"), project("b"), hub.db.chats(&who.user).unwrap());
         let [one, two, chat] = [&a, &b, &chats].map(|project| hub.db.create_session(project, "x", None, None).unwrap());
         for session in [&one, &two, &chat] {
-            hub.db.queue_turn(session, ("own", "Own"), None, "x", &[], None, Default::default()).unwrap();
+            hub.db.queue_turn(session, ("own", "Own"), None, "x", &[], &[], None, Default::default()).unwrap();
         }
         let call = |session: &str, name: &str, input: Value| super::call(&hub, (session, 1), name, &input);
         call(&one, REMEMBER, json!({"text": "Tests  with just", "source": "work"})).unwrap();

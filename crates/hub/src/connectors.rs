@@ -33,7 +33,7 @@ use crate::{
     auth::Caller,
     bad_request, check_name, command,
     db::new_id,
-    git, memory, oauth, own,
+    documents, git, memory, oauth, own,
     plugins::{self, Plugin},
     runner_link::Link,
     services, talk, tasks,
@@ -87,6 +87,8 @@ enum Source {
     /// How every agent asks and tells the user something.
     Talk,
     Memory,
+    /// What the user attached to messages.
+    Documents,
 }
 
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -414,6 +416,8 @@ impl Toolbox {
         let memory = Arc::new(Source::Memory);
         let notes = hub.memory_places(session)?.map(|places| memory::tools(&places)).unwrap_or_default();
         let talk = talk.chain(notes.into_iter().map(|tool| (tool, memory.clone(), true)));
+        let documents = hub.offers_reading(session)?.then(documents::tool);
+        let talk = talk.chain(documents.map(|tool| (tool, Arc::new(Source::Documents), true)));
         let source = Arc::new(own.0);
         for (tool, source, direct) in talk.chain(own.1.into_iter().map(|tool| (tool, source.clone(), planner))) {
             used.insert(tool.name.into());
@@ -670,6 +674,12 @@ impl Hub {
                     Err(error) => return failure(&format!("{error:#}")),
                 }
             }
+            if matches!(&*offer.source, Source::Documents) {
+                return match documents::call(self, session, &Value::Object(arguments)) {
+                    Ok(blocks) => ToolResult { content: Value::from(blocks).to_string(), failed: false },
+                    Err(error) => failure(&format!("{error:#}")),
+                };
+            }
             let client = match &*offer.source {
                 Source::Mcp(stored, client) => match self.connection(stored, client, session).await {
                     Ok(client) => client,
@@ -678,7 +688,7 @@ impl Hub {
                 Source::Plugin(stored, plugin) => {
                     return plugins::call_tool(self, stored, plugin, session, &offer.name, Value::Object(arguments)).await;
                 }
-                own @ (Source::Machine | Source::Planner | Source::Talk | Source::Memory) => {
+                own @ (Source::Machine | Source::Planner | Source::Talk | Source::Memory | Source::Documents) => {
                     let arguments = Value::Object(arguments);
                     let result = match own {
                         Source::Planner => tasks::call(self, session, &offer.name, &arguments).await,

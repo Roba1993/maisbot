@@ -14,6 +14,7 @@ use crate::{
     auth::{Caller, denied},
     bad_request, check_model, check_name,
     db::{TurnRow, Wish, new_id},
+    documents,
 };
 
 /// Most models of one AI. Some providers offer hundreds.
@@ -179,11 +180,14 @@ impl Hub {
     pub fn queue(&self, request: &TurnRequest, by: Option<&str>) -> Result<(i64, i64), ApiError> {
         request.model.as_deref().map_or(Ok(()), check_model)?;
         let pictures = &request.pictures;
-        if request.prompt.trim().is_empty() && pictures.is_empty() {
+        if request.prompt.trim().is_empty() && pictures.is_empty() && request.documents.is_empty() {
             return Err(bad_request("the message is empty"));
         }
         if pictures.iter().map(|picture| picture.data.len()).sum::<usize>() > Picture::LIMIT {
             return Err(bad_request("the pictures are too large"));
+        }
+        if request.documents.len() > documents::COUNT {
+            return Err(bad_request("these are too many files for one message"));
         }
         let begins = |picture: &Picture| if picture.kind == "image/png" { "iVBORw0KGgo" } else { "/9j/" };
         let good = |picture: &Picture| {
@@ -206,7 +210,8 @@ impl Hub {
         if ai.is_own() && model.is_none() {
             return Err(bad_request("choose a model"));
         }
-        Ok(self.db.queue_turn(&request.session, (&ai.id, &ai.name), model, &request.prompt, &request.pictures, by, wish)?)
+        let TurnRequest { session, prompt, pictures, documents, .. } = request;
+        Ok(self.db.queue_turn(session, (&ai.id, &ai.name), model, prompt, pictures, documents, by, wish)?)
     }
 
     /// Which program works for a turn, and with whose models.
@@ -427,7 +432,7 @@ mod tests {
         assert!(reason(ask("image/png", "/9j/")).contains("PNG and JPEG"));
         assert!(reason(ask("image/jpeg", &"/9j/".repeat(Picture::LIMIT / 4 + 1))).contains("too large"));
         let (turn, _) = ask("image/jpeg", "/9j/").unwrap();
-        let ids = hub.db.pictures_of(turn).unwrap();
+        let ids = hub.db.attached_to(turn).unwrap().0;
         assert_eq!(hub.db.picture(&session, &ids[0]).unwrap().unwrap().data, "/9j/");
         assert!(hub.db.picture("another", &ids[0]).unwrap().is_none());
         hub.db.delete_session(&session).unwrap();

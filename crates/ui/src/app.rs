@@ -93,6 +93,13 @@ pub enum Pending {
     Picture {
         id: String,
     },
+    AddDocument {
+        ticket: u64,
+    },
+    /// The original comes, to be saved under this name.
+    Document {
+        name: String,
+    },
     Preview,
     Folders,
     Folder {
@@ -376,6 +383,7 @@ impl Maisbot {
                     this.browser.clear(window);
                     this.console.open = false;
                     this.pending.clear();
+                    this.pictures.papers.lose();
                     this.creating = false;
                     this.drop_proof();
                     this.loading = None;
@@ -511,6 +519,18 @@ impl Maisbot {
                     }
                 }
                 (Some(Pending::Picture { id }), Ok(Reply::Picture(picture))) => self.pictures.receive(id, picture),
+                (Some(Pending::AddDocument { ticket }), result) => {
+                    let document = match result {
+                        Ok(Reply::Document(document)) => Some(document),
+                        Ok(_) => None,
+                        Err(error) => {
+                            self.error = Some(self.language.get(&error));
+                            None
+                        }
+                    };
+                    self.pictures.papers.receive(ticket, document);
+                }
+                (Some(Pending::Document { name }), Ok(Reply::Data(data))) => self.save_document(name, data, cx),
                 (Some(Pending::InVm { session }), result) => self.vm_answer(session, result),
                 (Some(Pending::Preview), Ok(Reply::Preview { port, path })) => {
                     match preview_url(&self.settings.hub, port, &path) {
@@ -696,7 +716,7 @@ impl Maisbot {
             return self.start_session(cx);
         }
         // Without a connection the text stays in the field.
-        let nothing = text.is_empty() && self.pictures.attached.is_empty();
+        let nothing = text.is_empty() && self.pictures.is_empty();
         if nothing || !self.pictures.is_ready() || self.send.is_none() || !self.may_edit() {
             return;
         }
@@ -712,7 +732,8 @@ impl Maisbot {
         // The planner plans in any case.
         let plan = self.wishes.plan && !self.current().is_some_and(|info| info.planner);
         let effort = self.wishes.effort;
-        let request = TurnRequest { session, ai, model, prompt, pictures: self.pictures.take(), effort, plan };
+        let (pictures, documents) = (self.pictures.take(), self.pictures.papers.take());
+        let request = TurnRequest { session, ai, model, prompt, pictures, documents, effort, plan };
         self.error = None;
         self.show_tab(View::Chat);
         self.call(Call::Send(request), Pending::Nothing);
@@ -1376,7 +1397,7 @@ impl Maisbot {
                     .children((!plans).then(|| self.plan_button(cx)))
                     .child(div().flex_1())
                     .children(stop)
-                    .child(self.picture_button(cx))
+                    .child(self.attach_button(cx))
                     .child(self.dictate_button(cx))
                     .child(send),
             )

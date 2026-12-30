@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::{Result, bail};
 use maisbot_protocol::{
-    Access, AccessKind, CLAUDE, CODEX, Connector, Effort, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, Network, NewProject,
-    PasskeyInfo, Picture, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow,
+    Access, AccessKind, CLAUDE, CODEX, Connector, Document, Effort, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, Network,
+    NewProject, PasskeyInfo, Picture, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow,
 };
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 use tokio::sync::watch;
@@ -375,7 +375,7 @@ ALTER TABLE events ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE turns ADD COLUMN effort TEXT;
 ALTER TABLE turns ADD COLUMN plan INTEGER NOT NULL DEFAULT 0;";
 
-const UPDATES: [&str; 22] = [
+const UPDATES: [&str; 23] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -398,6 +398,7 @@ const UPDATES: [&str; 22] = [
     LARGE,
     BACK,
     crate::memory::TABLE,
+    crate::documents::TABLE,
 ];
 
 pub struct Db {
@@ -611,6 +612,7 @@ impl Db {
         model: Option<&str>,
         prompt: &str,
         pictures: &[Picture],
+        documents: &[String],
         by: Option<&str>,
         wish: Wish,
     ) -> Result<(i64, i64)> {
@@ -629,7 +631,9 @@ impl Db {
                 params![session, ai.0, model, prompt, effort.as_ref().and_then(|effort| effort.as_str()), wish.plan],
             )?;
             let turn = tx.last_insert_rowid();
-            let entry = Entry::User { ai: ai.1.into(), text: prompt.into(), pictures: ids, by: by.map(Into::into) };
+            let documents = crate::documents::attach(tx, session, documents)?;
+            let entry =
+                Entry::User { ai: ai.1.into(), text: prompt.into(), pictures: ids, documents, by: by.map(Into::into) };
             Ok((turn, append(tx, session, Some(turn), &entry)?))
         })
     }
@@ -642,14 +646,14 @@ impl Db {
         })
     }
 
-    /// Ids of the pictures of the message that started the turn.
-    pub fn pictures_of(&self, turn: i64) -> Result<Vec<String>> {
+    /// Ids of the pictures of the message that started the turn, and its documents.
+    pub fn attached_to(&self, turn: i64) -> Result<(Vec<String>, Vec<Document>)> {
         self.read(|connection| {
             let sql = "SELECT entry FROM events WHERE turn = ?1 ORDER BY seq LIMIT 1";
             let entry: Option<String> = connection.query_row(sql, [turn], |row| row.get(0)).optional()?;
             Ok(match entry.map(|entry| serde_json::from_str(&entry)).transpose()? {
-                Some(Entry::User { pictures, .. }) => pictures,
-                _ => Vec::new(),
+                Some(Entry::User { pictures, documents, .. }) => (pictures, documents),
+                _ => Default::default(),
             })
         })
     }
@@ -1127,6 +1131,7 @@ impl Db {
                 "INSERT OR IGNORE INTO removals SELECT id, device FROM sessions WHERE id = ?1 AND device IS NOT NULL",
                 [session],
             )?;
+            crate::documents::delete(tx, session)?;
             for table in ["applies", "live", "states", "events", "turns", "threads", "pictures"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE session = ?1"), [session])?;
             }
@@ -1765,8 +1770,8 @@ mod tests {
     #[test]
     fn turns_run_one_after_the_other() {
         let (db, ..) = fill(Db::memory(), &["a"]);
-        let (first, _) = db.queue_turn("a", ("claude", "Claude"), None, "one", &[], None, Wish::default()).unwrap();
-        let (second, _) = db.queue_turn("a", ("codex", "Codex"), Some("m"), "two", &[], None, Wish::default()).unwrap();
+        let (first, _) = db.queue_turn("a", ("claude", "Claude"), None, "one", &[], &[], None, Wish::default()).unwrap();
+        let (second, _) = db.queue_turn("a", ("codex", "Codex"), Some("m"), "two", &[], &[], None, Wish::default()).unwrap();
         assert_eq!(db.start_next("a").unwrap().unwrap().id, first);
         assert!(db.start_next("a").unwrap().is_none());
         db.end_turn("a", first, &Entry::Done { usage: Usage::default() }).unwrap();
@@ -1779,7 +1784,7 @@ mod tests {
         let (db, ..) = fill(Db::memory(), &["a", "b"]);
         // Runs a turn and returns the messages and answers that its AI missed.
         let run = |ai: &str, prompt: &str, answers: bool| {
-            db.queue_turn("a", (ai, ai), None, prompt, &[], None, Wish::default()).unwrap();
+            db.queue_turn("a", (ai, ai), None, prompt, &[], &[], None, Wish::default()).unwrap();
             let turn = db.start_next("a").unwrap().unwrap();
             let missed = db.missed(&turn).unwrap().into_iter().filter_map(|entry| match entry {
                 Entry::User { text, .. } | Entry::Text { text } => Some(text),
@@ -1813,10 +1818,10 @@ mod tests {
         let answer = Entry::Text { text: "done with ünicode".into() };
         let (turn, seq) = {
             let (db, ..) = fill(Db::open(&folder).unwrap(), &["a"]);
-            let ids = db.queue_turn("a", ("claude", "Claude"), None, "one", &[], None, Wish::default()).unwrap();
+            let ids = db.queue_turn("a", ("claude", "Claude"), None, "one", &[], &[], None, Wish::default()).unwrap();
             db.start_next("a").unwrap();
             db.append("a", Some(ids.0), &answer).unwrap();
-            db.queue_turn("a", ("claude", "Claude"), None, "two", &[], None, Wish::default()).unwrap();
+            db.queue_turn("a", ("claude", "Claude"), None, "two", &[], &[], None, Wish::default()).unwrap();
             ids
         };
         let db = Db::open(&folder).unwrap();
@@ -1825,7 +1830,11 @@ mod tests {
         let entries: Vec<_> = db.events("a", seq, 10).unwrap().into_iter().map(|r| r.entry).collect();
         assert_eq!(
             entries,
-            [answer, Entry::User { ai: "Claude".into(), text: "two".into(), pictures: Vec::new(), by: None }, Entry::Interrupted]
+            [
+                answer,
+                Entry::User { ai: "Claude".into(), text: "two".into(), pictures: Vec::new(), documents: Vec::new(), by: None },
+                Entry::Interrupted
+            ]
         );
         assert_eq!(db.start_next("a").unwrap().unwrap().prompt, "two");
         // A late end of the old turn changes nothing.
@@ -1837,9 +1846,9 @@ mod tests {
     #[test]
     fn stopping_ends_waiting_turns_only() {
         let (db, user, _) = fill(Db::memory(), &["a"]);
-        db.queue_turn("a", ("claude", "Claude"), None, "one", &[], None, Wish::default()).unwrap();
+        db.queue_turn("a", ("claude", "Claude"), None, "one", &[], &[], None, Wish::default()).unwrap();
         db.start_next("a").unwrap();
-        db.queue_turn("a", ("claude", "Claude"), None, "two", &[], None, Wish::default()).unwrap();
+        db.queue_turn("a", ("claude", "Claude"), None, "two", &[], &[], None, Wish::default()).unwrap();
         assert_eq!(db.stop_waiting("a").unwrap().len(), 1);
         let info = &db.sessions(&user).unwrap()[0];
         assert_eq!((info.waiting, info.working, info.turns), (0, true, 2));
@@ -1884,7 +1893,7 @@ mod tests {
         db.see_device("d", &user, "alpha").unwrap();
         let project = db.create_project(&user, &NewProject::named("p"), None).unwrap();
         let session = db.create_session(&project, "s", Some("d"), None).unwrap();
-        let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[], None, Wish::default()).unwrap();
+        let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[], &[], None, Wish::default()).unwrap();
         db.start_next(&session).unwrap();
         db.add_snapshot(&session, Some(turn), &Snapshot::default(), 1).unwrap();
         db.end_turn(&session, turn, &Entry::Done { usage: Usage { input: 5, output: 2 } }).unwrap();

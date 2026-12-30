@@ -1,4 +1,4 @@
-//! Pictures in messages: chosen, pasted or dropped before they are sent, and shown in the conversation.
+//! Pictures and other files in messages: chosen, pasted or dropped before they are sent, and shown in the conversation.
 use std::{collections::HashMap, sync::Arc};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
@@ -8,10 +8,11 @@ use gpui_kit::component::{
     h_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use maisbot_api::{Call, Picture, picture};
+use maisbot_api::{Call, Document, Picture, picture};
 
 use crate::{
     app::{Maisbot, Pending},
+    documents::Papers,
     look::scaled,
     platform,
 };
@@ -25,6 +26,7 @@ pub struct Attached {
 pub struct Pictures {
     /// They go along with the next message.
     pub attached: Vec<Attached>,
+    pub papers: Papers,
     /// Pictures of the open session. Without a picture it is still on its way or gone.
     known: HashMap<String, Option<Arc<Image>>>,
     /// Shown over everything else.
@@ -38,6 +40,24 @@ fn image(kind: &str, data: Vec<u8>) -> Arc<Image> {
     Arc::new(Image::from_bytes(format, data))
 }
 
+/// What becomes of a chosen file.
+enum Chosen {
+    Picture(Attached),
+    Document(String, Vec<u8>),
+    /// It cannot be opened or is too large.
+    Bad,
+}
+
+fn choose((name, data): platform::File) -> Chosen {
+    match data.filter(|data| !data.is_empty() && data.len() <= Document::LIMIT) {
+        None => Chosen::Bad,
+        Some(data) => match attached(data.clone()) {
+            Some(picture) => Chosen::Picture(picture),
+            None => Chosen::Document(name, data),
+        },
+    }
+}
+
 fn attached(data: Vec<u8>) -> Option<Attached> {
     let (kind, data) = picture::fit(data).ok()?;
     let picture = Picture { kind: kind.into(), data: BASE64_STANDARD.encode(&data) };
@@ -47,10 +67,16 @@ fn attached(data: Vec<u8>) -> Option<Attached> {
 impl Pictures {
     pub fn forget(&mut self) {
         (self.known, self.large) = (HashMap::new(), None);
+        self.papers.leave();
     }
 
     pub fn is_ready(&self) -> bool {
-        self.reading == 0
+        self.reading == 0 && self.papers.is_ready()
+    }
+
+    /// Whether nothing goes along with the next message.
+    pub fn is_empty(&self) -> bool {
+        self.attached.is_empty() && self.papers.is_empty()
     }
 
     pub fn take(&mut self) -> Vec<Picture> {
@@ -65,7 +91,7 @@ impl Pictures {
 }
 
 impl Maisbot {
-    /// Pictures that somebody pastes into the page or drops there. The app gets them in other ways.
+    /// Files that somebody pastes into the page or drops there. The app gets them in other ways.
     pub fn watch_pictures(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             while platform::WEB {
@@ -77,13 +103,13 @@ impl Maisbot {
         })
     }
 
-    pub fn attach(&mut self, files: Vec<Vec<u8>>, cx: &mut Context<Self>) {
+    pub fn attach(&mut self, files: Vec<platform::File>, cx: &mut Context<Self>) {
         if files.is_empty() || !self.may_attach() {
             return;
         }
         self.pictures.reading += 1;
         self.error = None;
-        let work = cx.background_spawn(async move { files.into_iter().map(attached).collect::<Vec<_>>() });
+        let work = cx.background_spawn(async move { files.into_iter().map(choose).collect::<Vec<_>>() });
         cx.spawn(async move |this, cx| {
             let files = work.await;
             this.update(cx, |this, cx| {
@@ -92,9 +118,13 @@ impl Maisbot {
                     let all = &mut this.pictures.attached;
                     let size = |all: &[Attached]| all.iter().map(|one| one.picture.data.len()).sum::<usize>();
                     let problem = match one {
-                        None => "picture_bad",
-                        Some(one) if size(all) + one.picture.data.len() > Picture::LIMIT => "pictures_full",
-                        Some(one) => {
+                        Chosen::Bad => "file_bad",
+                        Chosen::Document(name, data) => {
+                            this.add_document(name, &data);
+                            continue;
+                        }
+                        Chosen::Picture(one) if size(all) + one.picture.data.len() > Picture::LIMIT => "pictures_full",
+                        Chosen::Picture(one) => {
                             all.push(one);
                             continue;
                         }
@@ -117,32 +147,28 @@ impl Maisbot {
         self.attach(paths.iter().map(|path| platform::read(path)).collect(), cx);
     }
 
-    /// Whether the clipboard has pictures. Text goes into the field as usual.
+    /// Whether the clipboard has pictures or files. Text goes into the field as usual.
     pub fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         let (mut files, mut paths) = (Vec::new(), Vec::new());
         for entry in item.entries() {
             match entry {
-                ClipboardEntry::Image(image) => files.push(image.bytes.clone()),
+                ClipboardEntry::Image(image) => files.push((String::new(), Some(image.bytes.clone()))),
                 ClipboardEntry::ExternalPaths(found) => paths.extend(found.paths().iter().cloned()),
                 ClipboardEntry::String(_) => {}
             }
         }
-        let is_picture = |path: &std::path::PathBuf| {
-            let ending = path.extension().and_then(|ending| ending.to_str()).unwrap_or_default().to_lowercase();
-            matches!(ending.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff")
-        };
-        paths.retain(is_picture);
+        paths.retain(|path| path.is_file());
         files.extend(paths.iter().map(|path| platform::read(path)));
         let any = !files.is_empty();
         self.attach(files, cx);
         any
     }
 
-    fn choose_pictures(&mut self, cx: &mut Context<Self>) {
+    fn choose_attachments(&mut self, cx: &mut Context<Self>) {
         if platform::WEB {
             return cx
                 .spawn(async move |this, cx| {
-                    let Ok(files) = platform::page("pictures", Vec::new()).await else { return };
+                    let Ok(files) = platform::page("files", Vec::new()).await else { return };
                     this.update(cx, |this, cx| this.attach(platform::files(&files), cx)).ok();
                 })
                 .detach();
@@ -156,14 +182,14 @@ impl Maisbot {
         .detach();
     }
 
-    pub fn picture_button(&self, cx: &mut Context<Self>) -> Button {
-        let button = Button::new("attach").small().ghost().icon(Icon::new(IconName::ImagePlus));
-        button.tooltip(self.language.get("attach_picture")).on_click(cx.listener(|this, _, _, cx| this.choose_pictures(cx)))
+    pub fn attach_button(&self, cx: &mut Context<Self>) -> Button {
+        let button = Button::new("attach").small().ghost().icon(Icon::new(IconName::Paperclip));
+        button.tooltip(self.language.get("attach_file")).on_click(cx.listener(|this, _, _, cx| this.choose_attachments(cx)))
     }
 
     /// What goes along with the message, above its buttons.
     pub fn render_attached(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.pictures.attached.is_empty() && self.pictures.reading == 0 {
+        if self.pictures.is_empty() && self.pictures.reading == 0 {
             return None;
         }
         let reading = (self.pictures.reading > 0).then(|| self.hint(self.language.get("picture_loading"), cx));
@@ -181,7 +207,7 @@ impl Maisbot {
                 .child(frame(("attached", ix), Some(picture), 64., cx))
                 .child(div().absolute().top_1().right_1().child(remove))
         });
-        Some(h_flex().w_full().gap_2().flex_wrap().children(pictures).children(reading))
+        Some(h_flex().w_full().gap_2().flex_wrap().children(pictures).children(self.render_papers(cx)).children(reading))
     }
 
     /// Puts pictures of an earlier message to the next one.
@@ -247,7 +273,7 @@ pub fn small(
 
 #[cfg(test)]
 mod tests {
-    use super::attached;
+    use super::{Chosen, attached, choose};
 
     #[test]
     fn only_pictures_can_be_attached() {
@@ -256,5 +282,8 @@ mod tests {
         assert_eq!(one.picture.kind, "image/png");
         assert!(one.picture.data.starts_with("iVBORw0KGgo"));
         assert!(attached(b"text".to_vec()).is_none() && attached(Vec::new()).is_none());
+        let choose = |data: Option<&[u8]>| choose(("a".into(), data.map(<[u8]>::to_vec)));
+        assert!(matches!(choose(Some(b"text")), Chosen::Document(name, data) if name == "a" && data == b"text"));
+        assert!(matches!(choose(None), Chosen::Bad) && matches!(choose(Some(b"")), Chosen::Bad));
     }
 }

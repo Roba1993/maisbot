@@ -33,6 +33,9 @@ pub struct TurnRequest {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<Picture>,
+    /// Ids that `Call::AddDocument` gave.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
     /// The AI shows a plan first and changes nothing.
@@ -61,6 +64,25 @@ impl Picture {
     pub const LIMIT: usize = 6_000_000;
     pub const KINDS: [&str; 2] = ["image/png", "image/jpeg"];
 }
+
+/// A file that belongs to a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Document {
+    pub id: String,
+    pub name: String,
+    /// In bytes.
+    pub size: u64,
+    /// Otherwise it is only of use as a file on the machine.
+    pub readable: bool,
+}
+
+impl Document {
+    /// Bytes of one file.
+    pub const LIMIT: usize = 20 * 1024 * 1024;
+}
+
+/// Largest message between interface and hub: a document in Base64.
+pub const MESSAGE_LIMIT: usize = Document::LIMIT / 3 * 4 + 1024 * 1024;
 
 /// Tokens of one turn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +232,8 @@ pub enum Entry {
         /// Ids for `Call::Picture`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pictures: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        documents: Vec<Document>,
         /// What wrote it if nobody typed it, for example `plan`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
@@ -938,7 +962,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 25;
+pub const API_VERSION: u32 = 26;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1204,6 +1228,16 @@ pub enum Call {
         session: String,
         id: String,
     },
+    /// Reads a file, in Base64, so that it can go along with a message. Answered by `Reply::Document`.
+    AddDocument {
+        name: String,
+        data: String,
+    },
+    /// The original file of a message. Answered by `Reply::Data`.
+    Document {
+        session: String,
+        id: String,
+    },
     /// Forgets the message with the number `to` and everything after it. With `files`, the files also become what they were.
     GoBack {
         session: String,
@@ -1432,6 +1466,9 @@ pub enum Reply {
     /// Nothing if the file is no text or too large to show.
     File(Option<String>),
     Picture(Picture),
+    Document(Document),
+    /// In Base64.
+    Data(String),
     Folders(FolderList),
     Folder(FolderInfo),
     Plan {

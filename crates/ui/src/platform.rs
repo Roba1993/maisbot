@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::look::SIZES;
 
+/// Name and data of a chosen file. Without data it cannot be read or is too large.
+pub type File = (String, Option<Vec<u8>>);
+
 pub enum Event {
     Message(String),
     Binary(Vec<u8>),
@@ -67,8 +70,11 @@ mod native {
     use std::{env, fs, path::PathBuf, time::Duration};
 
     use futures_util::{SinkExt, StreamExt};
-    use maisbot_api::{AccessKind, PairRequest};
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    use maisbot_api::{AccessKind, Document, MESSAGE_LIMIT, PairRequest};
+    use tokio_tungstenite::{
+        connect_async_with_config,
+        tungstenite::{Message, protocol::WebSocketConfig},
+    };
 
     use super::*;
 
@@ -79,7 +85,9 @@ mod native {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
             runtime.block_on(async {
                 let work = async {
-                    let (socket, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(url)).await.ok()?.ok()?;
+                    let config = WebSocketConfig::default().max_frame_size(Some(MESSAGE_LIMIT));
+                    let connect = connect_async_with_config(url, Some(config), false);
+                    let (socket, _) = tokio::time::timeout(Duration::from_secs(10), connect).await.ok()?.ok()?;
                     let (mut sink, mut source) = socket.split();
                     loop {
                         tokio::select! {
@@ -105,9 +113,21 @@ mod native {
         Err("only_browser".into())
     }
 
-    /// Empty if the file cannot be read.
-    pub fn read(path: &std::path::Path) -> Vec<u8> {
-        fs::read(path).unwrap_or_default()
+    /// Without its data if the file cannot be read or is too large.
+    pub fn read(path: &std::path::Path) -> File {
+        let fits = fs::metadata(path).is_ok_and(|info| info.is_file() && info.len() <= Document::LIMIT as u64);
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        (name, fits.then(|| fs::read(path).ok()).flatten())
+    }
+
+    pub fn write(path: &std::path::Path, data: &[u8]) -> bool {
+        fs::write(path, data).is_ok()
+    }
+
+    /// Where the user expects saved files.
+    pub fn downloads() -> PathBuf {
+        let home = env::home_dir().unwrap_or_default();
+        Some(home.join("Downloads")).filter(|folder| folder.is_dir()).unwrap_or(home)
     }
 
     pub fn pair(hub: &str) -> UnboundedReceiver<Paired> {
@@ -236,8 +256,17 @@ mod web {
     }
 
     /// A page sees no files of the computer.
-    pub fn read(_: &std::path::Path) -> Vec<u8> {
-        Vec::new()
+    pub fn read(_: &std::path::Path) -> File {
+        Default::default()
+    }
+
+    /// Here the page saves files itself.
+    pub fn write(_: &std::path::Path, _: &[u8]) -> bool {
+        false
+    }
+
+    pub fn downloads() -> std::path::PathBuf {
+        Default::default()
     }
 
     pub fn pair(_: &str) -> UnboundedReceiver<Paired> {
@@ -265,10 +294,13 @@ mod web {
     }
 }
 
-/// Files that the page has read, which come in Base64.
-pub fn files(answer: &serde_json::Value) -> Vec<Vec<u8>> {
-    let texts = answer.as_array().into_iter().flatten().filter_map(|file| file.as_str());
-    texts.map(|text| BASE64_STANDARD.decode(text).unwrap_or_default()).collect()
+/// Files that the page has read, with their data in Base64.
+pub fn files(answer: &serde_json::Value) -> Vec<File> {
+    let file = |file: &serde_json::Value| {
+        let data = file["data"].as_str().and_then(|text| BASE64_STANDARD.decode(text).ok());
+        (file["name"].as_str().unwrap_or_default().to_owned(), data)
+    };
+    answer.as_array().into_iter().flatten().map(file).collect()
 }
 
 /// Milliseconds since 1970.
@@ -331,9 +363,9 @@ pub fn today() -> (u8, u8) {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use native::{connect, linked_code, load, page, pair, read, save};
+pub use native::{connect, downloads, linked_code, load, page, pair, read, save, write};
 #[cfg(target_family = "wasm")]
-pub use web::{connect, linked_code, load, page, pair, read, save};
+pub use web::{connect, downloads, linked_code, load, page, pair, read, save, write};
 
 #[cfg(test)]
 mod tests {

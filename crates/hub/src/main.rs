@@ -10,6 +10,7 @@ mod command;
 mod connectors;
 mod db;
 mod delete;
+mod documents;
 mod files;
 mod folder;
 mod git;
@@ -60,8 +61,8 @@ use axum::{
 use futures_util::{SinkExt, StreamExt, stream};
 use maisbot_protocol::{
     AccessKind, Account, Agent, AgentEvent, AiLogin, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec,
-    FromBridge, FromRunner, Limit, Local, LocalHello, Model, Network, NewProject, NewSession, ProjectInfo, Reply, Role,
-    SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
+    FromBridge, FromRunner, Limit, Local, LocalHello, MESSAGE_LIMIT, Model, Network, NewProject, NewSession, ProjectInfo, Reply,
+    Role, SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
 };
 use serde::Deserialize;
 use tokio::{
@@ -771,7 +772,7 @@ async fn client_socket(
     if browser.is_none() {
         hub.auth.attempt(hub.auth.address(&headers, peer))?;
     }
-    Ok(upgrade.max_message_size(8 * 1024 * 1024).on_upgrade(async move |socket| {
+    Ok(upgrade.max_message_size(MESSAGE_LIMIT).max_frame_size(MESSAGE_LIMIT).on_upgrade(async move |socket| {
         if let Err(error) = client::serve(hub, browser, socket).await {
             tracing::info!("interface: {error:#}");
         }
@@ -857,6 +858,10 @@ async fn stop_signal() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let mut words = env::args().skip(1);
+    if let (Some(documents::PROGRAM), Some(name)) = (words.next().as_deref(), words.next()) {
+        return documents::program(&name).await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
@@ -1013,7 +1018,7 @@ mod tests {
         let project = hub.db.create_project(&hub.db.first_user().unwrap(), &NewProject::named("p"), None).unwrap();
         let id = hub.db.create_session(&project, "a", None, None).unwrap();
         let a = id.as_str();
-        hub.db.queue_turn(a, ("claude", "Claude"), None, "x", &[], None, Default::default()).unwrap();
+        hub.db.queue_turn(a, ("claude", "Claude"), None, "x", &[], &[], None, Default::default()).unwrap();
         turns::start(&hub, a).unwrap();
         // No device is connected, so the turn waits visibly.
         let entries = async || hub.db.events(a, 0, 10).unwrap().into_iter().map(|r| r.entry).collect::<Vec<_>>();

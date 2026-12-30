@@ -23,6 +23,7 @@ reqwest.workspace = true
 rmcp.workspace = true
 # The image of the hub has no time zones of its own.
 jiff = { version = "1.1", features = ["tzdb-bundle-always"] }
+maisbot-api = { workspace = true, features = ["pictures"] }
 maisbot-protocol.workspace = true
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde.workspace = true
@@ -35,6 +36,8 @@ tower = "0.5"
 tower-http = { version = "0.7.1", features = ["fs", "set-header"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Changes often, so its version is fixed. Without text recognition, models and access to the internet.
+xberg = { version = "=1.5.5", default-features = false, features = ["excel", "office", "pdf"] }
 webauthn-rs = { version = "0.6.3", features = ["conditional-ui"] }
 
 [dev-dependencies]

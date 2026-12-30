@@ -175,6 +175,10 @@ the last 10 minutes. The Performance tab of a session shows the same for its own
 The arrow below each of your messages takes you back to it, with the files or only in the chat, so you can change the message
 and send it again. It can also branch off a new session from there. Nothing is lost: earlier states stay under Changes.
 
+You can attach files of up to 20 MB with the paperclip, by pasting or by dropping them. Every AI gets the text and pictures of PDF,
+Word, Excel and PowerPoint files and of plain text, and can search long ones. The originals are in the VM under
+`/work/documents`. Of scanned pages the AI gets the first pictures, so the model has to understand pictures.
+
 An AI can ask you with buttons for the answers, show a plan to agree to, and show the step it is at. With *Plan first* it
 changes no files until you agree. Next to it you choose how long the AI thinks; not every model follows that.
 

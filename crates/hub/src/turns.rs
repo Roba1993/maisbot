@@ -108,8 +108,7 @@ impl Drop for Access<'_> {
 }
 
 /// The pictures of the message, after the newest ones that the AI missed. Also returns how many those are.
-fn pictures(hub: &Hub, turn: &TurnRow, missed: &[Entry]) -> Result<(Vec<Picture>, usize)> {
-    let own = hub.db.pictures_of(turn.id)?;
+fn pictures(hub: &Hub, turn: &TurnRow, own: &[String], missed: &[Entry]) -> Result<(Vec<Picture>, usize)> {
     let ids = missed.iter().filter_map(|entry| match entry {
         Entry::User { pictures, .. } => Some(pictures),
         _ => None,
@@ -122,7 +121,7 @@ fn pictures(hub: &Hub, turn: &TurnRow, missed: &[Entry]) -> Result<(Vec<Picture>
         pictures.remove(0);
     }
     let count = pictures.len();
-    for id in &own {
+    for id in own {
         pictures.extend(hub.db.picture(&turn.session, id)?);
     }
     Ok((pictures, count))
@@ -194,11 +193,22 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     }
     let _access = Access { hub, turn: turn.id, token: token.clone(), bridge: bridge.clone() };
     let missed = hub.db.missed(turn)?;
-    let (pictures, earlier) = pictures(hub, turn, &missed)?;
+    let (own, documents) = hub.db.attached_to(turn.id)?;
+    let (mut pictures, earlier) = pictures(hub, turn, &own, &missed)?;
     let mut prompt = turn.prompt.clone();
     if prompt.trim().is_empty() {
-        prompt = "Look at the picture.".into();
+        prompt = if documents.is_empty() { "Look at the picture." } else { "Read what is attached and say in short what it is." }
+            .into();
     }
+    if let Some(link) = &link
+        && let Err(error) = hub.put_documents(link, &turn.session).await
+    {
+        record(Entry::Note { text: format!("the documents are not on the machine: {error:#}") })?;
+    }
+    let room = Picture::LIMIT.saturating_sub(pictures.iter().map(|picture| picture.data.len()).sum());
+    let attached = hub.attached(&documents, machine, pictures.len(), room)?;
+    pictures.extend(attached.pictures);
+    prompt = format!("{}{prompt}{}", attached.text, attached.after);
     if earlier > 0 {
         prompt = format!("[The first {earlier} of the attached pictures are from earlier messages of the user.]\n\n{prompt}");
     }

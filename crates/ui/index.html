@@ -23,18 +23,19 @@ window.maisbot = (() => {
     if (!answer.ok) throw text || answer.statusText;
     return text;
   };
-  const isPicture = file => file.type.startsWith("image/");
+  // Without data a file cannot be read or is larger than the hub takes.
   const read = file => new Promise(resolve => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
-    reader.onerror = () => resolve("");
+    const answer = data => resolve({name: file.name, data}), reader = new FileReader();
+    if (file.size > 20 * 1024 * 1024) return answer(null);
+    reader.onload = () => answer(reader.result.slice(reader.result.indexOf(",") + 1));
+    reader.onerror = () => answer(null);
     reader.readAsDataURL(file);
   });
   const readAll = async files => JSON.stringify(await Promise.all([...files].map(read)));
-  // Pasted and dropped pictures wait here until the interface asks for them.
+  // Pasted and dropped files wait here until the interface asks for them.
   let waiting = [], wake = null;
   const collect = (event, data) => {
-    const files = [...(data?.files ?? [])].filter(isPicture);
+    const files = [...(data?.files ?? [])];
     if (!files.length) return;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -63,8 +64,8 @@ window.maisbot = (() => {
   // A link with a code can also be opened in a page that is already here.
   addEventListener("hashchange", () => { if (location.hash.startsWith("#confirm=")) location.reload(); });
   return {
-    pictures: () => new Promise(resolve => {
-      const field = Object.assign(document.createElement("input"), {type: "file", accept: "image/*", multiple: true});
+    files: () => new Promise(resolve => {
+      const field = Object.assign(document.createElement("input"), {type: "file", multiple: true});
       field.onchange = () => resolve(readAll(field.files));
       field.oncancel = () => resolve("[]");
       field.click();
@@ -72,6 +73,12 @@ window.maisbot = (() => {
     dropped: async () => {
       while (!waiting.length) await new Promise(resolve => wake = resolve);
       return readAll(waiting.splice(0));
+    },
+    save: async (name, data) => {
+      const link = Object.assign(document.createElement("a"), {download: name, href: URL.createObjectURL(new Blob([decode(data)]))});
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+      return "null";
     },
     allow_news: async () => JSON.stringify(await globalThis.Notification?.requestPermission() ?? "denied"),
     news: async (title, body) => {

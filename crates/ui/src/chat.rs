@@ -10,10 +10,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use maisbot_api::{Entry, Memory, Permission, Record};
+use maisbot_api::{Document, Entry, Memory, Permission, Record};
 
 use crate::{
     app::Maisbot,
+    documents,
     look::{CODE, scaled},
     memory::Change,
     panels::short,
@@ -33,6 +34,7 @@ enum Item {
         text: Entity<TextViewState>,
         /// Their ids.
         pictures: Vec<String>,
+        documents: Vec<Document>,
         /// What stands above it if nobody typed it.
         by: Option<&'static str>,
     },
@@ -241,10 +243,12 @@ impl Chat {
         shown.then(|| Self { again: Some(record.seq), ..Self::new(self.session.clone()) })
     }
 
-    /// Text and pictures of a message.
-    pub fn message(&self, wanted: i64) -> Option<(String, Vec<String>)> {
+    /// Text, pictures and documents of a message.
+    pub fn message(&self, wanted: i64) -> Option<(String, Vec<String>, Vec<Document>)> {
         self.items.iter().find_map(|item| match item {
-            Item::User { seq, source, pictures, .. } if *seq == wanted => Some((source.to_string(), pictures.clone())),
+            Item::User { seq, source, pictures, documents, .. } if *seq == wanted => {
+                Some((source.to_string(), pictures.clone(), documents.clone()))
+            }
             _ => None,
         })
     }
@@ -365,7 +369,7 @@ impl Chat {
         let mut markdown = |text: &str| cx.new(|cx| TextViewState::markdown(text, cx));
         let line = |key, detail: String, bad| Item::Line { key, detail: detail.into(), bad };
         let item = match record.entry {
-            Entry::User { ai, text, pictures, by } => {
+            Entry::User { ai, text, pictures, documents, by } => {
                 // Older messages have the id of the AI instead of its name.
                 let ai = match ai.as_str() {
                     "claude" => "Claude".into(),
@@ -382,6 +386,7 @@ impl Chat {
                         source: text.clone().into(),
                         text: markdown(&text.replace('\n', "  \n")),
                         pictures,
+                        documents,
                         by: by.map(|by| if by == "automation" { "automatic" } else { "from_plan" }),
                     }
                 }
@@ -511,7 +516,7 @@ impl Chat {
         cx: &mut Context<Maisbot>,
     ) -> impl IntoElement + use<> {
         let may_answer = notes.1.is_some();
-        let items = Rc::new(self.items.clone());
+        let (items, session) = (Rc::new(self.items.clone()), self.session.clone());
         let maisbot = cx.entity().downgrade();
         list(self.list.clone(), move |ix, _, cx| {
             let theme = cx.theme();
@@ -519,7 +524,7 @@ impl Chat {
             let small = || div().text_sm().text_color(theme.muted_foreground);
             match &items[ix] {
                 Item::Name(name) => row.pt_3().child(small().child(name.clone())).into_any_element(),
-                Item::User { seq, text, pictures: ids, by, .. } => row
+                Item::User { seq, text, source, pictures: ids, documents, by } => row
                     .py_3()
                     .items_end()
                     .children(by.map(|by| div().px_4().text_xs().text_color(theme.muted_foreground).child(language.get(by))))
@@ -531,7 +536,10 @@ impl Chat {
                             .gap_2()
                             .rounded_xl()
                             .bg(theme.secondary)
-                            .child(TextView::new(text).selectable(true))
+                            .when(!source.is_empty(), |message| message.child(TextView::new(text).selectable(true)))
+                            .when(!documents.is_empty(), |message| {
+                                message.child(documents::buttons(ix, &session, documents, language, &maisbot))
+                            })
                             .when(!ids.is_empty(), |message| {
                                 let frames = ids.iter().enumerate().map(|(n, id)| {
                                     let picture = pictures.get(id).cloned();

@@ -136,9 +136,10 @@ fn show(result: ExecResult) -> Result<()> {
 
 fn print(record: &Record) {
     match &record.entry {
-        Entry::User { ai, text, pictures, .. } => {
+        Entry::User { ai, text, pictures, documents, .. } => {
             let pictures = "[picture] ".repeat(pictures.len());
-            println!("[{}] to {}: {pictures}{}\n", record.seq, plain(ai), plain(text))
+            let documents: String = documents.iter().map(|document| format!("[{}] ", plain(&document.name))).collect();
+            println!("[{}] to {}: {pictures}{documents}{}\n", record.seq, plain(ai), plain(text))
         }
         Entry::Text { text } => println!("{}\n", plain(text)),
         Entry::Tool { name, detail, .. } => println!("  > {} {}", plain(name), plain(detail)),

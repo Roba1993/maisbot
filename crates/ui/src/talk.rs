@@ -124,7 +124,7 @@ pub fn question(
 impl Maisbot {
     pub fn go_back(&mut self, seq: i64, way: Back, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat) = &self.chat else { return };
-        let Some((text, pictures)) = chat.message(seq) else { return };
+        let Some((text, pictures, documents)) = chat.message(seq) else { return };
         let session = chat.session.clone();
         self.error = None;
         if way == Back::Fork {
@@ -133,6 +133,7 @@ impl Maisbot {
         // The message can be changed and sent again, but nothing that is just being written gets lost.
         if self.message.read(cx).value().trim().is_empty() {
             self.reattach(&pictures);
+            self.pictures.papers.put_again(documents);
             self.message.update(cx, |state, cx| {
                 state.set_value(text, window, cx);
                 state.focus(window, cx);
