@@ -118,7 +118,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::AwaitProof
                                 | Call::FindModels { .. }
                                 | Call::MoveSession { .. }
-                                | Call::Ports { .. }
+                                | Call::InVm { .. }
                                 | Call::StartTasks { .. }
                                 | Call::Search { .. }
                                 | Call::ArchiveSession { .. }
@@ -158,13 +158,13 @@ impl Views {
     /// Nothing if the call is for something else.
     fn handle(&mut self, hub: &Arc<Hub>, who: &Caller, call: &Call) -> Option<Result<Reply, ApiError>> {
         match call {
-            Call::OpenBrowser { session, width, height } => {
+            Call::OpenBrowser { session, live, width, height } => {
                 self.browser = None;
                 if let Err(error) = hub.may_session(who, session, Role::Editor) {
                     return Some(Err(error));
                 }
                 let (send, inputs) = mpsc::channel(256);
-                let view = live::browser(hub.clone(), session.clone(), (*width, *height), inputs, self.to.clone());
+                let view = live::view(hub.clone(), session.clone(), *live, (*width, *height), inputs, self.to.clone());
                 self.browser = Some((send, Guard(tokio::spawn(view))));
             }
             Call::Browser(input) => {
@@ -305,9 +305,9 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             Reply::Published(hub.publish(who, &session, &branch, &commit, pull).await?)
         }
         Call::Undo { session } => Reply::Undone(hub.undo(who, &session, true).await?),
-        Call::Ports { session } => {
+        Call::InVm { session } => {
             hub.may_session(who, &session, Role::Editor)?;
-            Reply::Ports(preview::ports(hub, &session).await?)
+            Reply::InVm(preview::in_vm(hub, &session).await?)
         }
         Call::SaveTask { project, id, title, text, independent } => {
             hub.may_project(who, &project, Role::Editor)?;

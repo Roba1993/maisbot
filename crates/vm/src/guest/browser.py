@@ -2,7 +2,10 @@
 """The browser of this machine, for the agent and for people who watch it. Needs only the standard library."""
 import base64, json, os, socket, struct, subprocess, sys, threading, time, urllib.request
 
+# The first browser; each further one has the next port and a folder of its own.
 PORT = 9222
+MOST = 3
+PROFILE = "/home/agent/.browser"
 HELP = """browser open URL          open a page and wait until it is loaded
 browser text              title, address, visible text and the elements you can use, each with a number
 browser click N|TEXT      click element N, or the first one with this text
@@ -13,6 +16,7 @@ browser size W H          size of the page, for example 390 844 for a phone
 browser screenshot FILE   save a picture of the page as PNG
 browser eval CODE         run JavaScript in the page and print the result
 browser log               messages and errors of the page since it was opened
+browser 2 COMMAND ...     the same in a second browser with logins of its own, for example for a second user; 3 works too
 
 The user sees the same page live. Servers in this machine are reachable at http://localhost:PORT."""
 
@@ -125,7 +129,7 @@ def start():
     # The machine itself is the sandbox; the one of the browser needs rights that this user does not have.
     subprocess.Popen(
         ["chromium", "--headless=new", "--no-sandbox", f"--remote-debugging-port={PORT}", "--no-first-run",
-         "--user-data-dir=/home/agent/.browser", "--disable-dev-shm-usage", "--disable-gpu", "--window-size=1280,800",
+         f"--user-data-dir={PROFILE}", "--disable-dev-shm-usage", "--disable-gpu", "--window-size=1280,800",
          "--disable-background-networking", "--disable-sync", "--hide-scrollbars", "about:blank"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
     )
@@ -195,6 +199,12 @@ def pipe(page):
 
 
 def main(args):
+    global PORT, PROFILE
+    if len(args) > 1 and args[0] in map(str, range(1, MOST + 1)):
+        number = int(args[0])
+        if number > 1:
+            PORT, PROFILE = PORT + number - 1, f"{PROFILE}-{number}"
+        args = args[1:]
     match args:
         case ["pipe"]:
             pipe(Page())

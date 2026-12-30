@@ -29,6 +29,7 @@ mod tasks;
 mod text;
 mod tree;
 mod typing;
+mod views;
 
 use std::borrow::Cow;
 

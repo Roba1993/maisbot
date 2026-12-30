@@ -1,11 +1,13 @@
-//! Live views into a session's VM: its browser and a console. Everything that comes from the VM is
+//! Live views into a session's VM: its browsers, its screen and a console. Everything that comes from the VM is
 //! untrusted; it is only passed on as pictures, text and terminal output.
 use std::{collections::VecDeque, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::Message;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use maisbot_protocol::{BrowserInput, CONSOLE, ConsoleInput, ExecInput, ExecOutput, ExecSpec, FRAME, ServerMessage};
+use maisbot_protocol::{
+    BROWSERS, BrowserInput, CONSOLE, ConsoleInput, ExecInput, ExecOutput, ExecSpec, FRAME, Live, ServerMessage,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -84,9 +86,9 @@ fn commands(input: BrowserInput) -> Vec<(&'static str, Value)> {
         BrowserInput::Move { x, y, pressed } => {
             vec![("Input.dispatchMouseEvent", mouse("mouseMoved", x, y, if pressed { "left" } else { "none" }, 0))]
         }
-        BrowserInput::Button { x, y, down, clicks } => {
+        BrowserInput::Button { x, y, down, clicks, right } => {
             let kind = if down { "mousePressed" } else { "mouseReleased" };
-            vec![("Input.dispatchMouseEvent", mouse(kind, x, y, "left", clicks.clamp(1, 3)))]
+            vec![("Input.dispatchMouseEvent", mouse(kind, x, y, if right { "right" } else { "left" }, clicks.clamp(1, 3)))]
         }
         BrowserInput::Wheel { x, y, dx, dy } => {
             vec![("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy}))]
@@ -101,34 +103,87 @@ fn commands(input: BrowserInput) -> Vec<(&'static str, Value)> {
             vec![("Input.dispatchKeyEvent", down), ("Input.dispatchKeyEvent", up)]
         }
         BrowserInput::Text { text } => vec![("Input.insertText", json!({"text": text}))],
-        BrowserInput::Size { .. } => Vec::new(),
+        BrowserInput::Size { .. } | BrowserInput::Stop => Vec::new(),
     }
 }
 
-/// Runs until the client closes the view or the browser goes away.
-pub async fn browser(
+/// The message for `screen pipe` that carries out an input.
+fn screen_command(input: BrowserInput) -> Option<Value> {
+    Some(match input {
+        BrowserInput::Open { url } => json!(["run", url]),
+        BrowserInput::Stop => json!(["stop"]),
+        BrowserInput::Move { x, y, .. } => json!(["move", x.max(0), y.max(0)]),
+        BrowserInput::Button { x, y, down, right, .. } => json!(["button", x.max(0), y.max(0), down, right]),
+        BrowserInput::Wheel { x, y, dx, dy } => json!(["wheel", x.max(0), y.max(0), dx, dy]),
+        BrowserInput::Key { key, modifiers, .. } if key.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            json!(["key", key, modifiers])
+        }
+        BrowserInput::Text { text } => json!(["text", text]),
+        _ => return None,
+    })
+}
+
+/// Runs until the client closes the view or what it shows goes away.
+pub async fn view(
     hub: Arc<Hub>,
     session: String,
+    live: Live,
     (width, height): (u32, u32),
     mut inputs: mpsc::Receiver<BrowserInput>,
     client: Client,
 ) {
-    let error = match watch(&hub, &session, (width, height), &mut inputs, &client).await {
+    let result = match live {
+        Live::Browser(number) => browser(&hub, &session, number, (width, height), &mut inputs, &client).await,
+        Live::Screen => screen(&hub, &session, &mut inputs, &client).await,
+    };
+    let error = match result {
         Ok(()) => return,
         Err(error) => format!("{error:#}"),
     };
     client.send(text(&ServerMessage::BrowserClosed { reason: error })).await.ok();
 }
 
-async fn watch(
+async fn screen(hub: &Hub, session: &str, inputs: &mut mpsc::Receiver<BrowserInput>, client: &Client) -> Result<()> {
+    let link = hub.machine_now(session).await?;
+    let exec = link.open(session, ExecSpec::new(["screen", "pipe"])).await?;
+    let to = exec.input();
+    let mut lines = Lines { exec, buffer: Vec::new(), errors: String::new() };
+    loop {
+        let line = tokio::select! {
+            line = lines.next() => line?,
+            input = inputs.recv() => {
+                let Some(input) = input else { return Ok(()) };
+                if let Some(message) = screen_command(input) {
+                    write(&to, &message).await?;
+                }
+                continue;
+            }
+        };
+        let message: Value = serde_json::from_slice(&line).context("unreadable answer of the screen")?;
+        if let Some(command) = message["command"].as_str() {
+            client.send(text(&ServerMessage::Page { url: command.chars().take(2000).collect() })).await?;
+        } else if let Some(picture) = message["picture"].as_str() {
+            let mut frame = vec![FRAME];
+            BASE64.decode_vec(picture, &mut frame).context("unreadable picture")?;
+            client.send(Message::Binary(frame.into())).await?;
+            // The next picture comes after this, so a slow client gets fewer instead of late ones.
+            write(&to, &json!(["next"])).await?;
+        } else if let Some(problem) = message["problem"].as_str() {
+            bail!("{}", problem.chars().take(3000).collect::<String>());
+        }
+    }
+}
+
+async fn browser(
     hub: &Hub,
     session: &str,
+    number: u8,
     size: (u32, u32),
     inputs: &mut mpsc::Receiver<BrowserInput>,
     client: &Client,
 ) -> Result<()> {
     let link = hub.machine_now(session).await?;
-    let exec = link.open(session, ExecSpec::new(["browser", "pipe"])).await?;
+    let exec = link.open(session, ExecSpec::new(["browser", &number.clamp(1, BROWSERS).to_string(), "pipe"])).await?;
     let to = exec.input();
     let mut lines = Lines { exec, buffer: Vec::new(), errors: String::new() };
     // Only answers that are needed have a known number.

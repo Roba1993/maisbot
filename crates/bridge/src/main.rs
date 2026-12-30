@@ -13,7 +13,7 @@ mod web;
 use std::{collections::HashMap, env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use maisbot_protocol::{Agent, AgentEvent, FromBridge, Local, LocalHello, Model, ToBridge, Turn, VERSION};
+use maisbot_protocol::{Agent, AgentEvent, FromBridge, Local, LocalHello, Model, REPO_DIR, ToBridge, Turn, VERSION};
 use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
 
 use login::Logins;
@@ -66,6 +66,17 @@ impl Events {
 const MACHINE: &str = "Two commands there show you what you build; call them in the shell. `browser` controls a browser for web pages (run \
     `browser help`); the user watches it live. `screen run COMMAND` starts a program with windows on a virtual screen, where \
     you look, click and type (run `screen help`).";
+
+/// What every agent is told before its first message.
+fn hint(turn: &Turn, offered: bool) -> String {
+    let machine = format!(
+        "The project is in {REPO_DIR} on a machine of its own. You reach it only through the tools Bash, Read, Write and Edit; \
+         their paths and commands refer to that machine. {MACHINE} Folders of the project may hold their own AGENTS.md or CLAUDE.md \
+         with rules for the files in them; read these before you change files there."
+    );
+    let web = (turn.web && offered).then(|| web::HINT.to_owned());
+    turn.machine.then_some(machine).into_iter().chain(web).chain(turn.rules.clone()).collect::<Vec<_>>().join("\n\n")
+}
 
 /// What the agents say when they no longer have a chat.
 fn is_thread_lost(error: &str) -> bool {
@@ -134,11 +145,6 @@ fn path(name: &str, default: &str) -> PathBuf {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if env::args().nth(1).as_deref() == Some("tools") {
-        let result = tools::serve().await;
-        // Do not wait for the blocking read of the standard input.
-        std::process::exit(result.is_err().into());
-    }
     let (claude, codex) = (path("MAISBOT_CLAUDE", "claude"), path("MAISBOT_CODEX", "codex"));
     if env::args().nth(1).as_deref() == Some("check") {
         return check::check(claude, codex).await;
@@ -159,7 +165,7 @@ async fn main() -> Result<()> {
         env: Vec::new(),
     };
     std::fs::create_dir_all(&settings.work)?;
-    let codex = Arc::new(codex::Codex::new(settings.clone()).await?);
+    let codex = Arc::new(codex::Codex::new(settings.clone()));
     let offers = Offers::new(&settings, Web::new(settings.clone(), codex.clone())?).await?;
     let own = Arc::new(own::Own::new(&settings)?);
     loop {

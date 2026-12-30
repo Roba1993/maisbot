@@ -1,4 +1,5 @@
-//! MCP server (HTTP on this machine) that gives the agents the tools that the hub offers from connectors.
+//! All tools of all agents: those for the VM, for the web, and what the hub offers from connectors and plugins.
+//! Claude Code and Codex get them from an MCP server (HTTP on this machine), the own agent directly.
 //! Codex must not start programs outside the VM, so this cannot be a program of its own.
 use std::{
     collections::HashMap,
@@ -18,9 +19,14 @@ use maisbot_protocol::{Local, LocalHello, ToolResult, ToolSpec, Turn};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, UnixStream};
 
-use crate::{Settings, web::Web};
+use crate::{
+    Settings,
+    tools::{self, Vm},
+    web::Web,
+};
 
-const BODY: usize = 3 * 1024 * 1024;
+/// Files are written through this.
+const BODY: usize = 24 * 1024 * 1024;
 
 type Shared<T> = Arc<Mutex<T>>;
 
@@ -38,6 +44,8 @@ pub struct Offers {
 #[derive(Clone)]
 struct Running {
     token: String,
+    /// Whether it has a VM.
+    machine: bool,
     /// Whether the hub has tools for it.
     hub: bool,
     web: bool,
@@ -71,9 +79,14 @@ impl Offers {
 
     /// Nothing if there are no tools for this turn.
     pub fn open(&self, turn: &Turn) -> Option<Access> {
-        let running =
-            Running { token: turn.token.clone(), hub: turn.tools.is_some(), web: turn.web, search: turn.server.is_some() };
-        if !running.hub && !running.web {
+        let running = Running {
+            token: turn.token.clone(),
+            machine: turn.machine,
+            hub: turn.tools.is_some(),
+            web: turn.web,
+            search: turn.server.is_some(),
+        };
+        if !running.machine && !running.hub && !running.web {
             return None;
         }
         let chat = format!("{} {:?}", turn.session, turn.agent);
@@ -89,7 +102,7 @@ impl Offers {
 
     /// The tools of a turn, for the agent that needs no detour over HTTP.
     pub async fn list(&self, key: &str) -> Result<Vec<Value>> {
-        tools(&self.socket, self.running(key)?).await
+        list(&self.socket, self.running(key)?).await
     }
 
     /// Content blocks, and whether the tool failed.
@@ -105,18 +118,28 @@ async fn request<T: serde::de::DeserializeOwned>(socket: &Path, hello: LocalHell
     rx.next().await?.context("this turn is over")
 }
 
-async fn tools(socket: &Path, turn: Running) -> Result<Vec<Value>> {
+async fn list(socket: &Path, turn: Running) -> Result<Vec<Value>> {
     let token = turn.token;
     let tools: Vec<ToolSpec> = if turn.hub { request(socket, LocalHello::Tools { token }).await? } else { Vec::new() };
+    let machine = if turn.machine { tools::tools() } else { Vec::new() };
     let web = if turn.web { Web::tools(turn.search) } else { Vec::new() };
     let tool = |tool: ToolSpec| {
         let schema: Value = serde_json::from_str(&tool.schema).unwrap_or(json!({"type": "object"}));
         json!({"name": tool.name, "description": tool.description, "inputSchema": schema})
     };
-    Ok(web.into_iter().chain(tools.into_iter().map(tool)).collect())
+    Ok(machine.into_iter().chain(web).chain(tools.into_iter().map(tool)).collect())
 }
 
 async fn call(offers: &Offers, turn: Running, name: &str, arguments: &Value) -> Result<(Value, bool)> {
+    if turn.machine {
+        let vm = Vm { socket: offers.socket.clone(), token: turn.token.clone() };
+        if tools::is_known(name) {
+            return Ok((tools::call(&vm, name, arguments).await?, false));
+        }
+        if let Some(command) = tools::as_command(name, arguments) {
+            return Ok((tools::call(&vm, "Bash", &command).await?, false));
+        }
+    }
     if turn.web
         && let Some(result) = offers.web.call(name, arguments, turn.search).await
     {
@@ -140,7 +163,7 @@ async fn answer(State(offers): State<Offers>, headers: HeaderMap, Json(message):
         "initialize" => Some(json!({"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
             "serverInfo": {"name": "maisbot", "version": env!("CARGO_PKG_VERSION")}})),
         "ping" => Some(json!({})),
-        "tools/list" => Some(json!({"tools": tools(&offers.socket, turn).await.unwrap_or_default()})),
+        "tools/list" => Some(json!({"tools": list(&offers.socket, turn).await.unwrap_or_default()})),
         // Every failure goes back to the model, so it can react.
         "tools/call" => {
             Some(match call(&offers, turn, params["name"].as_str().unwrap_or_default(), &params["arguments"]).await {

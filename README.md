@@ -155,12 +155,16 @@ texts from the internet could lead an agent to change something there. All of th
 afterwards. The agent itself still reaches its model. A site that shares its
 servers with others can be used to get around such a list, so it lowers the risk but does not remove it.
 
+A session always has the tabs for chat, changes and files. The browser, the screen and the services of its VM get a tab as
+soon as something runs there. The plus behind the tabs adds the others, for example the console, the performance or a
+second browser with logins of its own. Closing a tab does not end what runs in it.
+
 Programs that should go on running, such as a server, are *services*. You start them in the Services tab, or the AI does it.
 The tab shows their output, port and running time, and stops them. A VM keeps running with its services, and they come
 back after a restart of the VM or the device.
 
 Programs with windows work too: the command `screen` in the VM starts one on a virtual screen, and the AI sees it in pictures,
-clicks and types. To build big programs, set the VMs of a project to large in its settings.
+clicks and types. You see it live in the Screen tab, can use the program too, and can start one there yourself. To build big programs, set the VMs of a project to large in its settings.
 
 A web server in a VM opens in your own browser with *Open outside* in the browser tab. Maisbot finds its port by itself;
 the button is filled while a server runs. If there are several, you choose one.
@@ -175,8 +179,10 @@ Agents follow the project's `CLAUDE.md` or `AGENTS.md`. Every AI can use the ski
 `.claude/skills`: it knows their names and descriptions and reads the rest when it needs it. The Skills tab of a project
 shows them. Hooks and MCP servers from a project never run on the server.
 
-The agent for your own models is part of Maisbot. It tells a model only a few lines and gives it four tools, for commands
-and for reading, writing and changing files, because small models have little room. If a chat grows too long, it shortens
+All agents work with the same tools from Maisbot: four for the VM, for commands and for reading, writing and changing files, and
+those of your connectors and plugins. So Claude Code and Codex ask for the same permissions as your own models do.
+
+The agent for your own models is part of Maisbot. It tells a model only a few lines, because small models have little room. If a chat grows too long, it shortens
 old outputs and then sums the chat up.
 
 All agents run on the server, but only work in the VM, and in chats without a VM they reach no files and
@@ -291,6 +297,10 @@ maisbot turn checkout claude "Write tests for the discount codes"
 
 ```bash
 maisbot console checkout
+```
+
+```bash
+maisbot screen checkout open "cargo run" click 200 100 picture screen.jpg
 ```
 
 ```bash

@@ -19,7 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hyper_util::rt::TokioIo;
-use maisbot_protocol::{ExecInput, ExecOutput, ExecSpec, Role};
+use maisbot_protocol::{BROWSERS, ExecInput, ExecOutput, ExecSpec, InVm, Role};
 use serde_bytes::ByteBuf;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -36,7 +36,7 @@ use crate::{
 const COOKIE_NAME: &str = "maisbot_preview";
 /// How long a preview stays open after its last request.
 const LIFE: Duration = Duration::from_secs(12 * 3600);
-/// Where the browser of the VM is controlled; nothing to look at.
+/// Where the first browser of the VM is controlled, and the others after it; nothing to look at.
 const BROWSER: u16 = 9222;
 const START: &str = "/.maisbot/open/";
 
@@ -103,7 +103,7 @@ async fn serve(State(hub): State<Arc<Hub>>, request: Request) -> Response {
         Ok(response) => response,
         Err(error) => {
             tracing::info!(port = target.port, "preview: {error:#}");
-            let ports = ports(&hub, &target.session).await.unwrap_or_default();
+            let ports = in_vm(&hub, &target.session).await.unwrap_or_default().ports;
             (StatusCode::BAD_GATEWAY, no_answer(target.port, &ports, german)).into_response()
         }
     }
@@ -133,12 +133,13 @@ fn no_answer(port: u16, ports: &[u16], german: bool) -> String {
 const PROBE: &str =
     r#"for p; do (curl -sI -o /dev/null -m 3 "http://localhost:$p/"; case $? in 0|28) echo "$p";; esac) & done; wait"#;
 
-/// The ports of the session's VM with a web server. None if the VM does not run.
-pub async fn ports(hub: &Hub, session: &str) -> Result<Vec<u16>> {
+/// What there is to see in the session's VM. Nothing but services if it does not run.
+pub async fn in_vm(hub: &Hub, session: &str) -> Result<InVm> {
+    let services = !hub.db.services(session)?.is_empty();
     let found = reachable(hub, session).await;
-    let Some((link, ports)) = found.as_ref().ok().and_then(Option::as_ref) else {
+    let Some((link, Open { ports, browsers, screen })) = found.as_ref().ok().and_then(Option::as_ref) else {
         hub.state.lock().unwrap().servers.remove(session);
-        return found.map(|_| Vec::new());
+        return found.map(|_| InVm { services, ..Default::default() });
     };
     // Every server is asked only once, so its log stays readable.
     let known = hub.state.lock().unwrap().servers.get(session).cloned().unwrap_or_default();
@@ -152,22 +153,39 @@ pub async fn ports(hub: &Hub, session: &str) -> Result<Vec<u16>> {
     let answers = |port: &u16| web.lines().any(|line| line.parse() == Ok(*port));
     let servers: BTreeMap<u16, bool> =
         ports.iter().map(|port| (*port, known.get(port).copied().unwrap_or_else(|| answers(port)))).collect();
-    let web = servers.iter().filter(|(_, web)| **web).map(|(port, _)| *port).collect();
+    let ports: Vec<u16> = servers.iter().filter(|(_, web)| **web).map(|(port, _)| *port).collect();
     hub.state.lock().unwrap().servers.insert(session.into(), servers);
-    Ok(web)
+    Ok(InVm { services: services || !ports.is_empty(), ports, browsers: browsers.clone(), screen: *screen })
 }
 
-/// The ports that `connect` reaches; nothing if the VM does not run.
-async fn reachable(hub: &Hub, session: &str) -> Result<Option<(Arc<Link>, BTreeSet<u16>)>> {
-    let Some(link) = hub.running_machine(session)? else { return Ok(None) };
-    let spec = ExecSpec::new(["cat", "/proc/net/tcp", "/proc/net/tcp6"]);
+/// What waits for connections in a VM.
+#[derive(Debug, PartialEq)]
+struct Open {
+    /// The ports that `connect` reaches.
+    ports: BTreeSet<u16>,
+    browsers: Vec<u8>,
+    screen: bool,
+}
+
+/// Nothing if the VM does not run.
+async fn reachable(hub: &Hub, session: &str) -> Result<Option<(Arc<Link>, Open)>> {
+    let mut link = hub.running_machine(session)?;
+    // Whoever opens something in the VM keeps it for a moment.
+    for _ in 0..5 {
+        if link.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        link = hub.running_machine(session)?;
+    }
+    let Some(link) = link else { return Ok(None) };
+    let spec = ExecSpec::sh("cat /proc/net/tcp /proc/net/tcp6; grep -m 1 /tmp/.X11-unix/X9 /proc/net/unix", [""; 0]);
     let result = link.open(session, spec).await?.collect(&[][..], 1024 * 1024).await?;
-    let ports = listening(&String::from_utf8_lossy(&result.stdout));
-    Ok(Some((link, ports)))
+    Ok(Some((link, listening(&String::from_utf8_lossy(&result.stdout)))))
 }
 
 /// Reads the tables of the kernel. Only servers that `localhost` reaches count.
-fn listening(tables: &str) -> BTreeSet<u16> {
+fn listening(tables: &str) -> Open {
     const LISTENS: &str = "0A";
     // 127.0.0.1, all of IPv4, all of IPv6, ::1 and 127.0.0.1 as IPv6, in the byte order of the VM.
     const LOCAL: [&str; 5] = [
@@ -181,9 +199,11 @@ fn listening(tables: &str) -> BTreeSet<u16> {
         let mut words = line.split_whitespace();
         let (address, port) = words.nth(1)?.split_once(':')?;
         let listens = words.nth(1)? == LISTENS && LOCAL.contains(&address);
-        u16::from_str_radix(port, 16).ok().filter(|port| listens && *port != BROWSER)
+        u16::from_str_radix(port, 16).ok().filter(|_| listens)
     });
-    ports.collect()
+    let mut ports: BTreeSet<u16> = ports.collect();
+    let browsers = (1..=BROWSERS).filter(|number| ports.remove(&(BROWSER + u16::from(*number) - 1))).collect();
+    Open { ports, browsers, screen: tables.contains("/tmp/.X11-unix/X9") }
 }
 
 /// A connection to a port of the VM.
@@ -307,7 +327,10 @@ mod tests {
    0: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A
    1: 00000000000000000000000000000000:1F40 00000000000000000000000000000000:0000 0A
 ";
-        assert_eq!(listening(tables), BTreeSet::from([3000, 8000]));
+        let open = |browsers: &[u8], screen| Open { ports: BTreeSet::from([3000, 8000]), browsers: browsers.into(), screen };
+        assert_eq!(listening(tables), open(&[1], false));
+        let more = "   7: 0100007F:2407 00000000:0000 0A 0\n0000: 00000002 00000000 00010000 0001 01 7 @/tmp/.X11-unix/X9";
+        assert_eq!(listening(&format!("{tables}\n{more}")), open(&[1, 2], true));
     }
 
     #[test]

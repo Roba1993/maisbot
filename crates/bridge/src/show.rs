@@ -33,7 +33,7 @@ fn marked(text: &str, sign: char) -> impl Iterator<Item = String> {
 
 /// What a tool is about to do: in one line, and whole.
 pub fn tool(id: &str, name: &str, input: &Value) -> AgentEvent {
-    let name = name.trim_start_matches("mcp__vm__").trim_start_matches("mcp__hub__");
+    let name = name.trim_start_matches("mcp__hub__");
     let text = |key: &str| input[key].as_str();
     let main = ["command", "file_path", "query", "url"].into_iter().find_map(text);
     let all = if input.as_object().is_some_and(|input| !input.is_empty()) { input.to_string() } else { String::new() };
@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn edits_look_like_a_change() {
         let edit = json!({"file_path": "a.rs", "old_string": "a\nb", "new_string": "c"});
-        let AgentEvent::Tool { name, detail, more, .. } = tool("1", "mcp__vm__Edit", &edit) else { panic!() };
+        let AgentEvent::Tool { name, detail, more, .. } = tool("1", "mcp__hub__Edit", &edit) else { panic!() };
         assert_eq!((name.as_str(), detail.as_str(), more.as_str()), ("Edit", "a.rs", "-a\n-b\n+c"));
         let AgentEvent::Tool { detail, more, .. } = tool("1", "Bash", &json!({"command": "a\nb"})) else { panic!() };
         assert_eq!((detail.as_str(), more.as_str()), ("a…", "a\nb"));

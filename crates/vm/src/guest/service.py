@@ -8,7 +8,8 @@ import json, os, re, shutil, signal, subprocess, sys, time
 
 HOME = os.path.expanduser("~/.maisbot/services")
 LOG = 4 * 1024 * 1024
-BROWSER = 9222
+# Where the browsers of this machine are controlled.
+BROWSERS = range(9222, 9225)
 
 
 def boot():
@@ -82,7 +83,7 @@ def ports(known):
             except OSError:
                 continue
             port = sockets.get(target[8:-1]) if target.startswith("socket:[") else None
-            if port and port != BROWSER:
+            if port and port not in BROWSERS:
                 found.setdefault(pid, set()).add(port)
     return found
 

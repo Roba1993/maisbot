@@ -1,7 +1,6 @@
-//! Runs turns through one permanent `codex app-server`. Codex reaches the VM through a WebSocket on
-//! this machine, which the bridge connects to `codex-exec-server` in the VM.
+//! Runs turns through one permanent `codex app-server`. Its own tools are off; it only gets those of Maisbot.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -9,37 +8,21 @@ use std::{
     },
 };
 
+use crate::{Events, Settings, TOOL_TIMEOUT, show};
 use anyhow::{Context, Result, anyhow, bail};
-use futures_util::{SinkExt, StreamExt};
-use maisbot_protocol::{
-    Account, Agent, AgentEvent, AiLogin, ExecInput, ExecOutput, ExecSpec, Limit, LoginWay, Model, Picture, REPO_DIR, Turn, Usage,
-};
-use serde_bytes::ByteBuf;
+use maisbot_protocol::{Account, Agent, AgentEvent, AiLogin, Limit, LoginWay, Model, Picture, Turn, Usage};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
     process::{Child, Command},
     sync::{mpsc, oneshot},
 };
-use tokio_tungstenite::{
-    accept_hdr_async,
-    tungstenite::{
-        Message,
-        handshake::server::{ErrorResponse, Request, Response},
-    },
-};
-
-use crate::{Events, MACHINE, Settings, TOOL_TIMEOUT, exec, show, web};
 
 type Shared<T> = Arc<Mutex<T>>;
 
 pub struct Codex {
     settings: Settings,
     server: tokio::sync::Mutex<Option<Arc<Server>>>,
-    endpoint: String,
-    /// Tokens of turns in progress; only these may open the endpoint.
-    tokens: Shared<HashSet<String>>,
 }
 
 /// Version of the hub's tools, whether there is a VM, and whether there is the web.
@@ -63,11 +46,11 @@ struct Routes {
     login: Option<mpsc::UnboundedSender<Value>>,
 }
 
-/// Only the VM exists for Codex; without this file it would also offer the server itself.
+/// Codex has no place of its own to work in; without this file it would offer the server itself.
 const ENVIRONMENTS: &str = "include_local = false\n";
 
-/// Everything that reaches beyond the VM or into the user's account, such as connected apps.
-const OFF: [&str; 20] = [
+/// Its own tools, and everything that reaches into the user's account, such as connected apps.
+const OFF: [&str; 24] = [
     "apps",
     "browser_use",
     "browser_use_external",
@@ -85,8 +68,12 @@ const OFF: [&str; 20] = [
     "plugins",
     "remote_plugin",
     "send_message_to_user_async",
+    "shell_tool",
     "skill_mcp_dependency_install",
+    "sleep_tool",
     "tool_suggest",
+    "unified_exec",
+    "view_image",
     "workspace_dependencies",
 ];
 
@@ -203,14 +190,6 @@ impl Drop for Running {
     }
 }
 
-struct Grant(Shared<HashSet<String>>, String);
-
-impl Drop for Grant {
-    fn drop(&mut self) {
-        self.0.lock().unwrap().remove(&self.1);
-    }
-}
-
 /// What one message of Codex stands for. Tools show up when they start, and what they said when they end.
 fn events(message: &Value) -> Vec<AgentEvent> {
     let params = &message["params"];
@@ -228,23 +207,6 @@ fn events(message: &Value) -> Vec<AgentEvent> {
     let failed = matches!(item["status"].as_str(), Some("failed" | "declined"));
     match item["type"].as_str().unwrap_or_default() {
         "agentMessage" if ended => item["text"].as_str().map(|text| AgentEvent::Text { text: text.into() }).into_iter().collect(),
-        "commandExecution" if ended => {
-            let mut text = item["aggregatedOutput"].as_str().unwrap_or_default().trim_end().to_owned();
-            if let Some(code) = item["exitCode"].as_i64().filter(|code| *code != 0) {
-                text.push_str(&format!("\n[exit code {code}]"));
-            }
-            vec![show::output(id, &text, failed)]
-        }
-        "commandExecution" => vec![tool("Bash", json!({"command": item["command"]}))],
-        "fileChange" if ended => {
-            let changes = item["changes"].as_array().map(Vec::as_slice).unwrap_or_default();
-            let paths: Vec<_> = changes.iter().filter_map(|change| change["path"].as_str()).collect();
-            let more: Vec<_> = changes.iter().filter_map(|change| change["diff"].as_str()).collect();
-            let (name, detail) = ("Edit".into(), show::short(&paths.join(", ")));
-            let mut all = vec![AgentEvent::Tool { id: id.into(), name, detail, more: show::kept(&more.join("\n")) }];
-            all.extend(failed.then(|| show::output(id, "the change did not work", true)));
-            all
-        }
         "webSearch" if ended => {
             // Nothing but the search itself says what it looked for; opening a result has an address.
             let action = &item["action"];
@@ -368,12 +330,8 @@ impl Codex {
         *self.server.lock().await = None;
     }
 
-    pub async fn new(settings: Settings) -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("ws://{}", listener.local_addr()?);
-        let tokens = Shared::<HashSet<String>>::default();
-        tokio::spawn(accept(listener, settings.clone(), tokens.clone()));
-        Ok(Self { settings, server: Default::default(), endpoint, tokens })
+    pub fn new(settings: Settings) -> Self {
+        Self { settings, server: Default::default() }
     }
 
     async fn server(&self) -> Result<Arc<Server>> {
@@ -385,8 +343,6 @@ impl Codex {
     }
 
     pub async fn turn(&self, turn: &Turn, offered: Option<(&str, &str)>, send: &Events) -> Result<()> {
-        self.tokens.lock().unwrap().insert(turn.token.clone());
-        let _grant = Grant(self.tokens.clone(), turn.token.clone());
         let mut server = self.server().await?;
         let setup = (turn.tools.clone(), turn.machine, turn.web);
         let outdated = turn
@@ -405,21 +361,15 @@ impl Codex {
             send.send(AgentEvent::Account { agent: turn.agent, account: Account::LoggedOut });
             bail!(crate::no_login(turn.agent));
         }
-        let mut places = json!([]);
+        let mut hint = crate::hint(turn, offered.is_some());
         if turn.machine {
-            // A chat keeps using the connection it knows under an id, so every turn needs a new one.
-            let environment = format!("vm-{}", &turn.token[..16]);
-            let add = json!({"environmentId": environment, "execServerUrl": self.endpoint, "authBearerToken": turn.token});
-            server.request("environment/add", add).await?;
-            places = json!([{"environmentId": environment, "cwd": REPO_DIR}]);
+            hint.insert_str(
+                0,
+                "Your own tool apply_patch does not work here; change files with Edit and Write. \
+                 If you do not see these tools, find them with tool_search.\n\n",
+            );
         }
-        // The VM is the sandbox, so Codex needs none of its own.
-        let sandbox = if turn.machine { "danger-full-access" } else { "read-only" };
-        let machine = format!("Your commands run on the project machine. {MACHINE}");
-        let mut hint = Vec::from_iter(turn.machine.then_some(machine.as_str()));
-        hint.extend((turn.web && offered.is_some()).then_some(web::HINT));
-        hint.extend(turn.rules.as_deref());
-        let mut start = json!({"approvalPolicy": "never", "sandbox": sandbox, "developerInstructions": hint.join("\n\n")});
+        let mut start = json!({"approvalPolicy": "never", "sandbox": "read-only", "developerInstructions": hint});
         if let Some((address, key)) = offered {
             // The hub asks the user itself.
             let hub = json!({"url": address, "http_headers": {"Authorization": format!("Bearer {key}")},
@@ -443,7 +393,7 @@ impl Codex {
                 id.clone()
             }
             None => {
-                start["environments"] = places.clone();
+                start["environments"] = json!([]);
                 let answer = server.request("thread/start", start).await?;
                 answer["thread"]["id"].as_str().context("Codex gave no chat id")?.to_owned()
             }
@@ -457,7 +407,7 @@ impl Codex {
         let mut parts = vec![json!({"type": "text", "text": turn.prompt})];
         let picture = |one: &Picture| json!({"type": "image", "url": format!("data:{};base64,{}", one.kind, one.data)});
         parts.extend(turn.pictures.iter().map(picture));
-        let mut input = json!({"threadId": thread, "environments": places, "input": parts});
+        let mut input = json!({"threadId": thread, "environments": [], "input": parts});
         if let Some(model) = &turn.model {
             input["model"] = json!(model);
         }
@@ -493,86 +443,4 @@ impl Codex {
         }
         bail!("Codex has stopped")
     }
-}
-
-async fn accept(listener: TcpListener, settings: Settings, tokens: Shared<HashSet<String>>) {
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
-        };
-        let (settings, tokens) = (settings.clone(), tokens.clone());
-        tokio::spawn(async move {
-            if let Err(error) = connect(stream, &settings, tokens).await {
-                tracing::warn!("Codex connection to the VM: {error:#}");
-            }
-        });
-    }
-}
-
-/// Connects one WebSocket of Codex to `codex-exec-server` in the VM: one message is one line.
-async fn connect(stream: TcpStream, settings: &Settings, tokens: Shared<HashSet<String>>) -> Result<()> {
-    let mut token = String::new();
-    #[allow(clippy::result_large_err, clippy::unnecessary_wraps)]
-    // The signature comes from tungstenite.
-    let check = |request: &Request, response: Response| {
-        let given = request.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-        token = given.unwrap_or_default().to_owned();
-        Ok::<_, ErrorResponse>(response)
-    };
-    let (mut sink, mut source) = accept_hdr_async(stream, check).await?.split();
-    if !tokens.lock().unwrap().contains(&token) {
-        // Codex repeats a refused connection for 50 s, but takes this answer as final.
-        while let Some(message) = source.next().await {
-            let Ok(request) = serde_json::from_slice::<Value>(&message?.into_data()) else {
-                continue;
-            };
-            if !request["id"].is_null() {
-                let error = json!({"code": -32000, "message": "this turn is over"});
-                sink.send(Message::text(json!({"id": request["id"], "error": error}).to_string())).await?;
-                break;
-            }
-        }
-        return Ok(());
-    }
-    let (mut tx, mut rx) =
-        exec::open(&settings.socket, &token, ExecSpec::new(["codex-exec-server", "--listen", "stdio"])).await?;
-    let forward = async {
-        while let Some(message) = source.next().await {
-            let mut line = match message? {
-                Message::Text(text) => text.as_bytes().to_vec(),
-                Message::Binary(data) => data.to_vec(),
-                Message::Close(_) => break,
-                _ => continue,
-            };
-            line.push(b'\n');
-            for chunk in line.chunks(maisbot_protocol::CHUNK) {
-                tx.send(&ExecInput::Data(ByteBuf::from(chunk))).await?;
-            }
-        }
-        anyhow::Ok(())
-    };
-    let back = async {
-        let mut buffer = Vec::new();
-        while let Some(output) = rx.next().await? {
-            match output {
-                ExecOutput::Stdout(data) => {
-                    // Only the new part can hold line ends.
-                    let mut from = buffer.len();
-                    buffer.extend_from_slice(&data);
-                    while let Some(end) = buffer[from..].iter().position(|b| *b == b'\n').map(|p| p + from) {
-                        let line: Vec<u8> = buffer.drain(..=end).collect();
-                        from = 0;
-                        sink.send(Message::text(String::from_utf8_lossy(&line[..end]).into_owned())).await?;
-                    }
-                }
-                ExecOutput::Stderr(data) => {
-                    tracing::debug!("exec-server: {}", String::from_utf8_lossy(&data))
-                }
-                ExecOutput::Exit(code) => bail!("exec-server ended with code {code}"),
-                ExecOutput::Failed(error) => bail!(error),
-            }
-        }
-        anyhow::Ok(())
-    };
-    tokio::select! { r = forward => r, r = back => r }
 }

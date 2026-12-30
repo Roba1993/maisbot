@@ -71,9 +71,10 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen o
 
 ### Anbindung der Agenten
 
-- **Codex:** ein dauerhafter `codex app-server` für alle Sessions. Der Hub meldet jede VM mit `environment/add` an, Chats laufen über `thread/start` und `thread/resume`. In der VM läuft `codex exec-server`. Der lokale Ausführungsort bleibt abgeschaltet.
-- **Claude Code:** ein Prozess je aktiver Session, eigene Werkzeuge aus. Ersatz sind die MCP-Werkzeuge der Brücke: Befehl ausführen, Lesen, Schreiben, Ändern, dazu neu Suchen und Hintergrundbefehle. Fortsetzen über `--resume`.
-- **Projektregeln:** Codex liest `AGENTS.md` aus der VM, soweit Meilenstein 6 das bestätigt. Bei Claude liest Maisbot `CLAUDE.md` aus der VM und gibt sie als Text mit. Hooks und MCP-Server aus dem Repo werden in Version 1 **nicht** ausgeführt, weil sie sonst neben deinen Logins laufen würden.
+- **Gleiche Werkzeuge für alle:** Der eigene Agent, Claude Code und Codex bekommen dieselben Werkzeuge aus einer Hand, siehe Abschnitt 26.
+- **Codex:** ein dauerhafter `codex app-server` für alle Sessions, eigene Werkzeuge aus. Chats laufen über `thread/start` und `thread/resume`.
+- **Claude Code:** ein Prozess je aktiver Session, eigene Werkzeuge aus. Fortsetzen über `--resume`.
+- **Projektregeln:** Maisbot liest `AGENTS.md` oder `CLAUDE.md` aus den Dateien des Projekts und gibt sie jeder KI als Text mit. Hooks und MCP-Server aus dem Repo werden in Version 1 **nicht** ausgeführt, weil sie sonst neben deinen Logins laufen würden.
 
 ## 4. Daten
 
@@ -440,5 +441,34 @@ und mit dem Passkey noch nicht ausprobiert.
 - Die Pakete stecken in der neuen Grund-VM (etwa 250 MB mehr). VMs, die es schon gab, haben `screen` nicht und sagen das auch.
 - **Große VMs** stellt man im Projekt ein: bis zu 6 Prozessoren, 8 GB Arbeitsspeicher, 30 GB Platz. Eine vorhandene VM wechselt
   mit der nächsten Aufgabe, wenn nichts in ihr läuft, und behält ihre Dateien. Der Platz wird dabei nie wieder kleiner.
-- Noch nicht dabei: dass der Nutzer den Bildschirm live sieht wie den Browser. Systempakete kann eine KI nicht nachinstallieren,
+- Der Nutzer sieht den Bildschirm live und bedient ihn mit, siehe Abschnitt 27. Noch nicht dabei: Systempakete kann eine KI nicht nachinstallieren,
   weil sie in der VM kein Administrator ist.
+
+## 26. Ein Satz Werkzeuge für alle KIs
+
+**Stand 2026-12-30:** umgesetzt. `maisbot-bridge check` besteht mit allen Modellen von Codex, mit Claude Code und dem eigenen Agenten.
+Mit einem echten Abo von Claude oder Codex ist es noch nicht ausprobiert.
+
+- Die Brücke bietet einen einzigen MCP-Server an. Darin stehen `Bash`, `Read`, `Write` und `Edit` für die VM, die Websuche und
+  alles, was der Hub aus MCP-Servern und Plugins freigibt. Der eigene Agent ruft dasselbe ohne Umweg auf.
+- Damit gibt es auch nur einen Ort für Erlaubnisse: den Hub. Er fragt den Nutzer, egal welche KI etwas will.
+- Alle KIs lesen denselben Hinweis zur VM. Verlauf, Änderungen und Ausgaben sehen bei allen gleich aus.
+- Shell und Bildanzeige von Codex sind abgeschaltet. Nur `apply_patch` kommt mit dem Modell und lässt sich nicht abschalten; ohne
+  eigenen Arbeitsort lehnt Codex jeden Aufruf ab. Die Prüfung stellt sicher, dass dabei keine Datei entsteht.
+- `codex-exec-server` in der VM entfällt.
+- Bei Anbietern bleiben ihre Websuche und ihre eigene Grundanweisung. Beides läuft nicht in Maisbot.
+
+## 27. Ansichten bei Bedarf
+
+**Stand 2026-12-30:** umgesetzt.
+
+- Fest sind nur Chat, Änderungen und Dateien. Browser, Bildschirm und Dienste erscheinen, sobald dort etwas läuft. Alles andere
+  holt das Plus hinter den Tabs, auch Konsole und Leistung.
+- Das × nimmt nur den Tab weg, das Programm läuft weiter. Startet es neu, kommt der Tab wieder. Die Auswahl gilt, bis die
+  Oberfläche neu geladen wird.
+- **Bildschirm live:** `screen pipe` in der VM liest den Speicher von Xvfb und schickt nur bei Änderungen ein Bild, höchstens so
+  schnell, wie das Gerät des Nutzers mitkommt. Maus, Tastatur und Kürzel wie Strg+S gehen zurück. Der Nutzer kann dort auch selbst
+  ein Programm starten und beenden.
+- **Mehrere Browser:** bis zu drei je VM, jeder mit eigenen Logins, zum Beispiel für zwei Nutzer eines Chats. Die KI erreicht sie
+  mit `browser 2 …`.
+- Was in der VM zu sehen ist, fragt die Oberfläche nur, während die KI arbeitet oder der Nutzer selbst in der VM ist.

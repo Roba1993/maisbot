@@ -879,7 +879,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 22;
+pub const API_VERSION: u32 = 23;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -919,9 +919,10 @@ pub enum Call {
     Files {
         session: String,
     },
-    /// Shows the browser of the session's VM; see `FRAME`. Replaces the one shown before.
+    /// Shows a browser or the screen of the session's VM; see `FRAME`. Replaces the one shown before.
     OpenBrowser {
         session: String,
+        live: Live,
         width: u32,
         height: u32,
     },
@@ -1052,8 +1053,8 @@ pub enum Call {
     Undo {
         session: String,
     },
-    /// Which ports of the VM have a web server right now. Does not start the VM.
-    Ports {
+    /// What there is to see in the VM right now. Does not start it.
+    InVm {
         session: String,
     },
     /// Adds a task at the end of the list, or changes one that has not run yet.
@@ -1263,15 +1264,42 @@ pub const FRAME: u8 = 0;
 /// First byte of a binary message: the rest is output of the console.
 pub const CONSOLE: u8 = 1;
 
+/// What an interface can show live from a VM.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Live {
+    /// The browsers have numbers from 1 to `BROWSERS`, and logins of their own.
+    Browser(u8),
+    /// The screen for programs with windows.
+    #[default]
+    Screen,
+}
+
+pub const BROWSERS: u8 = 3;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InVm {
+    /// With a web server.
+    pub ports: Vec<u16>,
+    /// The browsers that are open.
+    pub browsers: Vec<u8>,
+    /// Whether a program is on the screen.
+    pub screen: bool,
+    /// Whether the session has services, also stopped ones.
+    pub services: bool,
+}
+
 /// Positions are in pixels of the page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BrowserInput {
+    /// An address, or for the screen a command.
     Open {
         url: String,
     },
     Back,
     Forward,
     Reload,
+    /// Ends the program on the screen.
+    Stop,
     Move {
         x: i32,
         y: i32,
@@ -1282,6 +1310,7 @@ pub enum BrowserInput {
         y: i32,
         down: bool,
         clicks: u32,
+        right: bool,
     },
     Wheel {
         x: i32,
@@ -1289,7 +1318,7 @@ pub enum BrowserInput {
         dx: i32,
         dy: i32,
     },
-    /// A key by its browser name, for example `Enter`, with the bits Alt 1, Ctrl 2, Meta 4, Shift 8.
+    /// A key by its browser name, for example `Enter`, or for the screen a letter or digit, with the bits Alt 1, Ctrl 2, Meta 4, Shift 8.
     Key {
         key: String,
         code: u32,
@@ -1317,7 +1346,7 @@ pub enum Reply {
     Started(TurnStarted),
     Diff(String),
     Files(Vec<String>),
-    Ports(Vec<u16>),
+    InVm(InVm),
     Found(Vec<Hit>),
     Services(Services),
     ServiceLog(String),
@@ -1415,7 +1444,7 @@ pub enum ServerMessage {
     FilesChanged {
         session: String,
     },
-    /// The browser shows another address.
+    /// The browser shows another address, or the screen another command; nothing if it shows no program.
     Page {
         url: String,
     },

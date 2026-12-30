@@ -9,7 +9,8 @@ use crossterm::terminal;
 use futures_util::{SinkExt, StreamExt};
 use maisbot_pair::socket_url;
 use maisbot_protocol::{
-    API_VERSION, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, Login, Reply, ServerMessage, special_key,
+    API_VERSION, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, Live as What, Login, Reply, ServerMessage,
+    special_key,
 };
 use tokio::{
     net::TcpStream,
@@ -192,8 +193,7 @@ pub struct Steps {
     picture: Option<String>,
 }
 
-const STEPS: &str =
-    "open <address>, back, forward, reload, click <x> <y>, type <text>, key <name>, scroll <pixels>, picture <file>";
+const STEPS: &str = "open <address or command>, back, forward, reload, stop, click <x> <y>, type <text>, key <name>, scroll <pixels>, picture <file>";
 
 /// Reads steps such as `open example.com click 10 20 picture page.jpg`.
 pub fn steps(words: &[String]) -> Result<Steps> {
@@ -207,9 +207,10 @@ pub fn steps(words: &[String]) -> Result<Steps> {
             "back" => BrowserInput::Back,
             "forward" => BrowserInput::Forward,
             "reload" => BrowserInput::Reload,
+            "stop" => BrowserInput::Stop,
             "click" => {
                 let (x, y) = (number(value()?)?, number(value()?)?);
-                let button = |down| BrowserInput::Button { x, y, down, clicks: 1 };
+                let button = |down| BrowserInput::Button { x, y, down, clicks: 1, right: false };
                 steps.inputs.push(vec![BrowserInput::Move { x, y, pressed: false }, button(true), button(false)]);
                 continue;
             }
@@ -235,13 +236,13 @@ pub fn steps(words: &[String]) -> Result<Steps> {
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
 
-/// Uses the browser of the VM and tells which page it shows in the end.
-pub fn browser(hub: &Hub, session: String, steps: Steps) -> Result<()> {
+/// Uses the browser or the screen of the VM and tells which page or program it shows in the end.
+pub fn view(hub: &Hub, session: String, what: What, steps: Steps) -> Result<()> {
     let (mut address, mut picture) = (String::new(), Vec::new());
     let Steps { inputs, picture: file } = steps;
     run(async {
         let mut live = Live::open(hub).await?;
-        live.send(Call::OpenBrowser { session, width: WIDTH, height: HEIGHT }).await?;
+        live.send(Call::OpenBrowser { session, live: what, width: WIDTH, height: HEIGHT }).await?;
         // The first picture shows that the browser is there. Each step then gets the time that its page needs.
         let mut steps = inputs.into_iter();
         let mut limit = Instant::now() + START;
@@ -259,7 +260,10 @@ pub fn browser(hub: &Hub, session: String, steps: Steps) -> Result<()> {
                     Event::Message(ServerMessage::BrowserClosed { reason }) => bail!(reason),
                     _ => {}
                 },
-                Err(_) if picture.is_empty() => bail!("the browser does not answer"),
+                // Without a program the screen is empty, but it takes a command.
+                Err(_) if picture.is_empty() && (what != What::Screen || steps.len() == 0) => {
+                    bail!(if what == What::Screen { "nothing is on the screen" } else { "the browser does not answer" })
+                }
                 Err(_) => match steps.next() {
                     Some(step) => {
                         for input in step {

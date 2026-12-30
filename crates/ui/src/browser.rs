@@ -1,15 +1,15 @@
-//! The browser of the session's VM: pictures of the page in, clicks and keys out.
+//! The browsers and the screen of the session's VM: pictures in, clicks and keys out.
 use std::sync::Arc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use maisbot_api::{BrowserInput, special_key};
+use maisbot_api::{BrowserInput, Live, special_key};
 use zune_jpeg::{
     JpegDecoder,
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
@@ -23,12 +23,16 @@ use crate::{
 };
 
 pub struct Browser {
+    /// What is shown, or was shown last.
+    pub live: Live,
     /// Whether the hub sends pictures.
     pub open: bool,
     pub closed: Option<SharedString>,
     address: Entity<InputState>,
-    /// The ports of the VM with a web server, once they are known.
-    pub ports: Option<Vec<u16>>,
+    /// The command for the screen.
+    command: Entity<InputState>,
+    /// Whether the screen has no program.
+    idle: bool,
     /// Whether the small window of the preview is open.
     pub asks: bool,
     typing: Entity<Typing>,
@@ -37,6 +41,15 @@ pub struct Browser {
     bounds: Bounds<Pixels>,
     told: (u32, u32),
     moved: Point<i32>,
+}
+
+/// The largest place in the middle of the view that keeps the shape of the picture, and how much smaller it is there.
+fn fit(view: Bounds<Pixels>, picture: Size<f32>) -> (Bounds<Pixels>, f32) {
+    let (width, height) = (f32::from(view.size.width), f32::from(view.size.height));
+    let scale = (width / picture.width).min(height / picture.height).clamp(0.01, 1.);
+    let shown = size(px(picture.width * scale), px(picture.height * scale));
+    let left = (view.size.width - shown.width) / 2.;
+    (Bounds::new(view.origin + point(left, px(0.)), shown), scale)
 }
 
 /// Decodes to the byte order that GPUI draws.
@@ -49,11 +62,15 @@ fn decode(jpeg: &[u8]) -> Option<(RenderImage, Size<f32>)> {
     Some((RenderImage::new(vec![image::Frame::new(buffer)]), size(width as f32, height as f32)))
 }
 
-/// Nothing for keys that type text; that arrives through `Typing`.
-pub fn key_input(event: &Keystroke) -> Option<BrowserInput> {
+/// Nothing for keys that type text; that arrives through `Typing`. Programs on the screen also get keys such as Ctrl+S.
+pub fn key_input(event: &Keystroke, live: Live) -> Option<BrowserInput> {
     let held = event.modifiers;
     let modifiers =
         u32::from(held.alt) | u32::from(held.control) << 1 | u32::from(held.platform) << 2 | u32::from(held.shift) << 3;
+    let is_plain = event.key.len() == 1 && event.key.chars().all(|c| c.is_ascii_alphanumeric());
+    if live == Live::Screen && (held.control || held.platform) && is_plain {
+        return Some(BrowserInput::Key { key: event.key.clone(), code: 0, modifiers });
+    }
     let (key, code) = special_key(&event.key)?;
     Some(BrowserInput::Key { key: key.into(), code, modifiers })
 }
@@ -82,6 +99,15 @@ impl Browser {
             }
         })
         .detach();
+        let command = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(&command, window, |this, input, event: &InputEvent, window, cx| {
+            let command = input.read(cx).value().trim().to_owned();
+            if matches!(event, InputEvent::PressEnter { .. }) && !command.is_empty() {
+                this.browse(BrowserInput::Open { url: command });
+                this.browser.focus(window, cx);
+            }
+        })
+        .detach();
         let typing = cx.new(Typing::new);
         cx.subscribe(&typing, |this, _, typed: &Typed, _| match typed {
             Typed::Text(text) if text == "\n" => this.press("enter"),
@@ -90,11 +116,13 @@ impl Browser {
         })
         .detach();
         Self {
+            live: Live::default(),
             open: false,
             closed: None,
-            ports: None,
             asks: false,
             address,
+            command,
+            idle: false,
             typing,
             picture: None,
             bounds: Bounds::default(),
@@ -119,7 +147,7 @@ impl Browser {
         self.open = false;
         self.closed = None;
         self.told = (0, 0);
-        (self.ports, self.asks) = (None, false);
+        (self.asks, self.idle) = (false, false);
     }
 
     pub fn show(&mut self, jpeg: &[u8], window: &mut Window) {
@@ -130,31 +158,53 @@ impl Browser {
         }
     }
 
+    /// The page that is open, or the command that runs on the screen.
     pub fn set_address(&mut self, url: String, window: &mut Window, cx: &mut Context<Maisbot>) {
-        self.address.update(cx, |state, cx| state.set_value(url, window, cx));
+        if self.live != Live::Screen {
+            return self.address.update(cx, |state, cx| state.set_value(url, window, cx));
+        }
+        self.idle = url.is_empty();
+        if self.idle {
+            // What was typed there or ran before stays, to start it again.
+            if let Some((old, _)) = self.picture.take() {
+                window.drop_image(old).ok();
+            }
+        } else {
+            self.command.update(cx, |state, cx| state.set_value(url, window, cx));
+        }
+    }
+
+    /// Where the picture is drawn. A page has the size of the view, the screen one of its own, so it is made to fit.
+    fn shown(&self) -> (Bounds<Pixels>, f32) {
+        let Some((_, picture)) = self.picture.as_ref().filter(|_| self.live == Live::Screen) else { return (self.bounds, 1.) };
+        fit(self.bounds, *picture)
     }
 
     /// The point of the page under a point of the window.
     fn place(&self, at: Point<Pixels>) -> Point<i32> {
-        let at = at - self.bounds.origin;
-        point(f32::from(at.x) as i32, f32::from(at.y) as i32)
+        let (shown, scale) = self.shown();
+        let at = at - shown.origin;
+        point((f32::from(at.x) / scale) as i32, (f32::from(at.y) / scale) as i32)
     }
 
-    pub fn render(&self, language: Language, cx: &mut Context<Maisbot>) -> AnyElement {
+    pub fn render(&self, ports: &[u16], language: Language, cx: &mut Context<Maisbot>) -> AnyElement {
         let button = |id: &'static str, label: &'static str, input: BrowserInput, cx: &mut Context<Maisbot>| {
             Button::new(id).small().ghost().label(label).on_click(cx.listener(move |this, _, _, _| this.browse(input.clone())))
         };
-        let bar = h_flex()
-            .w_full()
-            .p_2()
-            .gap_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(button("browser-back", "‹", BrowserInput::Back, cx))
-            .child(button("browser-forward", "›", BrowserInput::Forward, cx))
-            .child(button("browser-reload", "↻", BrowserInput::Reload, cx))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.address).small().aria_label(language.get("address"))))
-            .child(self.preview_button(language, cx));
+        let bar = h_flex().w_full().p_2().gap_1().border_b_1().border_color(cx.theme().border);
+        let is_screen = self.live == Live::Screen;
+        let bar = if is_screen {
+            let label = language.get("run_on_screen");
+            let end = Button::new("screen-stop").small().label(language.get("end_program")).disabled(self.picture.is_none());
+            bar.child(div().flex_1().min_w_0().child(Input::new(&self.command).small().aria_label(label)))
+                .child(end.on_click(cx.listener(|this, _, _, _| this.browse(BrowserInput::Stop))))
+        } else {
+            bar.child(button("browser-back", "‹", BrowserInput::Back, cx))
+                .child(button("browser-forward", "›", BrowserInput::Forward, cx))
+                .child(button("browser-reload", "↻", BrowserInput::Reload, cx))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.address).small().aria_label(language.get("address"))))
+                .child(self.preview_button(ports, language, cx))
+        };
         let maisbot = cx.entity().downgrade();
         let picture = self.picture.clone();
         let typing = self.typing.clone();
@@ -165,22 +215,34 @@ impl Browser {
             move |bounds, (), window, cx| {
                 Typing::listen(&typing, bounds, window, cx);
                 if let Some((picture, size)) = picture {
-                    let shown = Bounds::new(bounds.origin, gpui_kit::size(px(size.width), px(size.height)));
+                    let page = Bounds::new(bounds.origin, gpui_kit::size(px(size.width), px(size.height)));
+                    let shown = if is_screen { fit(bounds, size).0 } else { page };
                     window.paint_image(bounds, shown, Corners::default(), picture, 0, false).ok();
                 }
             },
         );
-        let press = |down: bool| {
+        let press = |down: bool, right: bool| {
             move |this: &mut Maisbot, at: Point<Pixels>, clicks: usize| {
                 let Point { x, y } = this.browser.place(at);
-                this.browse(BrowserInput::Button { x, y, down, clicks: clicks as u32 });
+                this.browse(BrowserInput::Button { x, y, down, clicks: clicks as u32, right });
             }
         };
-        let (down, up) = (press(true), press(false));
         let hint = match (&self.closed, &self.picture) {
             (Some(reason), _) => Some(reason.clone()),
+            _ if self.idle => Some(language.get("screen_empty")),
             (None, None) => Some(language.get("connecting")),
             _ => None,
+        };
+        let listen = |view: Stateful<Div>, button: MouseButton| {
+            let (down, up) = (press(true, button == MouseButton::Right), press(false, button == MouseButton::Right));
+            view.on_mouse_down(
+                button,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.browser.focus(window, cx);
+                    down(this, event.position, event.click_count);
+                }),
+            )
+            .on_mouse_up(button, cx.listener(move |this, event: &MouseUpEvent, _, _| up(this, event.position, event.click_count)))
         };
         let view = div()
             .id("browser-page")
@@ -192,17 +254,6 @@ impl Browser {
             .overflow_hidden()
             .track_focus(&self.typing.read(cx).focus)
             .child(page.size_full())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.browser.focus(window, cx);
-                    down(this, event.position, event.click_count);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseUpEvent, _, _| up(this, event.position, event.click_count)),
-            )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
                 let at = this.browser.place(event.position);
                 if at != this.browser.moved {
@@ -222,7 +273,7 @@ impl Browser {
                 let input = if Typing::paste_key(&event.keystroke) {
                     cx.read_from_clipboard().and_then(|item| item.text()).map(|text| BrowserInput::Text { text })
                 } else {
-                    key_input(&event.keystroke)
+                    key_input(&event.keystroke, this.browser.live)
                 };
                 if let Some(input) = input {
                     this.browse(input);
@@ -230,13 +281,14 @@ impl Browser {
                 }
             }))
             .children(hint.map(|hint| div().absolute().top_4().left_4().text_color(cx.theme().muted_foreground).child(hint)));
-        let asks = self.asks.then(|| self.render_ask(language, cx));
+        let view = listen(listen(view, MouseButton::Left), MouseButton::Right);
+        let asks = self.asks.then(|| self.render_ask(ports, language, cx));
         v_flex().relative().size_full().min_w_0().child(bar).child(view).children(asks).into_any_element()
     }
 
     /// Filled while a web server runs in the VM.
-    fn preview_button(&self, language: Language, cx: &mut Context<Maisbot>) -> Button {
-        let on = self.ports.as_ref().is_some_and(|ports| !ports.is_empty());
+    fn preview_button(&self, ports: &[u16], language: Language, cx: &mut Context<Maisbot>) -> Button {
+        let on = !ports.is_empty();
         let hint = language.get(if on { "preview_on" } else { "preview_off" });
         let button = Button::new("preview").small().label(language.get("open_outside")).tooltip(hint);
         let button = if on { button.primary() } else { button };
@@ -244,8 +296,8 @@ impl Browser {
     }
 
     /// The small window for several servers or none.
-    fn render_ask(&self, language: Language, cx: &mut Context<Maisbot>) -> Div {
-        let ports = self.ports.iter().flatten().map(|port| {
+    fn render_ask(&self, ports: &[u16], language: Language, cx: &mut Context<Maisbot>) -> Div {
+        let ports = ports.iter().map(|port| {
             let port = *port;
             let button = Button::new(("port", port as usize)).small().label(format!("Port {port}"));
             button.on_click(cx.listener(move |this, _, _, cx| this.open_preview(port, cx)))
@@ -279,10 +331,24 @@ impl Browser {
     pub fn resized(&mut self, bounds: Bounds<Pixels>) -> Option<BrowserInput> {
         self.bounds = bounds;
         let (width, height) = self.size();
-        if !self.open || self.told == (width, height) {
+        if !self.open || self.told == (width, height) || self.live == Live::Screen {
             return None;
         }
         self.told = (width, height);
         Some(BrowserInput::Size { width, height })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn the_screen_fits_into_the_view() {
+        let view = |width, height| Bounds::new(point(px(10.), px(20.)), size(px(width), px(height)));
+        let (shown, scale) = super::fit(view(800., 500.), size(1000., 1000.));
+        assert_eq!((shown.origin, shown.size, scale), (point(px(160.), px(20.)), size(px(500.), px(500.)), 0.5));
+        // It never gets larger than it is.
+        assert_eq!(super::fit(view(3000., 2000.), size(1000., 1000.)).1, 1.);
     }
 }

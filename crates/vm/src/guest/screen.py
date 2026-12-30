@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A screen for one program with windows, which the agent sees in pictures. Needs only the standard library."""
-import glob, os, shlex, shutil, signal, subprocess, sys, time
+import base64, glob, json, mmap, os, queue, re, shlex, shutil, signal, struct, subprocess, sys, threading, time, zlib
 
 FOLDER = os.path.expanduser("~/.screen")
 DISPLAY = ":9"
@@ -18,7 +18,8 @@ screen log                the last output of the program
 screen stop               end the program and the screen
 
 After run, click, drag, scroll, type and key the screen is in /tmp/screen.png. Read that file to see it and find places.
-For web pages use the command browser instead. Window titles are left out and the program fills the screen."""
+For web pages use the command browser instead. Window titles are left out and the program fills the screen.
+The user sees the screen live and can use it too."""
 
 # Small models guess what is on the screen unless they are told how to look.
 PICTURE = "/tmp/screen.png"
@@ -103,6 +104,17 @@ def tool(*words):
     return result.stdout if result.returncode == 0 else ""
 
 
+def typing(text, delay):
+    """What xdotool has to do to type a text. It loses the size of capital letters that the keyboard lacks, such as Ä."""
+    all = []
+    for part in re.split(r"([^\x00-\x7f])", text):
+        if len(part) == 1 and part > "\x7f" and part.isupper() and len(part.lower()) == 1:
+            all.append(["key", "--", f"shift+U{ord(part.lower()):04X}"])
+        elif part:
+            all.append(["type", "--delay", delay, "--", part])
+    return all
+
+
 def start():
     if not all(map(shutil.which, ("Xvfb", "openbox", "xdotool", "xprop", "import"))):
         sys.exit("this machine is older than the screen; only the machines of new sessions have one")
@@ -111,7 +123,7 @@ def start():
     end("screen")
     width, height = (read("size") or SIZE).split()
     write("windows.xml", WINDOWS)
-    screen = ["Xvfb", DISPLAY, "-screen", "0", f"{width}x{height}x24", "-nolisten", "tcp", "-dpi", "96"]
+    screen = ["Xvfb", DISPLAY, "-screen", "0", f"{width}x{height}x24", "-nolisten", "tcp", "-dpi", "96", "-fbdir", FOLDER]
     spawn("screen", screen, "screen.log")
     for _ in range(100):
         time.sleep(0.05)
@@ -146,6 +158,7 @@ def run(words):
     start()
     # One text with spaces is meant for the shell.
     command = ["sh", "-c", words[0]] if len(words) == 1 else words
+    write("command", words[0] if len(words) == 1 else shlex.join(words))
     try:
         process = spawn("program", command, "log")
     except OSError as error:
@@ -197,13 +210,140 @@ def act(args):
                 tool("click", "--repeat", count, "--delay", 30, 5 if int(steps) > 0 else 4)
             time.sleep(0.4)
         case ["type", *words] if words:
-            tool("type", "--delay", 15, "--", " ".join(words))
+            for one in typing(" ".join(words), 15):
+                tool(*one)
             time.sleep(0.3)
         case ["key", *keys] if keys:
             tool("key", "--delay", 40, "--", *keys)
             time.sleep(0.4)
         case _:
             sys.exit(WRONG)
+
+
+class Pictures:
+    """What is on the screen, straight from the memory of the X server."""
+
+    def __init__(self):
+        with open(path("Xvfb_screen0"), "rb") as file:
+            self.memory = mmap.mmap(file.fileno(), 0, prot=mmap.PROT_READ)
+        head = struct.unpack(">20I", self.memory[:80])
+        self.width, self.height, self.line = head[4], head[5], head[12]
+        self.start = head[0] + head[19] * 12
+        self.last = None
+
+    def next(self):
+        """The screen as JPEG, or nothing if it still looks the same."""
+        data = self.memory[self.start : self.start + self.line * self.height]
+        sign = zlib.crc32(data)
+        if sign == self.last:
+            return None
+        self.last = sign
+        size = f"{self.line // 4}x{self.height}"
+        command = ["convert", "-size", size, "-depth", "8", "BGRA:-", "-alpha", "off", "-quality", "80", "jpeg:-"]
+        return subprocess.run(command, input=data, capture_output=True).stdout
+
+
+KEYS = {"Enter": "Return", "Backspace": "BackSpace", "ArrowLeft": "Left", "ArrowUp": "Up", "ArrowRight": "Right",
+        "ArrowDown": "Down", "PageUp": "Prior", "PageDown": "Next"}
+# Of the wheel, in the pixels that a browser counts.
+STEP = 50
+
+
+def words_for(event, wheel):
+    """What xdotool has to do for an input of the user."""
+    kind, *values = event
+    match kind:
+        case "move":
+            return ["mousemove", *values]
+        case "button":
+            x, y, down, right = values
+            return ["mousemove", x, y, "mousedown" if down else "mouseup", 3 if right else 1]
+        case "wheel":
+            x, y, *way = values
+            words = ["mousemove", x, y]
+            for axis, buttons in ((0, (6, 7)), (1, (4, 5))):
+                wheel[axis] += way[axis]
+                steps = int(wheel[axis] / STEP)
+                wheel[axis] -= steps * STEP
+                if steps:
+                    words += ["click", "--repeat", min(abs(steps), 20), "--delay", 5, buttons[steps > 0]]
+            return words
+        case "key":
+            key, held = values
+            # The key with the apple stands for Ctrl, because people are used to it.
+            names = [name for bit, name in ((2 | 4, "ctrl"), (1, "alt"), (8, "shift")) if held & bit]
+            return ["key", "--", "+".join([*names, KEYS.get(key, key)])]
+
+
+def work(events, say):
+    """Carries out what the user does, one after the other."""
+    wheel, waiting = [0, 0], None
+    while True:
+        event = waiting or events.get()
+        waiting = None
+        # Only the last place counts if the mouse was faster.
+        while event[0] == "move" and waiting is None:
+            try:
+                newer = events.get_nowait()
+            except queue.Empty:
+                break
+            if newer[0] == "move":
+                event = newer
+            else:
+                waiting = newer
+        if event[0] == "run":
+            result = subprocess.run([sys.argv[0], "run", event[1]], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            if result.returncode:
+                say(problem=result.stderr[-3000:].strip())
+        elif event[0] == "stop":
+            main(["stop"])
+        elif event[0] == "text":
+            for one in typing(event[1], 5):
+                tool(*one)
+        elif alive("screen"):
+            tool(*words_for(event, wheel))
+
+
+def pipe():
+    """Shows the screen to a person: one JSON message per line, a picture only after the one before was wanted."""
+    lock, wanted, events = threading.Lock(), threading.Semaphore(0), queue.Queue()
+
+    def say(**message):
+        with lock:
+            sys.stdout.write(json.dumps(message) + "\n")
+            sys.stdout.flush()
+
+    def listen():
+        for line in sys.stdin:
+            message = json.loads(line)
+            if message == ["next"]:
+                wanted.release()
+            else:
+                events.put(message)
+        os._exit(0)
+
+    threading.Thread(target=listen, daemon=True).start()
+    threading.Thread(target=work, args=(events, say), daemon=True).start()
+    group, known, pictures = None, None, None
+    while True:
+        now = alive("screen")
+        if now != group or now and pictures is None:
+            group, pictures = now, None
+            try:
+                pictures = Pictures() if now else None
+            except (OSError, ValueError, struct.error):
+                pass  # It is just starting.
+        command = read("command") if pictures else ""
+        if command != known:
+            known = command
+            say(command=command)
+        if not pictures:
+            time.sleep(0.3)
+            continue
+        if picture := pictures.next():
+            say(picture=base64.b64encode(picture).decode())
+            wanted.acquire()
+        time.sleep(0.06)
 
 
 def main(args):
@@ -217,6 +357,8 @@ def main(args):
     match args:
         case ["run", *words] if words:
             run(words)
+        case ["pipe"]:
+            pipe()
         case ["stop"]:
             for name in ("program", "windows", "screen"):
                 end(name)

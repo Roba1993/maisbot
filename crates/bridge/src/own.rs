@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use maisbot_protocol::{AgentEvent, ModelServer, REPO_DIR, Turn, Usage};
+use maisbot_protocol::{AgentEvent, ModelServer, Turn, Usage};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -16,8 +16,6 @@ use crate::{
     Events, Settings,
     offers::{Access, Offers},
     show,
-    tools::{self, Vm},
-    web,
 };
 
 const PROMPT: &str = "You are an agent of Maisbot and work on the user's task until it is done. Use your tools instead of \
@@ -29,16 +27,6 @@ const PROMPT: &str = "You are an agent of Maisbot and work on the user's task un
 const CONTEXT: usize = 32_768;
 /// Characters per token, rather too few, so that the estimate is rather too high.
 const CHARS: usize = 3;
-/// Programs of Maisbot in every VM.
-const COMMANDS: [&str; 3] = ["browser", "maisbot", "screen"];
-
-/// The command that a model meant when it called one of these programs like a tool.
-fn as_command(name: &str, input: &Value) -> String {
-    let words =
-        input["command"].as_str().or_else(|| input.as_object()?.values().find_map(Value::as_str)).unwrap_or("help").trim();
-    if words.split_whitespace().next() == Some(name) { words.into() } else { format!("{name} {words}") }
-}
-
 /// A picture in tokens, about.
 const PICTURE: usize = 1_500;
 /// A computer at home may first load the model and read a long chat before it says anything.
@@ -53,7 +41,6 @@ const SHORTENED: usize = 300;
 
 pub struct Own {
     http: reqwest::Client,
-    settings: Settings,
     folder: PathBuf,
     /// Address and name of models that refused pictures.
     blind: Mutex<HashSet<(String, String)>>,
@@ -325,7 +312,7 @@ impl Own {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()?;
-        Ok(Self { http, settings: settings.clone(), folder, blind: Default::default() })
+        Ok(Self { http, folder, blind: Default::default() })
     }
 
     async fn ask(&self, talk: &Talk<'_>, chat: &[Value], tools: bool, mut show: impl FnMut(String)) -> Result<Answer, Refused> {
@@ -454,28 +441,13 @@ impl Own {
     }
 
     /// Runs one tool. Returns text for the model, and pictures.
-    async fn run(
-        &self,
-        vm: Option<&Vm>,
-        offers: &Offers,
-        access: Option<&Access>,
-        call: &Call,
-        send: &Events,
-    ) -> (String, Vec<Value>) {
+    async fn run(&self, offers: &Offers, access: Option<&Access>, call: &Call, send: &Events) -> (String, Vec<Value>) {
         let input = if call.arguments.trim().is_empty() { Ok(json!({})) } else { serde_json::from_str::<Value>(&call.arguments) };
         send.send(show::tool(&call.id, &call.name, input.as_ref().unwrap_or(&json!({"command": call.arguments}))));
         let work = async {
             let input = input.map_err(|error| anyhow!("the arguments are no valid JSON: {error}"))?;
-            match (vm, access) {
-                (Some(vm), _) if tools::is_known(&call.name) => Ok((tools::call(vm, &call.name, &input).await?, false)),
-                // Small models take these for tools of their own, so they just work that way too.
-                (Some(vm), _) if COMMANDS.contains(&call.name.as_str()) => {
-                    let command = json!({"command": as_command(&call.name, &input)});
-                    Ok((tools::call(vm, "Bash", &command).await?, false))
-                }
-                (_, Some(access)) => offers.call(&access.key, &call.name, &input).await,
-                _ => bail!("there is no tool {}", call.name),
-            }
+            let access = access.with_context(|| format!("there is no tool {}", call.name))?;
+            offers.call(&access.key, &call.name, &input).await
         };
         let (content, failed) = match work.await {
             Ok(done) => done,
@@ -494,24 +466,16 @@ impl Own {
     pub async fn turn(&self, turn: &Turn, offers: &Offers, access: Option<&Access>, send: &Events) -> Result<()> {
         let server = turn.server.as_ref().context("this turn has no model server")?;
         let model = turn.model.as_deref().context("choose a model for this AI")?;
-        let vm = turn.machine.then(|| Vm { socket: self.settings.socket.clone(), token: turn.token.clone() });
-        let mut tools = if turn.machine { tools::tools() } else { Vec::new() };
-        if let Some(access) = access {
-            tools.extend(offers.list(&access.key).await?);
-        }
+        let tools = if let Some(access) = access { offers.list(&access.key).await? } else { Vec::new() };
         let function = |tool: Value| {
             let function = json!({"name": tool["name"], "description": tool["description"], "parameters": tool["inputSchema"]});
             json!({"type": "function", "function": function})
         };
-        let machine = format!("The project is in {REPO_DIR} on a machine of its own, where your tools work. {}", crate::MACHINE);
-        let mut system = vec![PROMPT.to_owned()];
-        system.extend(turn.machine.then_some(machine));
-        system.extend((turn.web && access.is_some()).then(|| web::HINT.into()));
-        system.extend(turn.rules.clone());
+        let system = [PROMPT.into(), crate::hint(turn, access.is_some())].join("\n\n");
         let talk = Talk {
             server,
             model,
-            system: system.join("\n\n"),
+            system: system.trim_end().into(),
             tools: tools.into_iter().map(function).collect(),
             context: server.context.map_or(CONTEXT, |context| context as usize),
         };
@@ -600,7 +564,7 @@ impl Own {
             }
             let (mut seen, before) = (Vec::new(), chat.len());
             for call in &answer.calls {
-                let (mut text, pictures) = self.run(vm.as_ref(), offers, access, call, send).await;
+                let (mut text, pictures) = self.run(offers, access, call, send).await;
                 if repeats >= 2 {
                     text.push_str("\n\n[You did exactly this several times. The result will not change; do something else.]");
                 }
@@ -636,15 +600,6 @@ mod tests {
 
     fn part(delta: Value) -> Value {
         json!({"choices": [{"delta": delta}]})
-    }
-
-    #[test]
-    fn programs_called_like_tools_become_commands() {
-        let command = |input| as_command("screen", &input);
-        assert_eq!(command(json!({"command": "click 1 2"})), "screen click 1 2");
-        assert_eq!(command(json!({"command": "screen stop"})), "screen stop");
-        assert_eq!(command(json!({"action": "windows"})), "screen windows");
-        assert_eq!(command(json!({})), "screen help");
     }
 
     #[test]

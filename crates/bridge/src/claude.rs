@@ -1,8 +1,8 @@
-//! Runs a turn with Claude Code. Its own tools are off; it only gets the VM tools.
+//! Runs a turn with Claude Code. Its own tools are off; it only gets those of Maisbot.
 use std::{process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use maisbot_protocol::{Account, Agent, AgentEvent, Limit, Model, REPO_DIR, Turn, Usage};
+use maisbot_protocol::{Account, Agent, AgentEvent, Limit, Model, Turn, Usage};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -10,7 +10,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{Events, MACHINE, Settings, TOOL_TIMEOUT, show, web};
+use crate::{Events, Settings, TOOL_TIMEOUT, show};
 
 /// How long the program may take to start and answer.
 const START: Duration = Duration::from_secs(30);
@@ -25,7 +25,7 @@ const SEARCH: &str = "WebSearch";
 
 /// Whether a tool comes from the bridge or works at the provider. Everything else would work on the server.
 pub fn is_ours(tool: &str, web: bool) -> bool {
-    tool.starts_with("mcp__vm__") || tool.starts_with("mcp__hub__") || (web && tool == SEARCH)
+    tool.starts_with("mcp__hub__") || (web && tool == SEARCH)
 }
 
 /// Events that one line of Claude's output stands for.
@@ -159,31 +159,17 @@ pub async fn models(settings: &Settings) -> Result<(Vec<Model>, Option<String>)>
 
 pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)>, send: &Events) -> Result<()> {
     let mut mcp = json!({"mcpServers": {}});
-    if turn.machine {
-        mcp["mcpServers"]["vm"] = json!({"command": std::env::current_exe()?, "args": ["tools"],
-            // Claude fills these in from its environment, so the token is not visible in the process list.
-            "env": {"MAISBOT_SOCKET": "${MAISBOT_SOCKET}", "MAISBOT_EXEC_TOKEN": "${MAISBOT_EXEC_TOKEN}"}});
-    }
     if let Some((address, _)) = offered {
         mcp["mcpServers"]["hub"] =
+            // Claude fills the key in from its environment, so it is not visible in the process list.
             json!({"type": "http", "url": address, "headers": {"Authorization": "Bearer ${MAISBOT_OFFERS_KEY}"}});
     }
-    let machine = format!(
-        "The project is in {REPO_DIR} on a separate machine. You reach it only through the mcp__vm tools; \
-         their paths and commands refer to that machine. {MACHINE} Folders of the project may hold their own CLAUDE.md or AGENTS.md with rules \
-         for the files in them; read these before you change files there."
-    );
-    let mut hint = Vec::from_iter(turn.machine.then_some(machine));
-    hint.extend((turn.web && offered.is_some()).then(|| web::HINT.into()));
-    hint.extend(turn.rules.clone());
-    let (tools, allowed) = if turn.web { (SEARCH, "mcp__vm,mcp__hub,WebSearch") } else { ("", "mcp__vm,mcp__hub") };
+    let (tools, allowed) = if turn.web { (SEARCH, "mcp__hub,WebSearch") } else { ("", "mcp__hub") };
     let mut command = command(settings);
     command
         .args(["-p", "--tools", tools, "--allowedTools", allowed, "--setting-sources", "", "--strict-mcp-config"])
-        .args(["--mcp-config", &mcp.to_string(), "--append-system-prompt", &hint.join("\n\n")])
+        .args(["--mcp-config", &mcp.to_string(), "--append-system-prompt", &crate::hint(turn, offered.is_some())])
         .args(["--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose"])
-        .env("MAISBOT_SOCKET", &settings.socket)
-        .env("MAISBOT_EXEC_TOKEN", &turn.token)
         .env("MAISBOT_OFFERS_KEY", offered.map_or("", |(_, key)| key))
         // A tool of the hub may wait for the user's permission.
         .env("MCP_TOOL_TIMEOUT", TOOL_TIMEOUT.as_millis().to_string())
@@ -276,7 +262,7 @@ mod tests {
     #[test]
     fn reads_claude_messages() {
         let tool = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
-            {"type": "text", "text": "Hi"}, {"type": "tool_use", "name": "mcp__vm__Bash", "input": {"command": "ls"}}]}});
+            {"type": "text", "text": "Hi"}, {"type": "tool_use", "name": "mcp__hub__Bash", "input": {"command": "ls"}}]}});
         assert!(matches!(&events(&tool)[..], [AgentEvent::Text { text }, AgentEvent::Tool { name, detail, .. }]
             if text == "Hi" && name == "Bash" && detail == "ls"));
         let login = json!({"type": "assistant", "message": {"content": [

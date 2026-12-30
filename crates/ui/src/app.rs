@@ -13,13 +13,13 @@ use gpui_kit::component::{
     input::{InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     spinner::Spinner,
-    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
 use maisbot_api::{
     API_VERSION, Account, Ai, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace,
-    LOGIN_NEEDED, Login, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo, TurnRequest, preview_url,
+    LOGIN_NEEDED, Live, Login, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
+    preview_url,
 };
 
 use crate::{
@@ -46,6 +46,7 @@ use crate::{
     switches::Whose,
     tasks::TasksView,
     text::Language,
+    views::{Seen, Tabs, View},
 };
 
 /// Of the side bar; it grows with the text.
@@ -58,47 +59,7 @@ fn is_narrow(window: &Window) -> bool {
 }
 
 /// Of the tab bar, so that its lower line meets the one of the side bar.
-const TAB_HEIGHT: f32 = 28.;
-
-/// The views of a session. Only one is shown at a time, on every screen size.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum View {
-    #[default]
-    Chat,
-    /// Tasks and sessions of the project, beside its planner.
-    Tasks,
-    Automations,
-    Sessions,
-    Skills,
-    Changes,
-    Files,
-    Browser,
-    Console,
-    Services,
-    Machine,
-}
-
-const TABS: [(View, &str); 7] = [
-    (View::Chat, "chat"),
-    (View::Changes, "changes"),
-    (View::Files, "files"),
-    (View::Browser, "browser"),
-    (View::Console, "console"),
-    (View::Services, "services"),
-    (View::Machine, "performance"),
-];
-
-/// The page of a project: its planner with what belongs to it.
-const PROJECT_TABS: [(View, &str); 5] = [
-    (View::Chat, "planner"),
-    (View::Tasks, "task_list"),
-    (View::Automations, "automations"),
-    (View::Sessions, "sessions"),
-    (View::Skills, "skills"),
-];
-
-/// How often the browser page looks for servers in the VM.
-const PORTS_PAUSE: Duration = Duration::from_secs(3);
+pub const TAB_HEIGHT: f32 = 28.;
 
 /// What to do with the answer to a call.
 pub enum Pending {
@@ -118,7 +79,7 @@ pub enum Pending {
         session: String,
         path: String,
     },
-    Ports {
+    InVm {
         session: String,
     },
     Picture {
@@ -219,8 +180,8 @@ pub struct Maisbot {
     ai: Option<String>,
     /// The chosen model of each AI.
     models: HashMap<String, String>,
-    /// The open view of each session.
-    tabs: HashMap<String, View>,
+    pub tabs: HashMap<String, Tabs>,
+    pub seen: Seen,
     /// Whether a narrow window shows the side bar.
     pub menu: bool,
     /// Chosen in the side bar. Without a session there is always a page for a new chat.
@@ -241,7 +202,7 @@ pub struct Maisbot {
     /// What devices and VMs use, with the last minutes.
     pub load: Vec<DeviceLoad>,
     _watch_load: Task<()>,
-    _watch_ports: Task<()>,
+    _watch_vm: Task<()>,
     _watch_services: Task<()>,
     _watch_pictures: Task<()>,
     connection: Task<()>,
@@ -319,6 +280,7 @@ impl Maisbot {
             ai: None,
             models: HashMap::new(),
             tabs: HashMap::new(),
+            seen: Seen::default(),
             menu: true,
             start: None,
             creating: false,
@@ -332,7 +294,7 @@ impl Maisbot {
             error: None,
             load: Vec::new(),
             _watch_load: Self::watch_load(window, cx),
-            _watch_ports: Self::watch_ports(window, cx),
+            _watch_vm: Self::watch_vm(window, cx),
             _watch_services: Self::watch_services(window, cx),
             _watch_pictures: Self::watch_pictures(cx),
             connection: Task::ready(()),
@@ -528,14 +490,7 @@ impl Maisbot {
                     }
                 }
                 (Some(Pending::Picture { id }), Ok(Reply::Picture(picture))) => self.pictures.receive(id, picture),
-                (Some(Pending::Ports { session }), result) => {
-                    if self.shows(&session) && self.browser.open {
-                        // An error is no news: the VM is perhaps just stopping.
-                        self.browser.ports = if let Ok(Reply::Ports(ports)) = result { Some(ports) } else { None };
-                        // Then the button does without a question.
-                        self.browser.asks &= self.browser.ports.as_ref().is_none_or(|ports| ports.len() != 1);
-                    }
-                }
+                (Some(Pending::InVm { session }), result) => self.vm_answer(session, result),
                 (Some(Pending::Preview), Ok(Reply::Preview { port, path })) => {
                     match preview_url(&self.settings.hub, port, &path) {
                         Some(url) => cx.open_url(&url),
@@ -1098,29 +1053,29 @@ impl Maisbot {
             self.tell(Call::Browser(input));
         } else if let BrowserInput::Open { .. } = input {
             // The browser was closed; opening it again takes a moment, so the address is sent after it.
-            self.open_browser();
+            self.open_browser(self.browser.live);
             self.tell(Call::Browser(input));
         }
     }
 
     /// Sends a key that types nothing.
     pub fn press(&mut self, key: &str) {
-        if let Some(input) = key_input(&Keystroke { key: key.into(), ..Default::default() }) {
+        if let Some(input) = key_input(&Keystroke { key: key.into(), ..Default::default() }, self.browser.live) {
             self.browse(input);
         }
     }
 
     /// Inputs come fast and nobody waits for their answer.
-    fn tell(&mut self, call: Call) {
+    pub fn tell(&mut self, call: Call) {
         self.call(call, Pending::Nothing);
     }
 
-    fn open_browser(&mut self) {
+    fn open_browser(&mut self, live: Live) {
         let Some(session) = self.chat.as_ref().map(|chat| chat.session.clone()).filter(|_| self.may_edit()) else { return };
         let (width, height) = self.browser.size();
-        self.browser.open = true;
+        (self.browser.open, self.browser.live) = (true, live);
         self.browser.closed = None;
-        self.tell(Call::OpenBrowser { session, width, height });
+        self.tell(Call::OpenBrowser { session, live, width, height });
     }
 
     pub fn browser_bounds(&mut self, bounds: Bounds<Pixels>) {
@@ -1131,8 +1086,8 @@ impl Maisbot {
 
     /// Opens the web server of the VM in the user's own browser. With several or none a small window tells more.
     pub fn preview(&mut self, cx: &mut Context<Self>) {
-        match self.browser.ports.as_deref() {
-            Some(&[port]) => self.open_preview(port, cx),
+        match self.seen.vm.ports[..] {
+            [port] => self.open_preview(port, cx),
             _ => self.browser.asks = true,
         }
         cx.notify();
@@ -1144,23 +1099,6 @@ impl Maisbot {
             self.call(Call::Preview { session: chat.session.clone(), port }, Pending::Preview);
         }
         cx.notify();
-    }
-
-    fn watch_ports(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
-        cx.spawn_in(window, async move |this, cx| {
-            while this.update(cx, |this, _| this.ask_ports()).is_ok() {
-                cx.background_executor().timer(PORTS_PAUSE).await;
-            }
-        })
-    }
-
-    /// Asks while the browser of the VM is shown, one question at a time.
-    fn ask_ports(&mut self) {
-        let waits = self.pending.values().any(|pending| matches!(pending, Pending::Ports { .. }));
-        if let Some(chat) = self.chat.as_ref().filter(|_| self.browser.open && !waits) {
-            let session = chat.session.clone();
-            self.call(Call::Ports { session: session.clone() }, Pending::Ports { session });
-        }
     }
 
     pub fn reopen_console(&mut self) {
@@ -1190,13 +1128,17 @@ impl Maisbot {
     }
 
     /// Starts what the open tab needs. Pictures of the page only come while somebody looks.
-    fn show_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab();
-        if tab == View::Browser && !self.browser.open && self.send.is_some() {
-            self.open_browser();
-        } else if tab != View::Browser && self.browser.open {
+        let live = if let View::Live(live) = tab { Some(live) } else { None };
+        if self.browser.open && live != Some(self.browser.live) {
             self.browser.clear(window);
             self.tell(Call::CloseBrowser);
+        }
+        if let Some(live) = live.filter(|_| !self.browser.open && self.send.is_some()) {
+            // The picture and the message are of another one.
+            self.browser.clear(window);
+            self.open_browser(live);
         }
         if tab == View::Console {
             self.reopen_console();
@@ -1208,6 +1150,7 @@ impl Maisbot {
         // Without the pause until the next regular question.
         self.ask_load();
         self.ask_services();
+        self.ask_vm();
     }
 
     fn close_views(&mut self, window: &mut Window) {
@@ -1227,26 +1170,6 @@ impl Maisbot {
 
     pub fn shows_machine(&self) -> bool {
         self.chat.is_some() && self.panel.is_none() && self.tab() == View::Machine
-    }
-
-    /// Whether the open session has more than its chat.
-    fn shows_files(&self) -> bool {
-        self.current().is_none_or(|info| self.has_machine(&info.project) && !info.planner)
-    }
-
-    fn tabs(&self) -> &'static [(View, &'static str)] {
-        if self.current().is_some_and(|info| info.planner) {
-            &PROJECT_TABS
-        } else if self.shows_files() {
-            &TABS
-        } else {
-            &TABS[..1]
-        }
-    }
-
-    fn tab(&self) -> View {
-        let open = self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)).copied().unwrap_or_default();
-        if self.tabs().iter().any(|(tab, _)| *tab == open) { open } else { View::Chat }
     }
 
     pub fn show_chat(&mut self, cx: &mut Context<Self>) {
@@ -1278,26 +1201,9 @@ impl Maisbot {
         }
     }
 
-    fn show_tab(&mut self, tab: View) {
-        if let Some(chat) = &self.chat {
-            self.tabs.insert(chat.session.clone(), tab);
-        }
-    }
-
     /// The tabs of the session and the view of the open one.
     fn render_session(&self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let open = self.tab();
-        let shown = self.tabs();
-        let tabs = TabBar::new("tabs")
-            .selected_index(shown.iter().position(|(tab, _)| *tab == open).unwrap_or_default())
-            .children(shown.iter().map(|(_, key)| Tab::new().label(self.language.get(key))))
-            .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                if let Some((tab, _)) = this.tabs().get(*ix) {
-                    this.show_tab(*tab);
-                }
-                this.show_view(window, cx);
-                cx.notify();
-            }));
         let menu = narrow.then(|| {
             let button = Button::new("menu").small().ghost().icon(IconName::Menu).tooltip(self.language.get("menu"));
             button.on_click(cx.listener(|this, _, _, cx| {
@@ -1314,13 +1220,8 @@ impl Maisbot {
             let button = button.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)));
             div().flex_none().self_center().px_2().child(button)
         });
-        let bar = self
-            .bar(cx)
-            .children(menu)
-            .when(shows_tabs, |bar| {
-                bar.items_start().child(div().h(scaled(TAB_HEIGHT)).flex_1().min_w_0().overflow_hidden().child(tabs))
-            })
-            .children(device);
+        let bar =
+            self.bar(cx).children(menu).when(shows_tabs, |bar| bar.items_start().child(self.render_tabs(cx))).children(device);
         let view = match open {
             _ if self.panel.is_some() => {
                 let render = |panel: &Panel| match panel.kind {
@@ -1365,7 +1266,7 @@ impl Maisbot {
                 v_flex().size_full().children(self.folder_bar(cx)).child(view).into_any_element()
             }
             View::Files => self.files.render(self.language, narrow, cx),
-            View::Browser => self.browser.render(self.language, cx),
+            View::Live(_) => self.browser.render(&self.seen.vm.ports, self.language, cx),
             View::Console => self.console.render(self.language, window, cx),
             View::Services => self.render_services(cx).into_any_element(),
             View::Machine => self.render_machine(cx).into_any_element(),

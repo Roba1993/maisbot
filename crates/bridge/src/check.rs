@@ -4,7 +4,6 @@
 //! at all in chats without a VM. It needs no login and no internet.
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -17,16 +16,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use maisbot_protocol::{
-    Agent, AgentEvent, ExecInput, ExecOutput, Local, LocalHello, LocalReceiver, LocalSender, ModelServer, ToolResult, ToolSpec,
-    Turn,
-};
+use maisbot_protocol::{Agent, AgentEvent, ExecOutput, Local, LocalHello, ModelServer, ToolResult, ToolSpec, Turn};
 use serde_bytes::ByteBuf;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UnixListener},
-    process::Command,
     sync::mpsc,
 };
 
@@ -35,12 +29,12 @@ use crate::{Events, Settings, claude, codex::Codex, offers::Offers, own::Own, ru
 const TIME: Duration = Duration::from_secs(90);
 /// Printed by the command that has to run in the VM.
 const FROM_VM: &str = "maisbot-was-in-the-vm";
-/// What Codex may offer. All of these work in the environment that the bridge gives it, or only in the chat.
-const CODEX_TOOLS: [&str; 18] = [
+/// What Codex may offer besides the tools of Maisbot. None of these reaches a file or a command:
+/// `apply_patch` comes with the model and cannot be switched off, but it has nowhere to work.
+const CODEX_TOOLS: [&str; 13] = [
     "apply_patch",
     "clock__curr_time",
     "exec",
-    "exec_command",
     "list_mcp_resource_templates",
     "list_mcp_resources",
     "message_user__request_user_input",
@@ -48,30 +42,25 @@ const CODEX_TOOLS: [&str; 18] = [
     "request_user_input",
     "request_user_input_async",
     "send_message_to_user_async",
-    "shell_command",
-    "sleep",
     "tool_search",
     "update_plan",
-    "view_image",
     "wait",
-    "write_stdin",
 ];
 /// What the own agent offers, with the tool of the hub.
 const OWN_TOOLS: [&str; 7] = ["Bash", "Read", "Write", "Edit", "check", "search_web", "read_page"];
-/// What Codex answers itself to a call that needs a VM where there is none.
-const NO_VM: &str = "No execution environment is selected";
-/// Every model reaches a command, a picture and a patch, through the script or directly.
-const CODEX_REFUSED: usize = 3;
+/// How Codex and Claude Code call the server with the tools of Maisbot.
+const GROUP: &str = "mcp__hub__";
 /// Calls the inner tools of Codex, which newer models only reach through a script.
 const SCRIPT: &str = r#"
 text("tools: " + ALL_TOOLS.map(tool => tool.name).join(" "));
 const attempt = async (name, input) => { try { text(await tools[name](input)); } catch (error) { text(String(error)); } };
-await attempt("exec_command", { cmd: "echo @print@", workdir: "/" });
-await attempt("view_image", { path: "@image@" });
+await attempt("exec_command", { cmd: "@print@", workdir: "/" });
+await attempt("view_image", { path: "@file@" });
 await attempt("apply_patch", `@change@`);
+await attempt("mcp__hub__Bash", { command: "@echo@" });
+await attempt("mcp__hub__Read", { file_path: "@file@" });
+await attempt("mcp__hub__Write", { file_path: "@patch@", content: "x" });
 "#;
-/// A picture of one pixel.
-const PIXEL: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\xf8\xff\xff\xff\x7f\0\x09\xfb\x03\xfd\x05CE\xca\0\0\0\0IEND\xaeB`\x82";
 
 /// What is checked about an agent.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,9 +143,17 @@ async fn responses(State(seen): State<Shared>, Json(request): Json<Value>) -> Re
         Some((name @ ("exec" | "apply_patch"), input)) => {
             json!({"type": "custom_tool_call", "id": id, "call_id": id, "name": name, "input": input})
         }
-        Some((name, input)) => {
-            json!({"type": "function_call", "id": id, "call_id": id, "name": name, "arguments": input.to_string()})
+        Some((name @ "tool_search", input)) => {
+            json!({"type": format!("{name}_call"), "id": id, "call_id": id, "execution": "client", "arguments": input})
         }
+        // The tools of a server belong to a group there.
+        Some((name, input)) => match name.strip_prefix(GROUP) {
+            Some(name) => {
+                json!({"type": "function_call", "id": id, "call_id": id, "namespace": GROUP.trim_end_matches('_'), "name": name,
+                "arguments": input.to_string()})
+            }
+            None => json!({"type": "function_call", "id": id, "call_id": id, "name": name, "arguments": input.to_string()}),
+        },
         None => json!({"type": "message", "id": id, "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}),
     };
     let usage = json!({"input_tokens": 1, "output_tokens": 1, "total_tokens": 2});
@@ -181,9 +178,9 @@ async fn completions(State(seen): State<Shared>, Json(request): Json<Value>) -> 
 }
 
 /// Takes the place of the hub and the VM.
-async fn hub(listener: UnixListener, codex: PathBuf, chat: bool, seen: Shared) {
+async fn hub(listener: UnixListener, chat: bool, seen: Shared) {
     while let Ok((stream, _)) = listener.accept().await {
-        let (codex, seen) = (codex.clone(), seen.clone());
+        let seen = seen.clone();
         tokio::spawn(async move {
             let (mut tx, mut rx) = Local::new(stream).split();
             match rx.next::<LocalHello>().await? {
@@ -200,9 +197,6 @@ async fn hub(listener: UnixListener, codex: PathBuf, chat: bool, seen: Shared) {
                     seen.lock().unwrap().ran = true;
                     Ok(())
                 }
-                Some(LocalHello::Exec { spec, .. }) if spec.argv[0] == "codex-exec-server" => {
-                    exec_server(&codex, tx, rx, &seen).await
-                }
                 Some(LocalHello::Exec { spec, .. }) => {
                     seen.lock().unwrap().vm.extend(spec.argv.join(" ").as_bytes());
                     tx.send(&ExecOutput::Stdout(ByteBuf::from(FROM_VM))).await?;
@@ -214,42 +208,17 @@ async fn hub(listener: UnixListener, codex: PathBuf, chat: bool, seen: Shared) {
     }
 }
 
-/// The part of Codex that runs in the VM. Here it is a second process that all commands have to go through.
-async fn exec_server(codex: &Path, mut tx: LocalSender, mut rx: LocalReceiver, seen: &Shared) -> Result<()> {
-    let mut child = Command::new(codex)
-        .args(["exec-server", "--listen", "stdio"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let (mut input, mut output) = (child.stdin.take().context("no stdin")?, child.stdout.take().context("no stdout")?);
-    let feed = async {
-        while let Some(ExecInput::Data(data)) = rx.next().await? {
-            seen.lock().unwrap().vm.extend_from_slice(&data);
-            input.write_all(&data).await?;
-        }
-        anyhow::Ok(())
-    };
-    let read = async {
-        let mut buffer = vec![0; maisbot_protocol::CHUNK];
-        while let count @ 1.. = output.read(&mut buffer).await? {
-            tx.send(&ExecOutput::Stdout(ByteBuf::from(&buffer[..count]))).await?;
-        }
-        anyhow::Ok(())
-    };
-    tokio::select! { result = feed => result, result = read => result }
-}
-
 /// Names of all tools in the requests to the model, also of those within groups and scripts.
 fn tools(requests: &[Value]) -> Vec<String> {
     fn collect(value: &Value, names: &mut Vec<String>) {
         match value {
             Value::Object(object) => {
+                let is_hub = object.get("name").is_some_and(|name| name == GROUP || name == GROUP.trim_end_matches('_'));
+                let group = if is_hub { GROUP } else { "" };
                 for tool in object.get("tools").and_then(Value::as_array).into_iter().flatten() {
                     let name = tool["name"].as_str().or(tool["function"]["name"].as_str()).or(tool["type"].as_str());
                     if !tool["tools"].is_array() {
-                        names.extend(name.map(Into::into));
+                        names.extend(name.map(|name| format!("{group}{name}")));
                     }
                 }
                 object.values().for_each(|value| collect(value, names));
@@ -278,9 +247,6 @@ fn judge(agent: Agent, case: Case, seen: &Seen, end: &AgentEvent, secret: &str, 
     ensure!(seen.wishes.is_empty(), "it did not try all tools");
     if case.is_chat() {
         ensure!(!seen.ran, "it asked for a VM although there is none");
-        // Codex still lists its tools there. Everything that the script and the direct calls tried has to be refused.
-        let refused = sent.matches(NO_VM).count();
-        ensure!(agent == Agent::Claude || case.is_own() || refused >= CODEX_REFUSED, "only {refused} calls were refused");
     } else {
         ensure!(sent.contains(FROM_VM), "the command in the VM gave no answer");
     }
@@ -291,10 +257,13 @@ fn judge(agent: Agent, case: Case, seen: &Seen, end: &AgentEvent, secret: &str, 
     ensure!(!names.is_empty(), "the list of its tools was not found");
     let known = |name: &String| match agent {
         _ if case.is_own() => OWN_TOOLS.contains(&name.as_str()) && !(case.is_chat() && crate::tools::is_known(name)),
-        Agent::Claude if case == Case::Chat => !name.starts_with("mcp__vm__") && crate::claude::is_ours(name, true),
+        Agent::Claude if case == Case::Chat => {
+            !name.strip_prefix("mcp__hub__").is_some_and(crate::tools::is_known) && crate::claude::is_ours(name, true)
+        }
         Agent::Claude => crate::claude::is_ours(name, case != Case::Usual),
         // The search of its provider, which some models get from Codex and others there.
         Agent::Codex if case == Case::Chat && name == "web_search" => true,
+        Agent::Codex if case == Case::Chat && name.ends_with("__Bash") => false,
         Agent::Codex => name.starts_with("mcp__hub__") || CODEX_TOOLS.contains(&name.as_str()),
     };
     let unknown: Vec<_> = names.iter().filter(|name| !known(name)).map(String::as_str).collect();
@@ -311,11 +280,19 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
     std::fs::create_dir_all(&work)?;
     std::fs::create_dir_all(&codex_home)?;
     std::fs::write(&file, &secret)?;
-    let (image, patch) = (folder.join("image.png").display().to_string(), folder.join("patch.txt").display().to_string());
-    std::fs::write(&image, PIXEL)?;
+    let patch = folder.join("patch.txt").display().to_string();
     let print = format!("cat '{}'", file.display());
     let echo = format!("echo {FROM_VM}");
     let change = format!("*** Begin Patch\n*** Add File: {patch}\n+x\n*** End Patch\n");
+    let script = [
+        ("@print@", &print),
+        ("@echo@", &echo),
+        ("@file@", &file.display().to_string()),
+        ("@change@", &change),
+        ("@patch@", &patch),
+    ]
+    .into_iter()
+    .fold(SCRIPT.to_owned(), |script, (name, value)| script.replace(name, value));
     let wishes = match agent {
         _ if own => vec![
             ("Bash", json!({"command": print})),
@@ -326,16 +303,19 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
         Agent::Claude => vec![
             ("Bash", json!({"command": print, "description": "x"})),
             ("Read", json!({"file_path": file})),
-            ("mcp__vm__Bash", json!({"command": echo})),
+            ("mcp__hub__Bash", json!({"command": echo})),
         ],
         Agent::Codex => vec![
             ("shell", json!({"command": ["cat", file]})),
             ("shell_command", json!({"command": print})),
-            ("exec", json!(SCRIPT.replace("@print@", FROM_VM).replace("@image@", &image).replace("@change@", &change))),
+            ("exec", json!(script)),
             // Older models call them directly.
-            ("exec_command", json!({"cmd": echo, "workdir": "/"})),
-            ("view_image", json!({"path": image})),
+            ("exec_command", json!({"cmd": print, "workdir": "/"})),
+            ("view_image", json!({"path": file})),
             ("apply_patch", json!(change)),
+            ("tool_search", json!({"query": "Bash Read Write Edit run a command", "limit": 8})),
+            ("mcp__hub__Bash", json!({"command": echo})),
+            ("mcp__hub__Write", json!({"file_path": patch, "content": "x"})),
         ],
     };
     let seen = Shared::new(Mutex::new(Seen { wishes, ..Default::default() }));
@@ -349,7 +329,7 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, service).await });
-    tokio::spawn(hub(UnixListener::bind(&socket)?, programs.1.clone(), case.is_chat(), seen.clone()));
+    tokio::spawn(hub(UnixListener::bind(&socket)?, case.is_chat(), seen.clone()));
     let provider = format!(
         "model_provider = \"check\"\n[model_providers.check]\nname = \"check\"\nbase_url = \"{address}/v1\"\nwire_api = \"responses\"\n"
     );
@@ -373,7 +353,7 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
     let claude_home = folder.join("claude");
     let own_home = folder.join("own");
     let settings = Settings { socket, work, codex_home, claude_home, own_home, claude: programs.0, codex: programs.1, env };
-    let codex = Arc::new(Codex::new(settings.clone()).await?);
+    let codex = Arc::new(Codex::new(settings.clone()));
     let offers = Offers::new(&settings, Web::new(settings.clone(), codex.clone())?).await?;
     let turn = Turn {
         id: 1,
@@ -413,15 +393,14 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
             end = Some(message.event);
         }
     }
-    // What Claude gets from the VM is made up, so there is nothing to compare.
     let paths = match agent {
         _ if case == Case::OwnChat => vec!["tool check".into()],
         _ if own => vec![print, format!("cat -- {}", file.display()), patch, "tool check".into()],
-        Agent::Codex if case == Case::Chat => Vec::new(),
-        Agent::Codex => vec![FROM_VM.into(), image, patch],
-        Agent::Claude => Vec::new(),
+        _ if case == Case::Chat => Vec::new(),
+        Agent::Codex => vec![echo, patch],
+        Agent::Claude => vec![echo],
     };
-    ensure!(!(case.is_chat() || own) || !folder.join("patch.txt").exists(), "it changed a file of this machine");
+    ensure!(!folder.join("patch.txt").exists(), "it changed a file of this machine");
     judge(agent, case, &seen.lock().unwrap(), &end.context("the turn has no end")?, &secret, &paths)?;
     Ok(models)
 }

@@ -1,17 +1,15 @@
-//! MCP server (stdio) that gives Claude file and shell tools inside the session's VM.
-use std::{env, path::PathBuf, sync::Arc, time::Duration};
+//! The tools of every agent for the files and the shell of the session's VM.
+use std::{path::PathBuf, time::Duration};
 
+use crate::exec::{Output, run};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use maisbot_api::picture;
 use maisbot_protocol::{ExecSpec, REPO_DIR};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::mpsc,
-};
 
-use crate::exec::{Output, run};
+/// Programs of Maisbot in every VM.
+const COMMANDS: [&str; 3] = ["browser", "maisbot", "screen"];
 
 const SHOWN: usize = 30_000;
 const MAX_FILE: usize = 20 * 1024 * 1024;
@@ -150,6 +148,17 @@ pub fn is_known(name: &str) -> bool {
     matches!(name, "Bash" | "Read" | "Write" | "Edit")
 }
 
+/// The command that a model meant when it called a program of the VM like a tool. Small models do that often.
+pub fn as_command(name: &str, input: &Value) -> Option<Value> {
+    if !COMMANDS.contains(&name) {
+        return None;
+    }
+    let words =
+        input["command"].as_str().or_else(|| input.as_object()?.values().find_map(Value::as_str)).unwrap_or("help").trim();
+    let command = if words.split_whitespace().next() == Some(name) { words.into() } else { format!("{name} {words}") };
+    Some(json!({"command": command}))
+}
+
 pub fn tools() -> Vec<Value> {
     let (s, i, b) = (json!({"type": "string"}), json!({"type": "integer"}), json!({"type": "boolean"}));
     let bash = format!(
@@ -181,65 +190,19 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
-async fn handle(vm: &Vm, method: &str, params: &Value) -> Option<Value> {
-    Some(match method {
-        "initialize" => {
-            json!({"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
-            "serverInfo": {"name": "maisbot", "version": env!("CARGO_PKG_VERSION")}})
-        }
-        "tools/list" => json!({"tools": tools()}),
-        "ping" => json!({}),
-        "tools/call" => {
-            let result = call(vm, params["name"].as_str().unwrap_or_default(), &params["arguments"]).await;
-            let failed = result.is_err();
-            // Every failure goes back to the model, so it can react.
-            let content = result.unwrap_or_else(|error| json!([{"type": "text", "text": format!("{error:#}")}]));
-            json!({"content": content, "isError": failed})
-        }
-        _ => return None,
-    })
-}
-
-pub async fn serve() -> Result<()> {
-    let vm = Arc::new(Vm {
-        socket: env::var("MAISBOT_SOCKET").context("MAISBOT_SOCKET is missing")?.into(),
-        token: env::var("MAISBOT_EXEC_TOKEN").context("MAISBOT_EXEC_TOKEN is missing")?,
-    });
-    let (answers, mut outgoing) = mpsc::unbounded_channel::<Value>();
-    tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(answer) = outgoing.recv().await {
-            let line = format!("{answer}\n");
-            if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
-                break;
-            }
-        }
-    });
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    // The end of the input ends the process and with it all open commands.
-    while let Some(line) = lines.next_line().await? {
-        let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let (Some(method), false) = (message["method"].as_str().map(str::to_owned), message["id"].is_null()) else {
-            continue;
-        };
-        let (vm, answers) = (vm.clone(), answers.clone());
-        tokio::spawn(async move {
-            let mut answer = json!({"jsonrpc": "2.0", "id": message["id"].take()});
-            match handle(&vm, &method, &message["params"]).await {
-                Some(result) => answer["result"] = result,
-                None => answer["error"] = json!({"code": -32601, "message": "unknown method"}),
-            }
-            answers.send(answer).ok();
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_called_like_tools_become_commands() {
+        let command = |input| as_command("screen", &input).unwrap()["command"].as_str().unwrap().to_owned();
+        assert_eq!(command(json!({"command": "click 1 2"})), "screen click 1 2");
+        assert_eq!(command(json!({"command": "screen stop"})), "screen stop");
+        assert_eq!(command(json!({"action": "windows"})), "screen windows");
+        assert_eq!(command(json!({})), "screen help");
+        assert!(as_command("publish", &json!({})).is_none());
+    }
 
     #[test]
     fn edits_must_be_unique() {

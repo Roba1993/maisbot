@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use maisbot_pair::{Login, pair};
 use maisbot_protocol::{
-    AccessKind, Call, DeviceLoad, Entry, ExecResult, ExecSpec, FolderPlace, FolderPlan, Internet, Load, NewProject, NewSession,
-    Overview, PairRequest, Permission, ProjectInfo, Record, Reply, TurnRequest, TurnStarted, preview_url, title_of,
+    AccessKind, Call, DeviceLoad, Entry, ExecResult, ExecSpec, FolderPlace, FolderPlan, InVm, Internet, Live, Load, NewProject,
+    NewSession, Overview, PairRequest, Permission, ProjectInfo, Record, Reply, TurnRequest, TurnStarted, preview_url, title_of,
 };
 
 use crate::{
@@ -70,6 +70,7 @@ maisbot ports <session>                             ports of the VM with a web s
 maisbot browser <session> [steps]                   use its browser. Steps: open <address>, back, forward, reload,
                                                   click <x> <y>, type <text>, key <name>, scroll <pixels>,
                                                   picture <file>; the page has 1280 x 800 pixels
+maisbot screen <session> [steps]                    the same with the screen for programs with windows; open <command>, stop
 maisbot latency <session>                           measure hub to VM and back
 
 AIs
@@ -419,7 +420,7 @@ fn usage(hub: &Hub, days: i64) -> Result<()> {
 fn main() -> Result<()> {
     let mut args: Vec<String> = env::args().skip(1).collect();
     // Tasks and commands for the VM may contain the same word.
-    let own = !matches!(args.first().map(String::as_str), Some("turn" | "chat" | "exec" | "browser"));
+    let own = !matches!(args.first().map(String::as_str), Some("turn" | "chat" | "exec" | "browser" | "screen"));
     let yes = own && flag(&mut args, "--yes");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(words[..], [] | ["help" | "--help" | "-h"]) {
@@ -458,9 +459,10 @@ fn main() -> Result<()> {
         ["exec", session, _, ..] => {
             show(hub.exec(&hub.session(session)?, ExecSpec::new(args[2..].to_vec()), Vec::new())?).map(|()| true)?
         }
-        ["browser", session, ..] => {
+        [what @ ("browser" | "screen"), session, ..] => {
             let steps = live::steps(&args[2..])?;
-            live::browser(&hub, hub.session(session)?, steps).map(|()| true)?
+            let what = if what == "screen" { Live::Screen } else { Live::Browser(1) };
+            live::view(&hub, hub.session(session)?, what, steps).map(|()| true)?
         }
         _ => general(&hub, &words)? || session(&hub, &words, yes)?,
     };
@@ -590,17 +592,17 @@ fn session(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
         }
         ("console", []) => live::console(hub, id()?)?,
         ("ports", []) => {
-            let Reply::Ports(ports) = hub.call(&Call::Ports { session: id()? })? else { return unexpected() };
+            let Reply::InVm(InVm { ports, .. }) = hub.call(&Call::InVm { session: id()? })? else { return unexpected() };
             ports.iter().for_each(|port| println!("{port}"));
         }
         ("preview", port @ ([] | [_])) => {
             let session = id()?;
             let port = match port {
                 [port] => port.parse().context("the port is a number")?,
-                _ => match hub.call(&Call::Ports { session: session.clone() })? {
-                    Reply::Ports(ports) if ports.is_empty() => bail!("no web server is running in the VM"),
-                    Reply::Ports(ports) if ports.len() == 1 => ports[0],
-                    Reply::Ports(ports) => bail!("name one of these ports: {ports:?}"),
+                _ => match hub.call(&Call::InVm { session: session.clone() })? {
+                    Reply::InVm(InVm { ports, .. }) if ports.is_empty() => bail!("no web server is running in the VM"),
+                    Reply::InVm(InVm { ports, .. }) if ports.len() == 1 => ports[0],
+                    Reply::InVm(InVm { ports, .. }) => bail!("name one of these ports: {ports:?}"),
                     _ => return unexpected(),
                 },
             };

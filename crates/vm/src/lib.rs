@@ -45,7 +45,7 @@ pub struct Microsandbox {
 
 const IMAGE: &str = "debian:13-slim";
 /// Change the number whenever base.sh changes.
-const BASE: &str = "maisbot-base-2";
+const BASE: &str = "maisbot-base-3";
 /// What the names of the VMs begin with, unless the runner has a setting for it.
 pub const PREFIX: &str = "maisbot-s-";
 
