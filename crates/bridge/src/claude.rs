@@ -2,7 +2,7 @@
 use std::{process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use maisbot_protocol::{Account, Agent, AgentEvent, Limit, Model, Turn, Usage};
+use maisbot_protocol::{Account, Agent, AgentEvent, Effort, Limit, Model, Turn, Usage};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -184,6 +184,14 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
         .kill_on_drop(true);
     if let Some(model) = &turn.model {
         command.args(["--model", model]);
+    }
+    if let Some(effort) = turn.effort {
+        let level = match effort {
+            Effort::Low => "low",
+            Effort::High => "high",
+            Effort::Max => "max",
+        };
+        command.args(["--effort", level]);
     }
     if let Some(thread) = &turn.thread {
         command.args(["--resume", thread]);

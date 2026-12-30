@@ -14,7 +14,16 @@ pub enum Agent {
 }
 
 /// Body of the hub's `/api/turn`, answered with `TurnStarted`. The turn runs without the client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// How long an AI thinks before it answers. Without it, it does as usual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    High,
+    Max,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRequest {
     pub session: String,
     /// Id or name of an `Ai`.
@@ -24,6 +33,11 @@ pub struct TurnRequest {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    /// The AI shows a plan first and changes nothing.
+    #[serde(default)]
+    pub plan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +255,24 @@ pub enum Entry {
     Answered {
         id: String,
         allowed: bool,
+    },
+    /// The agent wants to know something. The next message is the answer.
+    Question {
+        text: String,
+        options: Vec<String>,
+        /// Whether the text is a plan that the user can agree to.
+        #[serde(default)]
+        plan: bool,
+    },
+    /// What the agent wants to do one after another. It is at the step with the number `current`, starting
+    /// with 1; a larger number than there are steps means that all is done.
+    Steps {
+        steps: Vec<String>,
+        current: usize,
+    },
+    /// The user went back before the message with this number. It and what followed no longer count.
+    Back {
+        to: i64,
     },
     Done {
         usage: Usage,
@@ -879,7 +911,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 23;
+pub const API_VERSION: u32 = 24;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1135,6 +1167,17 @@ pub enum Call {
     Picture {
         session: String,
         id: String,
+    },
+    /// Forgets the message with the number `to` and everything after it. With `files`, the files also become what they were.
+    GoBack {
+        session: String,
+        to: i64,
+        files: bool,
+    },
+    /// Makes a new session that goes on from here, or as it was before the message `to`. Answered by `Reply::Created`.
+    Fork {
+        session: String,
+        to: Option<i64>,
     },
     /// Answers an `Entry::Ask`.
     Permit {

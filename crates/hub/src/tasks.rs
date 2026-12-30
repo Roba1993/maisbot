@@ -360,7 +360,7 @@ async fn begin(hub: &Arc<Hub>, task: &Task, all: &[Task]) -> Result<()> {
         }
     };
     hub.db.set_task_session(task.id, &session)?;
-    let request = TurnRequest { session: session.clone(), ai, model: task.model.clone(), prompt, pictures: Vec::new() };
+    let request = TurnRequest { session: session.clone(), ai, model: task.model.clone(), prompt, ..Default::default() };
     hub.queue(&request, Some(PLAN)).map_err(plain)?;
     turns::start(hub, &session)
 }
@@ -386,7 +386,8 @@ pub fn turn_ended(hub: &Arc<Hub>, session: &str, end: &Entry) {
         let work = async {
             let Some(task) = hub.db.task_of(&session)? else { return Ok(()) };
             let done = matches!(end, Entry::Done { .. });
-            if done && hub.db.is_busy(&session)? {
+            // With a question it is not done yet; the answer lets it go on.
+            if done && (hub.db.is_busy(&session)? || hub.db.has_question(&session)?) {
                 return Ok(());
             }
             let to = if done { TaskState::Done } else { TaskState::Failed };
@@ -425,7 +426,7 @@ async fn go_on(hub: &Arc<Hub>, project: &str, review: bool) -> Result<()> {
          missing. Add tasks only for what is missing.",
         ended.iter().map(line).collect::<Vec<_>>().join("\n")
     );
-    let request = TurnRequest { session: planner.clone(), ai, model, prompt, pictures: Vec::new() };
+    let request = TurnRequest { session: planner.clone(), ai, model, prompt, ..Default::default() };
     hub.queue(&request, Some(CHECK)).map_err(plain)?;
     turns::start(hub, &planner)
 }
@@ -435,7 +436,8 @@ pub async fn recover(hub: &Arc<Hub>) -> Result<()> {
     for project in hub.db.projects_with_tasks()? {
         for task in hub.db.tasks(&project)?.iter().filter(|task| task.state == TaskState::Running) {
             let busy = task.session.as_ref().map_or(Ok(false), |session| hub.db.is_busy(session))?;
-            if !busy {
+            let asks = task.session.as_ref().map_or(Ok(false), |session| hub.db.has_question(session))?;
+            if !busy && !asks {
                 hub.db.set_task(task.id, &[TaskState::Running], TaskState::Failed)?;
             }
         }

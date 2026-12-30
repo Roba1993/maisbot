@@ -137,6 +137,9 @@ fn line(record: &Record) -> String {
         Entry::Note { text } => format!("note: {text}"),
         Entry::Ask { tool, .. } => format!("waits for the user's permission to use {tool}"),
         Entry::Answered { allowed, .. } => if *allowed { "the user allowed it" } else { "not allowed" }.into(),
+        Entry::Question { text, options, .. } => format!("asks the user: {text} {options:?}"),
+        Entry::Steps { steps, current } => format!("is at step {current} of {steps:?}"),
+        Entry::Back { .. } => "the user went back to an earlier message".into(),
         Entry::Done { .. } => "[task done]".into(),
         Entry::Failed { error } => format!("[task failed] {error}"),
         Entry::Stopped => "[task stopped]".into(),
@@ -243,7 +246,7 @@ pub async fn call(
             }
             let ai = text(args, "agent")?;
             let model = args["model"].as_str().map(Into::into);
-            ask(Call::Send(TurnRequest { session, ai, model, prompt: text(args, "text")?, pictures: Vec::new() })).await?
+            ask(Call::Send(TurnRequest { session, ai, model, prompt: text(args, "text")?, ..Default::default() })).await?
         }
         "read_history" => {
             let session = session()?;

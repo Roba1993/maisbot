@@ -12,7 +12,7 @@ use crate::{ApiError, Hub, RUNNER_BACK, auth::Caller, bad_request, turns};
 const OLD_VM: Duration = Duration::from_secs(30);
 
 /// Keeps tasks from starting while the session moves.
-struct Pause(Arc<Hub>, String);
+pub struct Pause(Arc<Hub>, String);
 
 impl Drop for Pause {
     fn drop(&mut self) {
@@ -25,7 +25,7 @@ impl Drop for Pause {
 }
 
 impl Hub {
-    fn pause(self: &Arc<Self>, session: &str) -> Result<Pause, ApiError> {
+    pub fn pause(self: &Arc<Self>, session: &str) -> Result<Pause, ApiError> {
         let mut state = self.state.lock().unwrap();
         if state.working.contains_key(session) {
             return Err(ApiError(StatusCode::CONFLICT, "the session is working; stop it or wait until it is done".into()));

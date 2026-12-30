@@ -83,6 +83,32 @@ git -C "$1" update-index -q --refresh || true
 if [ -e repo ]; then rmdir repo; fi
 mv "$1" repo"#;
 
+/// `$1` commit, or nothing for no files; `$2` head, `$3` branch. The project gets these files, but ignored ones stay. Commits
+/// made since are no longer on the branch, but snapshots still hold them.
+const RESET: &str = r#"set -e
+[ -e .git ] || git init -q
+work=$(mktemp -d)
+trap 'rm -r -- "$work"' EXIT
+target=$1
+[ -n "$target" ] || target=$(git hash-object -t tree -w /dev/null)
+git cat-file -e "$target"
+cp "$(git rev-parse --git-path index)" "$work/index" 2>/dev/null || true
+export GIT_INDEX_FILE="$work/index"
+git add -A --ignore-errors >&2 || true
+git read-tree --reset -u "$target"
+unset GIT_INDEX_FILE
+folder=$(git rev-parse --git-dir)
+rm -rf "$folder/MERGE_HEAD" "$folder/CHERRY_PICK_HEAD" "$folder/REVERT_HEAD" "$folder/rebase-merge" "$folder/rebase-apply"
+branch=$3
+if [ -z "$1" ]; then branch=$(git symbolic-ref -q --short HEAD || true); fi
+if [ -n "$branch" ]; then
+  git symbolic-ref HEAD "refs/heads/$branch"
+  if [ -n "$2" ]; then git update-ref "refs/heads/$branch" "$2"; else git update-ref -d "refs/heads/$branch"; fi
+elif [ -n "$2" ]; then git update-ref --no-deref HEAD "$2"; fi
+if [ -n "$2" ]; then git read-tree "$2"; else git read-tree --empty; fi
+git update-index -q --refresh || true
+sync"#;
+
 /// Where the files of a session are stored.
 #[derive(Debug, Clone)]
 pub struct Place {
@@ -352,6 +378,18 @@ impl Files {
         Ok(true)
     }
 
+    /// Brings the project in the VM back to an earlier state of the session. Without one it had no files.
+    pub async fn reset(&self, link: &Arc<Link>, place: &Place, wanted: Option<&Snapshot>) -> Result<()> {
+        let none = Snapshot::default();
+        let wanted = wanted.unwrap_or(&none);
+        let spec = ExecSpec::sh(RESET, [wanted.commit.as_str(), &wanted.head, &wanted.branch]);
+        let answer = link.open(&place.session, spec).await?.collect(&[][..], 1024 * 1024).await?;
+        if answer.code != 0 {
+            bail!("the files could not be brought back: {}", String::from_utf8_lossy(&answer.stderr).trim());
+        }
+        Ok(())
+    }
+
     /// Takes in the answer to `FolderCall::Read`.
     pub async fn take_in(&self, mut exec: Exec, place: &Place) -> Result<FolderState> {
         let mut data = Vec::new();
@@ -399,9 +437,9 @@ impl Files {
         Ok(String::from_utf8_lossy(&tree).trim().to_owned())
     }
 
-    /// Gives another session of the project the same files.
-    pub async fn copy(&self, from: &Place, to: &Place, snapshot: &Snapshot) -> Result<()> {
-        let refs = self.refs(from, "live").await?;
+    /// Gives another session of the project the same files. `name` is `live` or the number of a state.
+    pub async fn copy(&self, from: &Place, to: &Place, snapshot: &Snapshot, name: &str) -> Result<()> {
+        let refs = self.refs(from, name).await?;
         let refs: Vec<_> = refs.into_iter().filter(|(_, name)| name != "refs/snapshot").collect();
         self.point(to, "live", snapshot, &refs).await
     }

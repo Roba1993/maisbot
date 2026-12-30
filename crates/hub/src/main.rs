@@ -3,6 +3,7 @@ mod ais;
 mod archive;
 mod auth;
 mod automations;
+mod back;
 mod backup;
 mod client;
 mod command;
@@ -23,6 +24,7 @@ mod preview;
 mod runner_link;
 mod services;
 mod skills;
+mod talk;
 mod tasks;
 mod turns;
 mod voice;
@@ -624,8 +626,9 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
             tokio::select! { r = read => r, r = feed => r, _ = alive.changed() => Ok(()) }
         }
         LocalHello::Tools { token } => {
-            let toolbox = hub.granted(&token, |grant| grant.toolbox.clone());
-            tx.send(&toolbox.map(|toolbox| toolbox.chat_tools()).unwrap_or_default()).await
+            let grant = hub.granted(&token, |grant| (grant.toolbox.clone(), grant.session.clone()));
+            let tools = grant.map(|(toolbox, session)| anyhow::Ok(toolbox.chat_tools(hub.db.has_machine(&session)?)));
+            tx.send(&tools.transpose()?.unwrap_or_default()).await
         }
         LocalHello::CallTool { token, name, arguments } => {
             let grant = |grant: &Grant| (grant.session.clone(), grant.turn, grant.toolbox.clone(), grant.alive.subscribe());
@@ -1009,7 +1012,7 @@ mod tests {
         let project = hub.db.create_project(&hub.db.first_user().unwrap(), &NewProject::named("p"), None).unwrap();
         let id = hub.db.create_session(&project, "a", None, None).unwrap();
         let a = id.as_str();
-        hub.db.queue_turn(a, ("claude", "Claude"), None, "x", &[], None).unwrap();
+        hub.db.queue_turn(a, ("claude", "Claude"), None, "x", &[], None, Default::default()).unwrap();
         turns::start(&hub, a).unwrap();
         // No device is connected, so the turn waits visibly.
         let entries = async || hub.db.events(a, 0, 10).unwrap().into_iter().map(|r| r.entry).collect::<Vec<_>>();
@@ -1048,7 +1051,7 @@ mod tests {
                 ai: "codex".into(),
                 model: None,
                 prompt: "hi".into(),
-                pictures: Vec::new(),
+                ..Default::default()
             }),
             Call::Stop { session: "unknown".into() },
         ]

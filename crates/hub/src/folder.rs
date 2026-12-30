@@ -110,7 +110,7 @@ impl Hub {
             return Ok(self.db.create_session(project, &new.title, new.device.as_deref(), None)?);
         };
         let id = new_id();
-        self.files.copy(&from, &Place { session: id.clone(), ..from.clone() }, &state).await?;
+        self.files.copy(&from, &Place { session: id.clone(), ..from.clone() }, &state, "live").await?;
         self.db.create_session(project, &new.title, new.device.as_deref(), Some((&id, &state, &state.commit)))?;
         for text in notes {
             self.db.append(&id, None, &Entry::Note { text })?;
@@ -160,7 +160,7 @@ impl Hub {
         self.may_project(who, project, Role::Editor)?;
         let id = new_id();
         let from = Place { project: project.into(), session: before.into() };
-        self.files.copy(&from, &Place { session: id.clone(), ..from.clone() }, &live).await?;
+        self.files.copy(&from, &Place { session: id.clone(), ..from.clone() }, &live, "live").await?;
         // What is not in the folder yet belongs to the changes of the new session too.
         let base = self.db.last_apply(before)?.map_or_else(|| self.db.base(before), |(_, commit)| Ok(commit))?;
         self.db.create_session(project, title, None, Some((&id, &live, &base)))?;

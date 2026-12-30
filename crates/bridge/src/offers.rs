@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
@@ -49,6 +49,8 @@ struct Running {
     /// Whether the hub has tools for it.
     hub: bool,
     web: bool,
+    /// Whether files may not change yet.
+    plan: bool,
     /// Whether the agent cannot search itself.
     search: bool,
 }
@@ -84,6 +86,7 @@ impl Offers {
             machine: turn.machine,
             hub: turn.tools.is_some(),
             web: turn.web,
+            plan: turn.plan,
             search: turn.server.is_some(),
         };
         if !running.machine && !running.hub && !running.web {
@@ -133,6 +136,9 @@ async fn list(socket: &Path, turn: Running) -> Result<Vec<Value>> {
 async fn call(offers: &Offers, turn: Running, name: &str, arguments: &Value) -> Result<(Value, bool)> {
     if turn.machine {
         let vm = Vm { socket: offers.socket.clone(), token: turn.token.clone() };
+        if turn.plan && matches!(name, "Write" | "Edit") {
+            bail!("the user wants a plan first; show it with propose_plan and do not change files before the user has agreed");
+        }
         if tools::is_known(name) {
             return Ok((tools::call(&vm, name, arguments).await?, false));
         }

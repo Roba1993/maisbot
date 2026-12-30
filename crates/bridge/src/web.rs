@@ -236,6 +236,8 @@ impl Web {
             rules: None,
             tools: None,
             web: true,
+            effort: None,
+            plan: false,
         };
         let (to, mut events) = mpsc::unbounded_channel();
         let send = Events { turn: 0, to };

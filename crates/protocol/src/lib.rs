@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -218,6 +218,9 @@ pub struct Turn {
     /// Whether the agent may search the web and read pages, both without a VM.
     #[serde(default)]
     pub web: bool,
+    pub effort: Option<Effort>,
+    /// The agent only makes a plan, so it may not change files.
+    pub plan: bool,
 }
 
 /// A tool that the hub offers to agents, for example from an MCP server.

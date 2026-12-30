@@ -21,6 +21,10 @@ pub fn with_missed(missed: Vec<Entry>, prompt: &str) -> String {
             }
             Entry::Text { text } => format!("{name}:\n{}", cut(&text, MESSAGE_LIMIT)),
             Entry::Tool { name: tool, detail, .. } => format!("{name} used {tool}: {}", cut(&detail, DETAIL_LIMIT)),
+            Entry::Question { text, options, .. } => {
+                let options = if options.is_empty() { String::new() } else { format!("\nOptions: {}", options.join("; ")) };
+                format!("{name} asked the user:\n{}{options}", cut(&text, MESSAGE_LIMIT))
+            }
             Entry::Failed { .. } | Entry::Stopped | Entry::Interrupted => format!("({name} did not finish this)"),
             _ => continue,
         });

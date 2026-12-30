@@ -218,6 +218,14 @@ impl Panel {
                         .pt_4()
                         .gap_1()
                         .items_start()
+                        .child(Button::new("panel-fork").small().disabled(self.busy).label(text("fork_session")).on_click(
+                            cx.listener(|this, _, _, _| {
+                                if let Some(Kind::Session(session)) = this.panel.as_ref().map(|panel| panel.kind.clone()) {
+                                    this.fork_session(session);
+                                }
+                            }),
+                        ))
+                        .child(div().pb_4().text_sm().text_color(cx.theme().muted_foreground).child(text("fork_hint")))
                         .child(Button::new("panel-archive").small().disabled(self.busy).label(text("to_archive")).on_click(
                             cx.listener(|this, _, _, cx| {
                                 if let Some(Kind::Session(session)) = this.panel.as_ref().map(|panel| panel.kind.clone()) {

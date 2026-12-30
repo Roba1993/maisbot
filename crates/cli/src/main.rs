@@ -150,6 +150,16 @@ fn print(record: &Record) {
             println!("[question] may the agent use {}?\n{}", plain(tool), plain(detail));
         }
         Entry::Answered { allowed, .. } => println!("[{}]", if *allowed { "allowed" } else { "not allowed" }),
+        Entry::Question { text, options, plan } => {
+            println!("[{}] {}", if *plan { "plan" } else { "question" }, plain(text));
+            options.iter().for_each(|option| println!("  - {}", plain(option)));
+            println!("Answer with a message.\n");
+        }
+        Entry::Steps { steps, current } => match steps.get(current - 1) {
+            Some(step) => println!("[step {current} of {}] {}", steps.len(), plain(step)),
+            None => println!("[all {} steps done]", steps.len()),
+        },
+        Entry::Back { .. } => println!("[went back to an earlier message]"),
         Entry::Note { text } => println!("[note] {}", plain(text)),
         Entry::Done { usage } => println!("[done] {} tokens in, {} out", usage.input, usage.output),
         Entry::Failed { error } => println!("[failed] {}", plain(error)),
@@ -248,7 +258,7 @@ fn chat(hub: &Hub, ai: &str, rest: &[String]) -> Result<()> {
 
 fn turn(hub: &Hub, session: &str, ai: &str, rest: &[String]) -> Result<()> {
     let (model, prompt) = task(rest)?;
-    let request = TurnRequest { session: session.into(), ai: ai.into(), model, prompt, pictures: Vec::new() };
+    let request = TurnRequest { session: session.into(), ai: ai.into(), model, prompt, ..Default::default() };
     let answer = hub.send("/api/turn", Some(("application/json", serde_json::to_vec(&request)?)))?;
     let started: TurnStarted = serde_json::from_reader(answer)?;
     let end = follow(hub, session, started.seq, |record| record.turn == Some(started.turn) && record.entry.is_end())?;

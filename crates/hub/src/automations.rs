@@ -199,7 +199,7 @@ async fn work(hub: &Arc<Hub>, one: &Automation, session: Option<&str>, before: O
     hub.db.automation_ran(one.id, &session)?;
     let prompt = if reason.is_empty() { one.text.clone() } else { format!("{}\n\n{reason}", one.text) };
     let request =
-        TurnRequest { session: session.clone(), ai: one.ai.clone(), model: one.model.clone(), prompt, pictures: vec![] };
+        TurnRequest { session: session.clone(), ai: one.ai.clone(), model: one.model.clone(), prompt, ..Default::default() };
     hub.queue(&request, Some(BY)).map_err(|ApiError(_, reason)| anyhow::anyhow!(reason))?;
     turns::start(hub, &session)
 }

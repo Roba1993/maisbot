@@ -172,6 +172,12 @@ the button is filled while a server runs. If there are several, you choose one.
 Under Load the interface shows what each device and each running VM uses: processor, memory, disk and network, with
 the last 10 minutes. The Performance tab of a session shows the same for its own VM, and what the VM may reach.
 
+The arrow below each of your messages takes you back to it, with the files or only in the chat, so you can change the message
+and send it again. It can also branch off a new session from there. Nothing is lost: earlier states stay under Changes.
+
+An AI can ask you with buttons for the answers, show a plan to agree to, and show the step it is at. With *Plan first* it
+changes no files until you agree. Next to it you choose how long the AI thinks; not every model follows that.
+
 You can change the AI or the model in the middle of a session. With your next message the other AI gets what it missed:
 messages, answers and which tools were used, at most about 10,000 tokens of the newest. This also goes to its provider.
 

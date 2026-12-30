@@ -184,6 +184,15 @@ impl Maisbot {
         Some(h_flex().w_full().gap_2().flex_wrap().children(pictures).children(reading))
     }
 
+    /// Puts pictures of an earlier message to the next one.
+    pub fn reattach(&mut self, ids: &[String]) {
+        for shown in ids.iter().filter_map(|id| self.pictures.known.get(id).cloned().flatten()) {
+            let kind = if shown.format() == ImageFormat::Png { "image/png" } else { "image/jpeg" };
+            let picture = Picture { kind: kind.into(), data: BASE64_STANDARD.encode(shown.bytes()) };
+            self.pictures.attached.push(Attached { shown, picture });
+        }
+    }
+
     /// Asks the hub for a picture that has come into view.
     pub fn load_picture(&mut self, id: &str) {
         let Some(chat) = &self.chat else { return };

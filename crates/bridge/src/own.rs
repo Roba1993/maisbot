@@ -1,14 +1,14 @@
 //! Maisbot's own agent, for model servers of the user. It has four tools for the VM and what the hub offers, keeps the
 //! chat itself, and says little to the model, because local models have little room.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use maisbot_protocol::{AgentEvent, ModelServer, Turn, Usage};
+use maisbot_protocol::{AgentEvent, Effort, ModelServer, Turn, Usage};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -44,6 +44,19 @@ pub struct Own {
     folder: PathBuf,
     /// Address and name of models that refused pictures.
     blind: Mutex<HashSet<(String, String)>>,
+    /// The same for models that do not know how long they should think: how many ways of `think` they refused.
+    simple: Mutex<HashMap<(String, String), usize>>,
+}
+
+/// Ways to say how long a model should think. Servers know both, only the first, or none.
+fn think(body: &mut Value, effort: Effort, refused: usize) {
+    if refused < 2 {
+        body["reasoning_effort"] = json!(if effort == Effort::Low { "low" } else { "high" });
+    }
+    if refused < 1 {
+        // Local servers hand this to the model, for example Qwen, which can also answer without thinking.
+        body["chat_template_kwargs"] = json!({"enable_thinking": effort != Effort::Low});
+    }
 }
 
 /// What the model said in one request.
@@ -68,6 +81,8 @@ struct Call {
 /// Why the model gave no answer.
 enum Refused {
     Pictures,
+    /// How long it should think.
+    Effort,
     TooLong,
     /// It only thought, without an end.
     Circles,
@@ -301,6 +316,7 @@ struct Talk<'a> {
     system: String,
     tools: Vec<Value>,
     context: usize,
+    effort: Option<Effort>,
 }
 
 impl Own {
@@ -312,7 +328,7 @@ impl Own {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()?;
-        Ok(Self { http, folder, blind: Default::default() })
+        Ok(Self { http, folder, blind: Default::default(), simple: Default::default() })
     }
 
     async fn ask(&self, talk: &Talk<'_>, chat: &[Value], tools: bool, mut show: impl FnMut(String)) -> Result<Answer, Refused> {
@@ -322,6 +338,11 @@ impl Own {
             json!({"model": talk.model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}});
         if tools && !talk.tools.is_empty() {
             body["tools"] = json!(talk.tools);
+        }
+        let eyes = (talk.server.address.clone(), talk.model.to_owned());
+        let refused = self.simple.lock().unwrap().get(&eyes).copied().unwrap_or(0);
+        if let Some(effort) = talk.effort {
+            think(&mut body, effort, refused);
         }
         let mut call = self
             .http
@@ -344,6 +365,10 @@ impl Own {
             return Err(match () {
                 () if says(&["context length", "context size", "context window", "maximum context", "too long", "n_ctx"]) => {
                     Refused::TooLong
+                }
+                () if talk.effort.is_some() && refused < 2 && matches!(status.as_u16(), 400 | 422) => {
+                    self.simple.lock().unwrap().insert(eyes, refused + 1);
+                    Refused::Effort
                 }
                 // Servers say this in many ways, so with pictures every refusal of the request counts.
                 () if pictures && (status.is_server_error() || matches!(status.as_u16(), 400 | 404 | 415 | 422)) => {
@@ -426,7 +451,7 @@ impl Own {
              wishes of the user, decisions, which files matter and what was changed, what was learned, and what comes next. Only \
              write the summary.\n\n{story}"
         );
-        let talk = Talk { system: "You write exact and short summaries.".into(), tools: Vec::new(), ..*talk };
+        let talk = Talk { system: "You write exact and short summaries.".into(), tools: Vec::new(), effort: None, ..*talk };
         let summary = match self.ask(&talk, &[user(&wish, Vec::new())], false, |_| {}).await {
             Ok(answer) if !answer.text.trim().is_empty() => answer.text,
             // The end of the story is better than nothing.
@@ -478,6 +503,7 @@ impl Own {
             system: system.trim_end().into(),
             tools: tools.into_iter().map(function).collect(),
             context: server.context.map_or(CONTEXT, |context| context as usize),
+            effort: turn.effort,
         };
 
         let (thread, mut chat) = match &turn.thread {
@@ -499,20 +525,22 @@ impl Own {
 
         let eyes = (server.address.clone(), model.to_owned());
         let (mut usage, mut known, mut last, mut repeats) = (Usage::default(), 0, Vec::new(), 0);
-        let (mut squeezed, mut circles) = (false, 0);
+        let (mut squeezed, mut circles, mut empty) = (false, 0, false);
         for _ in 0..ROUNDS {
             const DECIDE: &str = "[You thought for very long without doing anything. Decide now: use a tool or answer.]";
+            const GO_ON: &str = "[Your answer was empty. Do the next step, or say in a sentence what you did.]";
             const UNSEEN: &str = "[a picture that you cannot see, because this model takes no pictures; tell the user]";
             let blind = self.blind.lock().unwrap().contains(&eyes);
             if blind && without_pictures(&mut chat, UNSEEN) {
                 send.send(AgentEvent::Note { text: format!("the model {model} cannot see pictures") });
             }
             self.fit(&talk, &mut chat, known, false, send).await?;
-            if circles > 0 {
-                chat.push(user(DECIDE, Vec::new()));
+            let hint = if circles > 0 { Some(DECIDE) } else { empty.then_some(GO_ON) };
+            if let Some(hint) = hint {
+                chat.push(user(hint, Vec::new()));
             }
             let answer = self.ask(&talk, &chat, true, |text| send.send(AgentEvent::Delta { text })).await;
-            if circles > 0 {
+            if hint.is_some() {
                 chat.pop();
             }
             let answer = match answer {
@@ -525,6 +553,8 @@ impl Own {
                     continue;
                 }
                 Err(Refused::Circles) => bail!("{model} only thinks in circles; try a smaller step or another model"),
+                // At most twice; then nothing about it is said any more.
+                Err(Refused::Effort) => continue,
                 Err(Refused::Pictures) if !blind => {
                     self.blind.lock().unwrap().insert(eyes.clone());
                     continue;
@@ -540,6 +570,16 @@ impl Own {
             (squeezed, circles) = (false, 0);
             let new = answer.usage.unwrap_or_default();
             (usage.input, usage.output) = (usage.input + new.input, usage.output + new.output);
+            let nothing = answer.calls.is_empty() && answer.text.trim().is_empty() && !answer.cut;
+            if nothing && !empty {
+                // Small models do that after a step. It stays out of the chat, so that they do not repeat it.
+                empty = true;
+                continue;
+            }
+            empty = false;
+            if nothing {
+                bail!("the model gave an empty answer");
+            }
             chat.push(answer.message());
             store(&self.folder, &thread, &chat)?;
             if !answer.text.trim().is_empty() {
@@ -548,9 +588,6 @@ impl Own {
             if answer.calls.is_empty() {
                 if answer.cut {
                     bail!("the answer broke off, because the model has no more room; give it more context");
-                }
-                if answer.text.trim().is_empty() {
-                    bail!("the model gave an empty answer");
                 }
                 send.send(AgentEvent::Done { usage });
                 return Ok(());
@@ -562,9 +599,11 @@ impl Own {
             if repeats >= REPEATS {
                 bail!("the model does the same thing again and again: {}", answer.calls[0].name);
             }
-            let (mut seen, before) = (Vec::new(), chat.len());
+            let (mut seen, before, mut asked) = (Vec::new(), chat.len(), false);
             for call in &answer.calls {
                 let (mut text, pictures) = self.run(offers, access, call, send).await;
+                // The next message is the answer. Small models would go on without it.
+                asked |= matches!(&*call.name, "ask_user" | "propose_plan") && !text.starts_with("Error:");
                 if repeats >= 2 {
                     text.push_str("\n\n[You did exactly this several times. The result will not change; do something else.]");
                 }
@@ -578,6 +617,10 @@ impl Own {
                 chat.push(user("The picture of the last tool:", seen));
             }
             store(&self.folder, &thread, &chat)?;
+            if asked {
+                send.send(AgentEvent::Done { usage });
+                return Ok(());
+            }
             known = if new.input > 0 { (new.input + new.output) as usize + sizes(&chat[before..]) } else { 0 };
             last = answer.calls;
         }
@@ -588,6 +631,19 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_less_about_thinking_after_each_refusal() {
+        let said = |effort, refused| {
+            let mut body = json!({});
+            think(&mut body, effort, refused);
+            body
+        };
+        let all = json!({"reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": false}});
+        assert_eq!(said(Effort::Low, 0), all);
+        assert_eq!(said(Effort::Max, 1), json!({"reasoning_effort": "high"}));
+        assert_eq!(said(Effort::High, 2), json!({}));
+    }
 
     fn read(events: &[Value]) -> (Answer, String) {
         let (mut answer, mut visible, mut shown) = (Answer::default(), Visible::default(), String::new());

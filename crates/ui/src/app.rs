@@ -44,6 +44,7 @@ use crate::{
     speech::Speech,
     start::Start,
     switches::Whose,
+    talk::{Ways, Wishes},
     tasks::TasksView,
     text::Language,
     views::{Seen, Tabs, View},
@@ -66,6 +67,10 @@ pub enum Pending {
     /// The new session gets this message.
     Start {
         message: String,
+    },
+    /// A copy of a session, with the message that it was made before.
+    Forked {
+        text: String,
     },
     /// The session has another device now.
     Moved,
@@ -197,6 +202,7 @@ pub struct Maisbot {
     pub hub: Entity<InputState>,
     pub message: Entity<TextareaState>,
     pub pictures: Pictures,
+    pub wishes: Wishes,
     pub speech: Speech,
     pub error: Option<SharedString>,
     /// What devices and VMs use, with the last minutes.
@@ -289,6 +295,7 @@ impl Maisbot {
             start_tools: BTreeMap::new(),
             hub,
             message,
+            wishes: Default::default(),
             pictures: Pictures::default(),
             speech: Speech::default(),
             error: None,
@@ -438,10 +445,18 @@ impl Maisbot {
             }
             ServerMessage::Records { session, records } => {
                 if let Some(chat) = self.chat.as_mut().filter(|chat| chat.session == session) {
+                    let mut back = false;
                     for record in records {
+                        if let Some(new) = chat.after(&record) {
+                            (*chat, back) = (new, true);
+                            break;
+                        }
                         chat.add(record, cx);
                     }
                     chat.show_goal();
+                    if back {
+                        self.follow();
+                    }
                 }
             }
             ServerMessage::Draft { session, number, text } => {
@@ -466,6 +481,7 @@ impl Maisbot {
             }
             ServerMessage::Answer { id, result } => match (self.pending.remove(&id), result) {
                 (Some(Pending::Start { message }), Ok(Reply::Created(id))) => self.started(id, message, window, cx),
+                (Some(Pending::Forked { text }), Ok(Reply::Created(id))) => self.forked(id, text, window, cx),
                 (Some(Pending::Diff { session }), result) => {
                     let again = self.loading.take() == Some(true);
                     if self.chat.as_ref().is_some_and(|chat| chat.session == session) {
@@ -647,6 +663,7 @@ impl Maisbot {
             self.stop_reading(cx);
             self.speech.keep();
             self.chat = Some(Chat::new(session));
+            self.wishes.plan = false;
             self.pictures.forget();
             self.tasks.close();
             self.automations.close();
@@ -686,7 +703,10 @@ impl Maisbot {
         let Some(ai) = self.chosen_ai() else { return };
         chat.scroll_to_end();
         let (session, ai, model) = (chat.session.clone(), ai.id.clone(), self.chosen_model(ai));
-        let request = TurnRequest { session, ai, model, prompt, pictures: self.pictures.take() };
+        // The planner plans in any case.
+        let plan = self.wishes.plan && !self.current().is_some_and(|info| info.planner);
+        let effort = self.wishes.effort;
+        let request = TurnRequest { session, ai, model, prompt, pictures: self.pictures.take(), effort, plan };
         self.error = None;
         self.show_tab(View::Chat);
         self.call(Call::Send(request), Pending::Nothing);
@@ -1306,6 +1326,7 @@ impl Maisbot {
             button
                 .on_click(cx.listener(move |this, _, _, _| this.call(Call::Stop { session: session.clone() }, Pending::Nothing)))
         });
+        let plans = self.starting().is_none() && self.current().is_some_and(|info| info.planner);
         let session = self.chat.as_ref().map(|chat| Whose::Session(chat.session.clone()));
         let whose = self.starting().map(Whose::Next).or(session);
         let label = if matches!(self.starting(), Some(Start::Session(_))) { "start_session" } else { "send" };
@@ -1340,6 +1361,8 @@ impl Maisbot {
                     .flex_wrap()
                     .children(model.then(|| self.model_button(cx)).flatten())
                     .children(whose.and_then(|whose| self.tools_button(whose, cx)))
+                    .children(model.then(|| self.effort_button(cx)))
+                    .children((!plans).then(|| self.plan_button(cx)))
                     .child(div().flex_1())
                     .children(stop)
                     .child(self.picture_button(cx))
@@ -1359,9 +1382,10 @@ impl Maisbot {
     fn render_chat(&self, cx: &mut Context<Self>) -> Div {
         let Some(chat) = &self.chat else { return div() };
         let busy = self.current().is_some_and(|info| info.working || info.waiting > 0);
+        let files = self.current().is_some_and(|info| self.has_machine(&info.project));
         let works = self.current().is_some_and(|info| info.working) && !chat.is_lively();
         let works = works.then(|| {
-            let line = h_flex().w_full().max_w(scaled(820.)).mx_auto().px_4().py_1().gap_2();
+            let line = h_flex().w_full().max_w(scaled(820.)).px_4().py_1().gap_2();
             line.child(Spinner::new().small()).child(self.hint(self.language.get("works"), cx))
         });
         let composer = self.may_edit().then(|| {
@@ -1372,12 +1396,20 @@ impl Maisbot {
         let history = if planner && chat.is_empty() {
             self.render_new_plan(cx).into_any_element()
         } else {
-            chat.render(self.language, self.may_edit(), self.speech.reading(), self.known_pictures(), cx).into_any_element()
+            let ways = Ways { files, back: self.may_edit() && !busy, fork: self.may_edit() && !planner };
+            chat.render(self.language, self.may_edit(), ways, self.speech.reading(), self.known_pictures(), cx).into_any_element()
         };
         let tasks = if planner { self.render_task_bar(cx) } else { None };
         let archived = self.current().is_some_and(|info| info.archived);
         let archived = archived.then(|| self.hint(self.language.get("is_archived"), cx).w_full().px_4().py_1());
-        let below = v_flex().w_full().flex_none().children(works).children(tasks).children(archived).children(composer);
+        let below = v_flex()
+            .w_full()
+            .flex_none()
+            .children(works)
+            .children(self.render_steps(cx))
+            .children(tasks)
+            .children(archived)
+            .children(composer);
         v_flex().size_full().min_w_0().child(history).child(below)
     }
 }

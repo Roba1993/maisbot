@@ -118,6 +118,8 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::AwaitProof
                                 | Call::FindModels { .. }
                                 | Call::MoveSession { .. }
+                                | Call::GoBack { .. }
+                                | Call::Fork { .. }
                                 | Call::InVm { .. }
                                 | Call::StartTasks { .. }
                                 | Call::Search { .. }
@@ -262,6 +264,11 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.move_session(who, &session, &device).await?;
             Reply::Nothing
         }
+        Call::GoBack { session, to, files } => {
+            hub.go_back(who, &session, to, files).await?;
+            Reply::Nothing
+        }
+        Call::Fork { session, to } => Reply::Created(hub.fork(who, &session, to).await?),
         Call::DeleteSession { session } => {
             hub.delete_session(who, &session).await?;
             Reply::Nothing
@@ -499,7 +506,9 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
     {
         let state = hub.state.lock().unwrap();
         for session in &mut sessions {
-            session.asks = state.permissions.open.values().any(|question| question.session == session.id);
+            session.asks = state.permissions.open.values().any(|question| question.session == session.id)
+                // Its next answer may settle it.
+                || (session.asks && !session.working && session.waiting == 0);
         }
     }
     let mut projects = hub.db.projects(&who.user)?;

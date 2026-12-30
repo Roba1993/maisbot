@@ -10,7 +10,7 @@ use std::{
 
 use crate::{Events, Settings, TOOL_TIMEOUT, show};
 use anyhow::{Context, Result, anyhow, bail};
-use maisbot_protocol::{Account, Agent, AgentEvent, AiLogin, Limit, LoginWay, Model, Picture, Turn, Usage};
+use maisbot_protocol::{Account, Agent, AgentEvent, AiLogin, Effort, Limit, LoginWay, Model, Picture, Turn, Usage};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -23,6 +23,8 @@ type Shared<T> = Arc<Mutex<T>>;
 pub struct Codex {
     settings: Settings,
     server: tokio::sync::Mutex<Option<Arc<Server>>>,
+    /// By model, as Codex told it last.
+    efforts: Shared<HashMap<String, Efforts>>,
 }
 
 /// Version of the hub's tools, whether there is a VM, and whether there is the web.
@@ -264,11 +266,37 @@ fn limits(answer: &Value) -> Vec<Limit> {
     [limit("primary"), limit("secondary")].into_iter().flatten().collect()
 }
 
+/// How long a model can think, from short to long.
+struct Efforts {
+    usual: String,
+    options: Vec<String>,
+}
+
+impl Efforts {
+    fn level(&self, wanted: Option<Effort>) -> &str {
+        let first = |names: &[&'static str]| names.iter().copied().find(|name| self.options.iter().any(|option| option == name));
+        let found = match wanted {
+            None => None,
+            Some(Effort::Low) => first(&["low", "minimal"]),
+            Some(Effort::High) => first(&["high"]),
+            Some(Effort::Max) => first(&["max", "xhigh", "high"]),
+        };
+        found.unwrap_or(&self.usual)
+    }
+}
+
 impl Codex {
     /// Models that the user's account offers, and the name of the usual one.
     pub async fn models(&self) -> Result<(Vec<Model>, Option<String>)> {
         let answer = self.server().await?.request("model/list", json!({})).await?;
         let models = answer["data"].as_array().context("no models")?;
+        let efforts = models.iter().filter_map(|model| {
+            let options = model["supportedReasoningEfforts"].as_array()?.iter();
+            let options = options.filter_map(|option| option["reasoningEffort"].as_str().map(Into::into)).collect();
+            let usual = model["defaultReasoningEffort"].as_str()?.to_owned();
+            Some((model["model"].as_str()?.to_owned(), Efforts { usual, options }))
+        });
+        *self.efforts.lock().unwrap() = efforts.collect();
         let usual = models.iter().find(|model| model["isDefault"] == true).and_then(|model| model["model"].as_str());
         let models = models.iter().filter_map(|model| {
             let name = model["model"].as_str()?;
@@ -331,7 +359,7 @@ impl Codex {
     }
 
     pub fn new(settings: Settings) -> Self {
-        Self { settings, server: Default::default() }
+        Self { settings, server: Default::default(), efforts: Default::default() }
     }
 
     async fn server(&self) -> Result<Arc<Server>> {
@@ -410,6 +438,10 @@ impl Codex {
         let mut input = json!({"threadId": thread, "environments": [], "input": parts});
         if let Some(model) = &turn.model {
             input["model"] = json!(model);
+            // Codex keeps it for the next turns, so the usual one has to be said too.
+            if let Some(efforts) = self.efforts.lock().unwrap().get(model) {
+                input["effort"] = json!(efforts.level(turn.effort));
+            }
         }
         let answer = server.request("turn/start", input).await?;
         running.turn = answer["turn"]["id"].as_str().map(Into::into);

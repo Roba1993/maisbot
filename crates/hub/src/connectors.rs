@@ -36,7 +36,7 @@ use crate::{
     git, oauth, own,
     plugins::{self, Plugin},
     runner_link::Link,
-    services, tasks,
+    services, talk, tasks,
 };
 
 /// A server that starts in a VM may have to download itself first.
@@ -84,6 +84,8 @@ enum Source {
     Machine,
     /// What the planner of a project works with.
     Planner,
+    /// How every agent asks and tells the user something.
+    Talk,
 }
 
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -406,8 +408,10 @@ impl Toolbox {
             (None, true) => (Source::Planner, tasks::tools()),
             (None, false) => (Source::Machine, Vec::new()),
         };
+        let talk = Arc::new(Source::Talk);
+        let talk = talk::tools(planner).into_iter().map(|tool| (tool, talk.clone(), true));
         let source = Arc::new(own.0);
-        for tool in own.1 {
+        for (tool, source, direct) in talk.chain(own.1.into_iter().map(|tool| (tool, source.clone(), planner))) {
             used.insert(tool.name.into());
             toolbox.offers.push(Offer {
                 ask: AskWhen::Never,
@@ -418,8 +422,8 @@ impl Toolbox {
                 owner: owner.clone(),
                 spec: ToolSpec { name: tool.name.into(), description: tool.description.into(), schema: tool.schema.to_string() },
                 name: tool.name.into(),
-                source: source.clone(),
-                direct: planner,
+                source,
+                direct,
             });
         }
         // Chats manage projects and sessions, a planner those of its project. An own connector for this comes with own settings.
@@ -527,10 +531,10 @@ impl Toolbox {
         lines.join("\n")
     }
 
-    /// Agents without a VM have no command, so they get these two instead of all tools, which would fill their memory.
-    pub fn chat_tools(&self) -> Vec<ToolSpec> {
+    /// The tools that an agent gets directly. Those without a VM have no command, so they get these two instead of all tools, which would fill their memory.
+    pub fn chat_tools(&self, machine: bool) -> Vec<ToolSpec> {
         let direct: Vec<_> = self.offers.iter().filter(|offer| offer.direct).map(|offer| offer.spec.clone()).collect();
-        if direct.len() == self.offers.len() {
+        if machine || direct.len() == self.offers.len() {
             return direct;
         }
         let tool = |name: &str, description: String, schema: Value| ToolSpec {
@@ -657,10 +661,11 @@ impl Hub {
                 Source::Plugin(stored, plugin) => {
                     return plugins::call_tool(self, stored, plugin, session, &offer.name, Value::Object(arguments)).await;
                 }
-                own @ (Source::Machine | Source::Planner) => {
+                own @ (Source::Machine | Source::Planner | Source::Talk) => {
                     let arguments = Value::Object(arguments);
                     let result = match own {
                         Source::Planner => tasks::call(self, session, &offer.name, &arguments).await,
+                        Source::Talk => talk::call(self, (session, turn), &offer.name, &arguments),
                         _ => services::call(self, session, &offer.name, &arguments).await,
                     };
                     return match result {

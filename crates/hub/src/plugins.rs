@@ -598,7 +598,14 @@ fn on_time() -> Any | Error { ret maisbot::log("time"); }
         let session = session.rsplit(' ').next().unwrap();
         hub.db.set_connector(&stored(&who.user, EXAMPLE)).unwrap();
         let clock = tokio::spawn(clock(hub.clone(), Duration::from_millis(5)));
-        let turn = TurnRow { id: 1, session: session.into(), ai: "codex".into(), model: None, prompt: "x".into() };
+        let turn = TurnRow {
+            id: 1,
+            session: session.into(),
+            ai: "codex".into(),
+            model: None,
+            prompt: "x".into(),
+            wish: Default::default(),
+        };
         task_ended(&hub, &turn, &Entry::Stopped);
         for _ in 0..200 {
             if hub.plugins.lines("p").len() > 1 {

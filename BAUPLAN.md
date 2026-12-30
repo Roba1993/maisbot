@@ -472,3 +472,21 @@ Mit einem echten Abo von Claude oder Codex ist es noch nicht ausprobiert.
 - **Mehrere Browser:** bis zu drei je VM, jeder mit eigenen Logins, zum Beispiel für zwei Nutzer eines Chats. Die KI erreicht sie
   mit `browser 2 …`.
 - Was in der VM zu sehen ist, fragt die Oberfläche nur, während die KI arbeitet oder der Nutzer selbst in der VM ist.
+
+## 28. Zurück, Rückfragen und Nachdenken
+
+**Stand 2026-12-30:** umgesetzt und mit einem lokalen Modell (Qwen 3 VL 8B) in einer echten VM ausprobiert.
+
+- **Zurück:** Unter jeder eigenen Nachricht führt ein Knopf hierher zurück, mit den Dateien oder nur im Chat. Die alte Nachricht
+  steht dann zum Ändern im Feld. Gelöscht wird nichts: Einträge bekommen die Marke `gone`, der Stand der Dateien davor bleibt als
+  Nummer unter Änderungen. Auch Branch und HEAD gehen zurück. Ignorierte Dateien und laufende Programme bleiben, wie sie sind.
+- Die KIs beginnen danach einen neuen eigenen Chat und bekommen den gekürzten Verlauf vom Hub, alle auf demselben Weg.
+- **Abzweigen:** eine neue Session mit dem Chat und den Dateien von dort. Verbrauch zählt dabei nicht doppelt.
+- **Rückfragen, Plan, Schritte:** drei Werkzeuge für alle KIs: `ask_user`, `propose_plan` und `steps`. Eine Frage beendet die
+  Antwort, und die nächste Nachricht beantwortet sie. So wartet nichts, belegt nichts und übersteht jeden Neustart. Der eigene
+  Agent hält nach einer Frage von selbst an, weil kleine Modelle sonst weitermachen.
+- **Erst planen:** Bis zum Knopf „Umsetzen“ lehnt die Brücke `Write` und `Edit` ab. Befehle sperrt sie nicht, die KI wird nur
+  gebeten, damit nichts zu ändern.
+- Eine Aufgabe des Planers mit offener Frage gilt weiter als laufend.
+- **Nachdenken:** Kurz, Normal, Gründlich, Maximal. Claude bekommt `--effort`, Codex `effort`, eigene Server `reasoning_effort` und
+  `enable_thinking`. Lehnt ein Server das ab, lässt der Agent es weg. Manche Modelle beachten es nicht.

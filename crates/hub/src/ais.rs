@@ -13,7 +13,7 @@ use crate::{
     ApiError, Hub,
     auth::{Caller, denied},
     bad_request, check_model, check_name,
-    db::{TurnRow, new_id},
+    db::{TurnRow, Wish, new_id},
 };
 
 /// Most models of one AI. Some providers offer hundreds.
@@ -200,12 +200,13 @@ impl Hub {
         if !ai.enabled {
             return Err(bad_request("this AI is turned off"));
         }
+        let wish = Wish { effort: request.effort, plan: request.plan };
         let usual = ai.preferred().map(|model| model.name.as_str()).or(ai.standard.as_deref());
         let model = request.model.as_deref().or(usual);
         if ai.is_own() && model.is_none() {
             return Err(bad_request("choose a model"));
         }
-        Ok(self.db.queue_turn(&request.session, (&ai.id, &ai.name), model, &request.prompt, &request.pictures, by)?)
+        Ok(self.db.queue_turn(&request.session, (&ai.id, &ai.name), model, &request.prompt, &request.pictures, by, wish)?)
     }
 
     /// Which program works for a turn, and with whose models.
@@ -418,7 +419,7 @@ mod tests {
         let ask = |kind: &str, data: &str| {
             let pictures = vec![Picture { kind: kind.into(), data: data.into() }];
             hub.queue(
-                &TurnRequest { session: session.clone(), ai: CODEX.into(), model: None, prompt: String::new(), pictures },
+                &TurnRequest { session: session.clone(), ai: CODEX.into(), model: None, pictures, ..Default::default() },
                 None,
             )
         };
@@ -446,7 +447,7 @@ mod tests {
                     ai: ai.into(),
                     model: model.map(Into::into),
                     prompt: "x".into(),
-                    pictures: Vec::new(),
+                    ..Default::default()
                 },
                 None,
             )

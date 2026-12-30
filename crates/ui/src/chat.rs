@@ -17,13 +17,18 @@ use crate::{
     look::{CODE, scaled},
     panels::short,
     pictures::small as small_picture,
+    talk::{self, Ways},
     text::Language,
 };
+
+/// Their calls are shown as what they mean.
+const SHOWN: [&str; 3] = ["ask_user", "propose_plan", "steps"];
 
 #[derive(Clone)]
 enum Item {
     User {
         seq: i64,
+        source: SharedString,
         text: Entity<TextViewState>,
         /// Their ids.
         pictures: Vec<String>,
@@ -42,6 +47,8 @@ enum Item {
     Tools { steps: Rc<Vec<Step>>, open: bool },
     /// A tool that waits for the user, or what the user answered.
     Ask { id: String, tool: SharedString, detail: SharedString, answer: Answer },
+    /// What the AI wants to know, or a plan. `open` until the next message.
+    Question { text: Entity<TextViewState>, options: Vec<SharedString>, plan: bool, open: bool },
     /// The key of a text and what follows it.
     Line { key: &'static str, detail: SharedString, bad: bool },
 }
@@ -101,6 +108,10 @@ pub struct Chat {
     /// The AI that works or worked last, and the one whose name was shown last.
     ai: SharedString,
     named: SharedString,
+    /// The steps of the AI and the number of the current one.
+    steps: Option<(Vec<SharedString>, usize)>,
+    /// The user went back with this entry, and the history is on its way again. What comes before that is old.
+    again: Option<i64>,
 }
 
 /// Longer lines are hard to read.
@@ -199,6 +210,37 @@ impl Chat {
             goal: None,
             ai: Default::default(),
             named: Default::default(),
+            steps: None,
+            again: None,
+        }
+    }
+
+    /// An empty one for the same session if the user went back before something that is shown.
+    pub fn after(&self, record: &Record) -> Option<Self> {
+        let Entry::Back { to } = record.entry else { return None };
+        let shown = self.items.iter().any(|item| matches!(item, Item::User { seq, .. } if *seq == to));
+        shown.then(|| Self { again: Some(record.seq), ..Self::new(self.session.clone()) })
+    }
+
+    /// Text and pictures of a message.
+    pub fn message(&self, wanted: i64) -> Option<(String, Vec<String>)> {
+        self.items.iter().find_map(|item| match item {
+            Item::User { seq, source, pictures, .. } if *seq == wanted => Some((source.to_string(), pictures.clone())),
+            _ => None,
+        })
+    }
+
+    pub fn steps(&self) -> Option<(&[SharedString], usize)> {
+        self.steps.as_ref().map(|(steps, current)| (steps.as_slice(), *current))
+    }
+
+    /// The next message answers it.
+    fn close_question(&mut self) {
+        for (ix, item) in self.items.iter_mut().enumerate().rev().take(40) {
+            if let Item::Question { open: open @ true, .. } = item {
+                *open = false;
+                self.list.splice(ix..ix + 1, 1);
+            }
         }
     }
 
@@ -283,9 +325,10 @@ impl Chat {
     }
 
     pub fn add(&mut self, record: Record, cx: &mut Context<Maisbot>) {
-        if record.seq <= self.last {
+        if self.again.is_some_and(|back| record.seq > back) || record.seq <= self.last {
             return;
         }
+        self.again = None;
         self.last = record.seq;
         if record.entry.is_end() {
             self.answer(None, Answer::Never);
@@ -295,6 +338,10 @@ impl Chat {
         }
         if matches!(record.entry, Entry::Text { .. } | Entry::Tool { .. }) {
             self.name_ai();
+        }
+        if matches!(record.entry, Entry::User { .. }) {
+            self.close_question();
+            self.steps = None;
         }
         let mut markdown = |text: &str| cx.new(|cx| TextViewState::markdown(text, cx));
         let line = |key, detail: String, bad| Item::Line { key, detail: detail.into(), bad };
@@ -313,6 +360,7 @@ impl Chat {
                 } else {
                     Item::User {
                         seq: record.seq,
+                        source: text.clone().into(),
                         text: markdown(&text.replace('\n', "  \n")),
                         pictures,
                         by: by.map(|by| if by == "automation" { "automatic" } else { "from_plan" }),
@@ -332,6 +380,19 @@ impl Chat {
                 self.fold_steps();
                 Item::Text { seq: record.seq, text: text_view, source: text.into() }
             }
+            Entry::Tool { name, .. } if SHOWN.contains(&&*name) => return self.drop_draft(),
+            Entry::Question { text, options, plan } => {
+                let text = markdown(&text);
+                self.name_ai();
+                self.fold_steps();
+                Item::Question { text, options: options.into_iter().map(Into::into).collect(), plan, open: true }
+            }
+            Entry::Steps { steps, current } => {
+                let steps: Vec<_> = steps.into_iter().map(Into::into).collect();
+                self.steps = (current <= steps.len()).then_some((steps, current));
+                return;
+            }
+            Entry::Back { .. } => return,
             Entry::Tool { name, detail, id, more } => {
                 self.drop_draft();
                 // Older entries have no output.
@@ -357,6 +418,8 @@ impl Chat {
             Entry::Waiting { reason } => line("waiting", reason, false),
             Entry::Saved { number, files } => line("files_saved", format!("{files}|{number}"), false),
             Entry::Note { text } => line("", text, false),
+            // A copied one.
+            Entry::Done { usage } if usage.output == 0 => return,
             Entry::Done { usage } => line("done", format!("{} → {} Tokens", short(usage.input), short(usage.output)), false),
             Entry::Failed { error } => line("failed", error, true),
             Entry::Stopped => line("stopped", String::new(), false),
@@ -421,6 +484,7 @@ impl Chat {
         &self,
         language: Language,
         may_answer: bool,
+        ways: Ways,
         reading: Option<(i64, bool)>,
         pictures: HashMap<String, Arc<Image>>,
         cx: &mut Context<Maisbot>,
@@ -433,7 +497,7 @@ impl Chat {
             let small = || div().text_sm().text_color(theme.muted_foreground);
             match &items[ix] {
                 Item::Name(name) => row.pt_3().child(small().child(name.clone())).into_any_element(),
-                Item::User { text, pictures: ids, by, .. } => row
+                Item::User { seq, text, pictures: ids, by, .. } => row
                     .py_3()
                     .items_end()
                     .children(by.map(|by| div().px_4().text_xs().text_color(theme.muted_foreground).child(language.get(by))))
@@ -459,6 +523,7 @@ impl Chat {
                                 message.child(h_flex().gap_2().flex_wrap().children(frames))
                             }),
                     )
+                    .children(talk::back_button(ix, *seq, ways, language, maisbot.clone()))
                     .into_any_element(),
                 Item::Text { seq, source, text } => {
                     let (seq, source, maisbot) = (*seq, source.clone(), maisbot.clone());
@@ -542,6 +607,10 @@ impl Chat {
                             }),
                     )
                     .into_any_element()
+                }
+                Item::Question { text, options, plan, open } => {
+                    let state = (*plan, *open && may_answer);
+                    row.child(talk::question(ix, text, options, state, language, &maisbot, cx)).into_any_element()
                 }
                 Item::Line { key, detail, bad } => {
                     let text = match (*key, detail.split_once('|')) {

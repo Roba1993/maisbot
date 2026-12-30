@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     Draft, Grant, Hub, command, connectors::Toolbox, db::TurnRow, history::with_missed, plugins, random_code, runner_link::Link,
-    skills, tasks,
+    skills, talk, tasks,
 };
 
 /// Tells an agent without a VM what it is there for.
@@ -180,8 +180,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     for text in problems {
         record(Entry::Note { text })?;
     }
-    // In a VM there is a command for them, which takes less of the agent's memory.
-    let tools = toolbox.version().filter(|_| !machine);
+    let tools = toolbox.version();
     let hint = machine.then(|| command::hint(&toolbox));
     let (toolbox, over) = (Arc::new(toolbox), watch::Sender::new(()));
     let commands = command::serve(hub.clone(), turn.session.clone(), turn.id, toolbox.clone(), over.subscribe());
@@ -213,7 +212,13 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     // Without them the agent can still work.
     let skills = if machine || planner { hub.skills_of(&turn.session).await.unwrap_or_default() } else { Vec::new() };
     let rules = rules(hub, turn, agent).await?;
-    let notes: Vec<_> = own.into_iter().chain(hint).chain(rules).chain(skills::hint(&skills)).collect();
+    let notes: Vec<_> = own
+        .into_iter()
+        .chain(turn.wish.plan.then(|| talk::PLANNING.into()))
+        .chain(hint)
+        .chain(rules)
+        .chain(skills::hint(&skills))
+        .collect();
     let message = Turn {
         id: turn.id,
         session: turn.session.clone(),
@@ -228,6 +233,8 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         rules: Some(notes.join("\n\n")).filter(|notes| !notes.is_empty()),
         tools,
         web,
+        effort: turn.wish.effort,
+        plan: turn.wish.plan,
     };
     if bridge.send(ToBridge::Turn(Box::new(message))).is_err() {
         return Ok(Entry::Interrupted);
