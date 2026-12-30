@@ -215,7 +215,7 @@ mod tests {
         db.end_turn(session, turn, &Entry::Done { usage: Usage { input: 5, output: 5 }, context: None }).unwrap();
         let number = db.last_snapshot(session).unwrap().map_or(0, |last| last.number) + 1;
         let state = Snapshot { number, commit: commit.into(), ..Default::default() };
-        db.add_snapshot(session, Some(turn), &state, 1).unwrap();
+        db.add_snapshot(session, Some(turn), &state, 1, Default::default()).unwrap();
         (turn, seq)
     }
 

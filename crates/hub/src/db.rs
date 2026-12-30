@@ -1502,7 +1502,9 @@ impl Db {
                         AND entry ->> 'type' IN ('done', 'failed', 'stopped', 'interrupted') ORDER BY seq DESC LIMIT 1)
                         IN ('failed', 'interrupted'), 0), s.device, s.planner, s.archived,
                     coalesce((SELECT entry ->> 'type' FROM events WHERE session = s.id AND NOT gone
-                        AND entry ->> 'type' IN ('user', 'question') ORDER BY seq DESC LIMIT 1) = 'question', 0)
+                        AND entry ->> 'type' IN ('user', 'question') ORDER BY seq DESC LIMIT 1) = 'question', 0),
+                    coalesce((SELECT at FROM events WHERE session = s.id AND entry ->> 'type' = 'user'
+                        ORDER BY seq DESC LIMIT 1), s.created)
                  FROM sessions s JOIN members m ON m.project = s.project
                  WHERE m.user = ?1 ORDER BY s.created, s.id",
             )?;
@@ -1522,6 +1524,7 @@ impl Db {
                     planner: row.get(11)?,
                     archived: row.get(12)?,
                     asks: row.get(13)?,
+                    at: row.get(14)?,
                     tools: Default::default(),
                 })
             })?;
@@ -1595,11 +1598,18 @@ impl Db {
         self.read(|connection| Ok(connection.query_row("SELECT base FROM sessions WHERE id = ?1", [session], |row| row.get(0))?))
     }
 
-    pub fn add_snapshot(&self, session: &str, turn: Option<i64>, new: &Snapshot, files: usize) -> Result<()> {
+    pub fn add_snapshot(
+        &self,
+        session: &str,
+        turn: Option<i64>,
+        new: &Snapshot,
+        files: usize,
+        total: maisbot_api::Total,
+    ) -> Result<()> {
         self.write(|tx| {
             let values = params![session, new.number, turn, now(), new.commit, new.head, new.branch];
             tx.execute("INSERT INTO states VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", values)?;
-            append(tx, session, turn, &Entry::Saved { number: new.number, files })?;
+            append(tx, session, turn, &Entry::Saved { number: new.number, files, total: Some(total) })?;
             Ok(())
         })
     }
@@ -1909,7 +1919,7 @@ mod tests {
         let session = db.create_session(&project, "s", Some("d"), None).unwrap();
         let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[], &[], None, Wish::default()).unwrap();
         db.start_next(&session).unwrap();
-        db.add_snapshot(&session, Some(turn), &Snapshot::default(), 1).unwrap();
+        db.add_snapshot(&session, Some(turn), &Snapshot::default(), 1, maisbot_api::Total::default()).unwrap();
         db.end_turn(&session, turn, &Entry::Done { usage: Usage { input: 5, output: 2 }, context: None }).unwrap();
         assert_eq!(db.usage(&user, 0).unwrap()[0].usage, Usage { input: 5, output: 2 });
         assert!(db.usage(&user, i64::MAX).unwrap().is_empty() && db.usage("other", 0).unwrap().is_empty());

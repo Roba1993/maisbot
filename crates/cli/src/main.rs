@@ -146,7 +146,7 @@ fn print(record: &Record) {
         Entry::Output { text, failed: true, .. } => println!("  ! {}", plain(text)),
         Entry::Output { .. } => {}
         Entry::Waiting { reason } => println!("[waiting] {}", plain(reason)),
-        Entry::Saved { number, files } => println!("[saved] state {number}, {files} files changed"),
+        Entry::Saved { number, files, .. } => println!("[saved] state {number}, {files} files changed"),
         Entry::Ask { tool, detail, .. } => {
             println!("[question] may the agent use {}?\n{}", plain(tool), plain(detail));
         }

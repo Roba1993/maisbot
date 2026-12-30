@@ -14,7 +14,7 @@ pub const LOOKS: [&str; 3] = ["system", "light", "dark"];
 pub const SIZES: [u16; 5] = [90, 100, 115, 130, 150];
 
 /// Height of normal text at 100 percent.
-const TEXT: f32 = 16.;
+const TEXT: f32 = 15.;
 /// The same for code.
 pub const CODE: f32 = 13.;
 

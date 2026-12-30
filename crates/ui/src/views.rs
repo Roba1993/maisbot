@@ -3,18 +3,16 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use gpui_kit::component::{
-    Sizable as _,
+    Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
-    tab::{Tab, TabBar},
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
 use maisbot_api::{BROWSERS, Call, InVm, Live, Reply};
 
 use crate::{
     app::{Maisbot, Pending},
-    look::scaled,
     text::Language,
 };
 
@@ -185,40 +183,31 @@ impl Maisbot {
         cx.notify();
     }
 
-    pub fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
+    pub fn render_tabs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let (open, shown, planner) = (self.tab(), self.shown_tabs(), self.is_planner());
         let tabs = shown.iter().map(|view| {
             let view = *view;
-            let tab = Tab::new().label(view.name(planner, self.language));
-            if PROJECT.contains(&view) || ALWAYS.contains(&view) {
-                return tab;
-            }
-            let close = Button::new(SharedString::from(format!("close-{view:?}"))).xsmall().ghost().icon(IconName::X);
-            let close = close.tooltip(self.language.get("close_view")).on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                if view == View::Console {
-                    this.console.clear();
-                    this.tell(Call::CloseConsole);
-                }
-                this.change_tabs(|tabs, vm| tabs.close(view, vm), window, cx);
+            let id = SharedString::from(format!("tab-{view:?}"));
+            let tab = Button::new(id).small().ghost().selected(view == open).label(view.name(planner, self.language));
+            let tab = tab.on_click(cx.listener(move |this, _, window, cx| {
+                this.change_tabs(|tabs, _| tabs.open = view, window, cx);
             }));
-            tab.suffix(div().ml(scaled(-6.)).pr_1().child(close))
+            let closes = !PROJECT.contains(&view) && !ALWAYS.contains(&view);
+            let close = closes.then(|| {
+                let close = Button::new(SharedString::from(format!("close-{view:?}"))).xsmall().ghost().icon(IconName::X);
+                close.tooltip(self.language.get("close_view")).on_click(cx.listener(move |this, _, window, cx| {
+                    if view == View::Console {
+                        this.console.clear();
+                        this.tell(Call::CloseConsole);
+                    }
+                    this.change_tabs(|tabs, vm| tabs.close(view, vm), window, cx);
+                }))
+            });
+            h_flex().flex_none().child(tab).children(close)
         });
-        let bar = TabBar::new("tabs")
-            // Otherwise it grows with its tabs, and nobody can scroll to the last ones.
-            .flex_1()
-            .min_w_0()
-            .selected_index(shown.iter().position(|view| *view == open).unwrap_or_default())
-            .children(tabs.collect::<Vec<_>>())
-            .last_empty_space(div().h_full().flex().items_center().px_1().children(self.render_more(cx)))
-            // The place after the tabs is only drawn together with a suffix.
-            .suffix(div())
-            .on_click(cx.listener(move |this, ix: &usize, window, cx| {
-                if let Some(view) = shown.get(*ix).copied() {
-                    this.change_tabs(|tabs, _| tabs.open = view, window, cx);
-                }
-            }));
-        h_flex().h(scaled(crate::app::TAB_HEIGHT)).flex_1().min_w_0().overflow_hidden().child(bar)
+        let tabs: Vec<_> = tabs.collect();
+        // It gives way so that somebody can scroll to the last ones.
+        h_flex().id("tabs").min_w_0().gap_0p5().overflow_x_scroll().children(tabs).children(self.render_more(cx))
     }
 
     /// The plus behind the tabs.

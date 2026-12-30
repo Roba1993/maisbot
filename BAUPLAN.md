@@ -154,11 +154,11 @@ Passkeys hängen fest an der Adresse. Wähle sie deshalb vor der Einrichtung end
 
 ## 8. Oberfläche
 
-Links steht ein Baum aus Projekten und Sessions mit Status: arbeitet, wartet, fertig, Fehler. Rechts ist immer genau eine Ansicht offen. Jede Session hat eigene Tabs, weil jede ihre eigene VM hat, und merkt sich den offenen:
+Links steht eine Seitenleiste mit Projekten, ihren Sessions und den Chats, zuletzt benutzte oben. Links vor jedem Namen hat der Status einen festen Platz: arbeitet, wartet, fragt, neu, Fehler. Rechts steht, wann dort zuletzt jemand geschrieben hat; unter der Maus kommt an dieser Stelle das Menü. Ganz unten in der Leiste stehen das Gerät, die Auslastung, Hell/Dunkel und die Einstellungen. Rechts daneben ist immer genau eine Ansicht offen, darüber Projekt und Titel und die Tabs. Jede Session hat eigene Tabs, weil jede ihre eigene VM hat, und merkt sich den offenen:
 
 | Tab | Inhalt |
 |---|---|
-| **Chat** | Eigene Nachrichten rechts, die KI links. Text und Schritte erscheinen live; ein Schritt zeigt aufgeklappt Befehl, Änderung und Ausgabe. Stopp-Knopf; angefangener Text bleibt erhalten |
+| **Chat** | Eigene Nachrichten rechts, die KI links. Text und Schritte erscheinen live. Schritte sind kurze Zeilen ohne Kästen: Änderungen an Dateien stehen immer einzeln da, mit der Zahl der Zeilen, alles andere zusammengefasst („3 Dateien gelesen, 1 Befehl"). Aufgeklappt zeigt ein Schritt Befehl, Änderung und Ausgabe. Kopieren und Vorlesen gibt es einmal am Ende der Antwort, mit Dauer und Tokens. Über dem Feld steht, was die Session insgesamt geändert hat. Stopp-Knopf; angefangener Text bleibt erhalten |
 | **Änderungen** | Diff: letzte Antwort, ganze Session oder zwei frei gewählte Stände, mit Zeilenkommentaren |
 | **Dateien** | Alle Dateien der Session zum Lesen |
 | **Browser** | Der Browser der VM zum Zusehen und Bedienen |
@@ -166,7 +166,7 @@ Links steht ein Baum aus Projekten und Sessions mit Status: arbeitet, wartet, fe
 | **Dienste** | Was in der VM weiterläuft: Laufzeit, Port und Ausgabe, starten und stoppen |
 | **Leistung** | Was die VM verbraucht und erreicht |
 
-Das Aussehen folgt Editoren wie Zed: flache Flächen, dünne Linien, kleine Schrift, eine Statuszeile unten. Es gibt eine helle und eine dunkle Fassung, wählbar oder nach dem System. Ein Test prüft in beiden die Lesbarkeit der wichtigsten Farben.
+Das Aussehen folgt Zed und Claude Code: flache Flächen, sehr feine Linien, wenig Kästen, kleine Schrift. Der Text im Chat hat 15 Pixel, alles darum herum 13 oder 11. Chat und Eingabefeld sind gleich breit und stehen in der Mitte. Was man selten braucht, erscheint erst unter der Maus; auf Geräten ohne Maus ist es immer da. Es gibt eine helle und eine dunkle Fassung, wählbar oder nach dem System. Ein Test prüft in beiden die Lesbarkeit der wichtigsten Farben.
 
 Einstellungen sind eine eigene Ansicht mit den Bereichen Allgemein, KIs, Werkzeuge und Zugang. Auf schmalen Bildschirmen wechseln sich Baum und Session ab. Aus Test 2 übernehmen wir:
 

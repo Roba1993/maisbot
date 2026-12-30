@@ -7,17 +7,18 @@ use gpui_kit::component::{
     h_flex,
     spinner::Spinner,
     text::{TextView, TextViewState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use maisbot_api::{Document, Entry, Fill, Memory, Permission, Record};
+use maisbot_api::{Document, Entry, Fill, Memory, Permission, Record, Total};
 
 use crate::{
     app::Maisbot,
     documents,
     look::{CODE, scaled},
     memory::Change,
-    panels::short,
+    panels::{length, short},
     pictures::small as small_picture,
     summary::{Summary, readable},
     talk::{self, Ways},
@@ -68,6 +69,14 @@ enum Item {
     },
     Memory(Change),
     Summary(Summary),
+    /// The end of a turn, with the answer that can be copied or heard.
+    End {
+        answer: Option<(i64, SharedString)>,
+        about: SharedString,
+        /// Everything about its tokens.
+        tokens: SharedString,
+        bad: bool,
+    },
     /// The key of a text and what follows it.
     Line {
         key: &'static str,
@@ -137,12 +146,18 @@ pub struct Chat {
     fills: HashMap<SharedString, Fill>,
     /// The steps of the AI and the number of the current one.
     steps: Option<(Vec<SharedString>, usize)>,
+    /// What the session has changed since its start.
+    pub total: Option<Total>,
+    /// Number of a new state of the files that the next end names.
+    saved: Option<i64>,
+    /// When the last turn began and ended.
+    times: (i64, i64),
     /// The user went back with this entry, and the history is on its way again. What comes before that is old.
     again: Option<i64>,
 }
 
 /// Longer lines are hard to read.
-const WIDTH: f32 = 820.;
+pub const WIDTH: f32 = 820.;
 
 pub fn toggle(maisbot: &WeakEntity<Maisbot>, ix: usize, step: Option<usize>, cx: &mut App) {
     _ = maisbot.update(cx, |this, cx| {
@@ -172,6 +187,58 @@ fn render_code(id: (&'static str, usize), text: &SharedString, change: bool, bad
     }))
 }
 
+/// Added and removed lines in their colors.
+pub fn changed_lines(added: usize, removed: usize, cx: &App) -> Div {
+    let theme = cx.theme();
+    let part = |sign: &str, number: usize, color| {
+        (number > 0).then(|| div().text_color(color).child(SharedString::from(format!("{sign}{number}"))))
+    };
+    h_flex().flex_none().gap_1().children(part("+", added, theme.success)).children(part("−", removed, theme.danger))
+}
+
+/// How long something took.
+fn span(milliseconds: i64) -> String {
+    match milliseconds / 1000 {
+        s @ ..60 => format!("{} s", s.max(1)),
+        s @ 60..600 => format!("{} min {} s", s / 60, s % 60),
+        s => length(s / 60),
+    }
+}
+
+impl Step {
+    fn changes(&self) -> bool {
+        matches!(&*self.name, "Edit" | "Write")
+    }
+
+    /// Lines that it adds and removes. Nobody knows if the middle is missing.
+    fn lines(&self) -> Option<(usize, usize)> {
+        let signs = || self.more.lines().map(|line| line.chars().next());
+        let whole = self.changes() && signs().all(|sign| matches!(sign, Some('+' | '-')));
+        let number = |wanted| signs().filter(|sign| *sign == Some(wanted)).count();
+        whole.then(|| (number('+'), number('-')))
+    }
+}
+
+/// What the steps do that change nothing in the files, in a few words.
+fn in_short(steps: &[Step], language: Language) -> String {
+    const KINDS: [&str; 5] = ["n_read", "n_run", "n_search", "n_page", "n_other"];
+    let kind = |step: &Step| match tool_name(&step.name) {
+        Some("step_read") => 0,
+        Some("step_run") => 1,
+        Some("step_search") => 2,
+        Some("step_page") => 3,
+        _ => 4,
+    };
+    let mut numbers = [0; KINDS.len()];
+    steps.iter().filter(|step| !step.changes()).for_each(|step| numbers[kind(step)] += 1);
+    // "Other" only makes sense beside something.
+    let alone = numbers[..4].iter().all(|number| *number == 0);
+    let words = KINDS.iter().zip(numbers).filter(|(_, number)| *number > 0).map(|(key, number)| {
+        if alone { format!("{number} {}", language.get("tools")).into() } else { language.count(key, number) }
+    });
+    words.collect::<Vec<SharedString>>().join(", ")
+}
+
 fn render_step(
     step: &Step,
     (ix, n): (usize, usize),
@@ -180,48 +247,38 @@ fn render_step(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let state = match step.state {
-        Progress::Runs => Spinner::new().xsmall().color(theme.muted_foreground).into_any_element(),
-        Progress::Done => Icon::new(IconName::Check).xsmall().text_color(theme.success).into_any_element(),
-        Progress::Failed => Icon::new(IconName::X).xsmall().text_color(theme.danger).into_any_element(),
-    };
     let name = tool_name(&step.name).map_or_else(|| step.name.clone(), |key| language.get(key));
     let has_more = !step.more.is_empty() || !step.output.is_empty();
     let place = ix * 1000 + n;
+    let detail = div().min_w_0().truncate().px_1p5().rounded(theme.radius).bg(theme.muted);
+    let detail = detail.font_family(theme.mono_font_family.clone()).text_size(scaled(CODE - 1.)).child(step.detail.clone());
+    let state = match step.state {
+        Progress::Runs => Some(Spinner::new().xsmall().color(theme.muted_foreground).into_any_element()),
+        Progress::Failed => Some(Icon::new(IconName::X).xsmall().text_color(theme.danger).into_any_element()),
+        Progress::Done => None,
+    };
+    let more = has_more.then(|| {
+        let icon = Icon::new(if step.open { IconName::ChevronDown } else { IconName::ChevronRight });
+        icon.xsmall().text_color(theme.muted_foreground)
+    });
+    let maisbot = maisbot.clone();
     let line = h_flex()
         .id(("step", place))
-        .w_full()
+        .max_w_full()
+        .h(scaled(26.))
         .gap_2()
-        .px_2()
-        .py_1()
-        .rounded_md()
         .text_sm()
-        .child(div().flex_none().child(state))
-        .child(div().flex_none().child(name))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(theme.muted_foreground)
-                .font_family(theme.mono_font_family.clone())
-                .text_size(scaled(CODE))
-                .child(step.detail.clone()),
-        );
-    let maisbot = maisbot.clone();
-    let line = line.when(has_more, |line| {
-        let icon = Icon::new(if step.open { IconName::ChevronDown } else { IconName::ChevronRight });
-        line.cursor_pointer()
-            .hover(|line| line.bg(theme.muted))
-            .child(div().flex_none().child(icon.xsmall().text_color(theme.muted_foreground)))
-            .on_click(move |_, _, cx| toggle(&maisbot, ix, Some(n), cx))
-    });
-    let change = matches!(&*step.name, "Edit" | "Write");
-    v_flex().w_full().child(line).when(step.open && has_more, |all| {
-        let input = (!step.more.is_empty()).then(|| render_code(("step-input", place), &step.more, change, false, cx));
+        .child(div().flex_none().text_color(theme.muted_foreground).child(name))
+        .when(!step.detail.is_empty(), |line| line.child(detail))
+        .children(step.lines().map(|(added, removed)| changed_lines(added, removed, cx).text_xs()))
+        .children(state.map(|state| div().flex_none().child(state)))
+        .children(more.map(|more| div().flex_none().child(more)))
+        .when(has_more, |line| line.cursor_pointer().on_click(move |_, _, cx| toggle(&maisbot, ix, Some(n), cx)));
+    v_flex().w_full().items_start().child(line).when(step.open && has_more, |all| {
+        let input = (!step.more.is_empty()).then(|| render_code(("step-input", place), &step.more, step.changes(), false, cx));
         let bad = step.state == Progress::Failed;
         let output = (!step.output.is_empty()).then(|| render_code(("step-output", place), &step.output, false, bad, cx));
-        all.child(v_flex().w_full().pl_6().pb_2().gap_1().children(input).children(output))
+        all.child(v_flex().w_full().pt_1().pb_2().gap_1().children(input).children(output))
     })
 }
 
@@ -240,6 +297,9 @@ impl Chat {
             named: Default::default(),
             fills: HashMap::new(),
             steps: None,
+            total: None,
+            saved: None,
+            times: (0, 0),
             again: None,
         }
     }
@@ -378,6 +438,12 @@ impl Chat {
             self.close_question();
             self.steps = None;
         }
+        match &record.entry {
+            Entry::User { .. } => self.times.0 = record.at.max(self.times.1),
+            entry if entry.is_end() => self.times.1 = record.at,
+            _ => {}
+        }
+        let took = span(record.at - self.times.0);
         let mut markdown = |text: &str| cx.new(|cx| TextViewState::markdown(text, cx));
         let line = |key, detail: String, bad| Item::Line { key, detail: detail.into(), bad };
         let item = match record.entry {
@@ -464,19 +530,31 @@ impl Chat {
                 return self.answer(Some(&id), if allowed { Answer::Allowed } else { Answer::Refused });
             }
             Entry::Waiting { reason } => line("waiting", reason, false),
-            Entry::Saved { number, files } => line("files_saved", format!("{files}|{number}"), false),
+            Entry::Saved { number, total, .. } => {
+                self.total = total.or(self.total);
+                // It is stored right after the turn.
+                let state = format!(" · {} {number}", language.get("state"));
+                if let Some(Item::End { about, .. }) = self.items.last_mut() {
+                    *about = format!("{about}{state}").into();
+                    return self.redraw(self.items.len() - 1);
+                }
+                self.saved = Some(number);
+                return;
+            }
             Entry::Note { text } => line("", text, false),
-            // A copied one.
-            Entry::Done { usage, .. } if usage.output == 0 => return,
             Entry::Done { usage, context } => {
                 if let Some(fill) = context {
                     self.fills.insert(self.ai.clone(), fill);
                 }
-                line("done", format!("{} → {} Tokens", short(usage.input), short(usage.output)), false)
+                // A copied one has no usage.
+                let about = (usage.output > 0).then(|| format!("{took} · {} Tokens", short(usage.output)));
+                let state = self.saved.take().map(|number| format!("{} {number}", language.get("state")));
+                let about = about.into_iter().chain(state).collect::<Vec<_>>().join(" · ");
+                return self.end(about, format!("{} → {} Tokens", short(usage.input), short(usage.output)), false);
             }
-            Entry::Failed { error } => line("failed", error, true),
-            Entry::Stopped => line("stopped", String::new(), false),
-            Entry::Interrupted => line("interrupted", String::new(), true),
+            Entry::Failed { error } => return self.end(format!("{}: {error}", language.get("failed")), String::new(), true),
+            Entry::Stopped => return self.end(language.get("stopped").into(), String::new(), false),
+            Entry::Interrupted => return self.end(language.get("interrupted").into(), String::new(), true),
         };
         self.push(item);
     }
@@ -518,6 +596,18 @@ impl Chat {
         self.list.scroll_to_end();
     }
 
+    /// The line below an answer.
+    fn end(&mut self, about: String, tokens: String, bad: bool) {
+        let turn = self.items.iter().rev().take_while(|item| !matches!(item, Item::User { .. } | Item::End { .. }));
+        let answer = turn.into_iter().find_map(|item| match item {
+            Item::Text { seq, source, .. } if *seq > 0 => Some((*seq, source.clone())),
+            _ => None,
+        });
+        if answer.is_some() || !about.is_empty() {
+            self.push(Item::End { answer, about: about.into(), tokens: tokens.into(), bad });
+        }
+    }
+
     /// Opens or closes a group of steps, or one of them.
     fn toggle(&mut self, ix: usize, step: Option<usize>) {
         if let Some(Item::Summary(summary)) = self.items.get_mut(ix) {
@@ -552,77 +642,100 @@ impl Chat {
         let maisbot = cx.entity().downgrade();
         list(self.list.clone(), move |ix, _, cx| {
             let theme = cx.theme();
-            let row = v_flex().w_full().max_w(scaled(WIDTH)).mx_auto().px_4().py_1();
+            let row = v_flex().w_full().max_w(scaled(WIDTH)).px_4().py_1();
             let small = || div().text_sm().text_color(theme.muted_foreground);
-            match &items[ix] {
+            let item = match &items[ix] {
                 Item::Name(name) => row.pt_3().child(small().child(name.clone())).into_any_element(),
                 Item::User { seq, text, source, pictures: ids, documents, by } => row
+                    .group("message")
                     .py_3()
                     .items_end()
-                    .children(by.map(|by| div().px_4().text_xs().text_color(theme.muted_foreground).child(language.get(by))))
+                    .children(by.map(|by| div().px_3().text_xs().text_color(theme.muted_foreground).child(language.get(by))))
                     .child(
-                        v_flex()
-                            .max_w(relative(0.85))
-                            .px_4()
-                            .py_2()
-                            .gap_2()
-                            .rounded_xl()
-                            .bg(theme.secondary)
-                            .when(!source.is_empty(), |message| message.child(TextView::new(text).selectable(true)))
-                            .when(!documents.is_empty(), |message| {
-                                message.child(documents::buttons(ix, &session, documents, language, &maisbot))
-                            })
-                            .when(!ids.is_empty(), |message| {
-                                let frames = ids.iter().enumerate().map(|(n, id)| {
-                                    let picture = pictures.get(id).cloned();
-                                    if picture.is_none() {
-                                        let (maisbot, id) = (maisbot.clone(), id.clone());
-                                        cx.defer(move |cx| _ = maisbot.update(cx, |this, _| this.load_picture(&id)));
-                                    }
-                                    small_picture(("picture", ix * 100 + n), picture, 160., maisbot.clone(), cx)
-                                });
-                                let frames: Vec<_> = frames.collect();
-                                message.child(h_flex().gap_2().flex_wrap().children(frames))
-                            }),
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .items_end()
+                            .gap_1()
+                            .child(
+                                // Only somebody with a mouse on the message needs it.
+                                div()
+                                    .flex_none()
+                                    .when(!ways.touch, |back| back.invisible().group_hover("message", |back| back.visible()))
+                                    .children(talk::back_button(ix, *seq, ways, language, maisbot.clone())),
+                            )
+                            .child(
+                                v_flex()
+                                    .max_w(relative(0.85))
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_1p5()
+                                    .gap_2()
+                                    .rounded(scaled(10.))
+                                    .bg(theme.muted)
+                                    .when(!source.is_empty(), |message| message.child(TextView::new(text).selectable(true)))
+                                    .when(!documents.is_empty(), |message| {
+                                        message.child(documents::buttons(ix, &session, documents, language, &maisbot))
+                                    })
+                                    .when(!ids.is_empty(), |message| {
+                                        let frames = ids.iter().enumerate().map(|(n, id)| {
+                                            let picture = pictures.get(id).cloned();
+                                            if picture.is_none() {
+                                                let (maisbot, id) = (maisbot.clone(), id.clone());
+                                                cx.defer(move |cx| _ = maisbot.update(cx, |this, _| this.load_picture(&id)));
+                                            }
+                                            small_picture(("picture", ix * 100 + n), picture, 160., maisbot.clone(), cx)
+                                        });
+                                        let frames: Vec<_> = frames.collect();
+                                        message.child(h_flex().gap_2().flex_wrap().children(frames))
+                                    }),
+                            ),
                     )
-                    .children(talk::back_button(ix, *seq, ways, language, maisbot.clone()))
                     .into_any_element(),
-                Item::Text { seq, source, text } => {
-                    let (seq, source, maisbot) = (*seq, source.clone(), maisbot.clone());
-                    let source_to_copy = source.clone();
-                    let state = reading.filter(|(entry, _)| *entry == seq);
-                    let (icon, hint) =
-                        if state.is_some() { (IconName::Square, "read_stop") } else { (IconName::Volume2, "read_aloud") };
-                    let read = Button::new(("read", ix)).xsmall().ghost().icon(Icon::new(icon)).tooltip(language.get(hint));
-                    let read = read.selected(state.is_some_and(|(_, heard)| heard)).on_click(move |_, window, cx| {
-                        _ = maisbot.update(cx, |this, cx| this.read_aloud(seq, source.clone(), window, cx));
+                Item::Text { text, .. } => {
+                    row.child(div().w_full().child(TextView::new(text).selectable(true))).into_any_element()
+                }
+                Item::End { answer, about, tokens, bad } => {
+                    let buttons = answer.clone().map(|(seq, source)| {
+                        let (maisbot, copied) = (maisbot.clone(), source.clone());
+                        let state = reading.filter(|(entry, _)| *entry == seq);
+                        let (icon, hint) =
+                            if state.is_some() { (IconName::Square, "read_stop") } else { (IconName::Volume2, "read_aloud") };
+                        let read = Button::new(("read", ix)).xsmall().ghost().icon(Icon::new(icon)).tooltip(language.get(hint));
+                        let read = read.selected(state.is_some_and(|(_, heard)| heard)).on_click(move |_, window, cx| {
+                            _ = maisbot.update(cx, |this, cx| this.read_aloud(seq, source.clone(), window, cx));
+                        });
+                        let copy = Button::new(("copy", ix)).xsmall().ghost().icon(Icon::new(IconName::Copy));
+                        let copy = copy.tooltip(language.get("copy_text")).on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()));
+                        });
+                        h_flex().flex_none().ml(scaled(-4.)).gap_0p5().child(copy).child(read)
                     });
-                    let copied = source_to_copy;
-                    let copy = Button::new(("copy", ix)).xsmall().ghost().icon(Icon::new(IconName::Copy));
-                    let copy = copy.tooltip(language.get("copy_text")).on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()));
-                    });
-                    // A draft has neither.
-                    let buttons = (seq > 0).then(|| h_flex().gap_1().child(copy).child(read));
-                    row.child(div().w_full().child(TextView::new(text).selectable(true))).children(buttons).into_any_element()
+                    let tokens = tokens.clone();
+                    let about = small().text_xs().id(("end", ix)).min_w_0().child(about.clone());
+                    let about =
+                        about.when(*bad, |line| line.text_sm().text_color(theme.danger)).when(!tokens.is_empty(), |line| {
+                            line.tooltip(move |window, cx| Tooltip::new(tokens.clone()).build(window, cx))
+                        });
+                    row.pb_2().child(h_flex().w_full().gap_2().children(buttons).child(about)).into_any_element()
                 }
                 Item::Tools { steps, open } => {
-                    let several = steps.len() > 1;
-                    let head = several.then(|| {
+                    let quiet = steps.iter().filter(|step| !step.changes()).count();
+                    let head = (quiet > 1).then(|| {
                         let maisbot = maisbot.clone();
                         let icon = Icon::new(if *open { IconName::ChevronDown } else { IconName::ChevronRight });
                         let failed = steps.iter().filter(|step| step.state == Progress::Failed).count();
                         let failed = (failed > 0).then(|| format!(" · {failed} {}", language.get("steps_failed")));
-                        let label = format!("{} {}{}", steps.len(), language.get("tools"), failed.unwrap_or_default());
-                        let button = Button::new(("tools", ix)).small().ghost().icon(icon).label(label);
-                        h_flex().child(button.on_click(move |_, _, cx| toggle(&maisbot, ix, None, cx)))
+                        let label = format!("{}{}", in_short(steps, language), failed.unwrap_or_default());
+                        let head = small().id(("tools", ix)).h(scaled(26.)).flex().items_center().gap_1p5().cursor_pointer();
+                        let head = head.hover(|head| head.text_color(theme.foreground)).child(label).child(icon.xsmall());
+                        head.on_click(move |_, _, cx| toggle(&maisbot, ix, None, cx))
                     });
-                    let shown = if *open || !several { &steps[..] } else { &[] };
-                    let shown = shown.iter().enumerate().map(|(n, step)| render_step(step, (ix, n), &maisbot, language, cx));
+                    // What was changed stays in sight.
+                    let shown = steps.iter().enumerate().filter(|(_, step)| *open || quiet < 2 || step.changes());
+                    let shown = shown.map(|(n, step)| render_step(step, (ix, n), &maisbot, language, cx));
                     let shown: Vec<_> = shown.collect();
-                    row.children(head)
-                        .child(v_flex().w_full().when(several, |steps| steps.pl_3()).children(shown))
-                        .into_any_element()
+                    row.items_start().children(head).children(shown).into_any_element()
                 }
                 Item::Ask { id, tool, detail, answer } => {
                     let button = |name: &'static str, permission: Permission| {
@@ -686,20 +799,51 @@ impl Chat {
                 }
                 Item::Summary(summary) => row.child(summary.render(ix, language, &maisbot, cx)).into_any_element(),
                 Item::Line { key, detail, bad } => {
-                    let text = match (*key, detail.split_once('|')) {
-                        ("files_saved", Some((files, number))) => {
-                            format!("{}: {files}, {} {number}", language.get(key), language.get("state"))
-                        }
+                    let text = match *key {
                         // Some have a translation.
-                        ("", _) => language.get(detail).to_string(),
+                        "" => language.get(detail).to_string(),
                         _ if detail.is_empty() => language.get(key).to_string(),
                         _ => format!("{}: {detail}", language.get(key)),
                     };
                     row.child(small().when(*bad, |line| line.text_color(theme.danger)).child(text)).into_any_element()
                 }
-            }
+            };
+            // The list gives no room at the sides, so an automatic margin does nothing here.
+            h_flex().w_full().justify_center().child(item).into_any_element()
         })
         .flex_1()
         .w_full()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not everything: GPUI has its own `test`.
+    use super::{Language, Progress, Step, in_short, span};
+
+    fn step(name: &str, more: &str) -> Step {
+        let (name, more) = (name.to_owned().into(), more.to_owned().into());
+        let (id, detail, output) = (String::new(), Default::default(), Default::default());
+        Step { id, name, detail, more, output, state: Progress::Done, open: false }
+    }
+
+    #[test]
+    fn steps_are_told_in_short() {
+        let german = Language::find("de");
+        let steps = [step("Read", ""), step("Read", ""), step("Edit", ""), step("Bash", ""), step("shop_find", "")];
+        assert_eq!(in_short(&steps, german), "2 Dateien gelesen, 1 Befehl, 1 weiterer Schritt");
+        assert_eq!(in_short(&steps[4..], german), "1 Schritte");
+    }
+
+    #[test]
+    fn a_change_counts_its_lines_only_if_all_are_there() {
+        assert_eq!(step("Edit", "-a\n+b\n+").lines(), Some((2, 1)));
+        assert_eq!(step("Edit", "-a\n[...]\n+b").lines(), None);
+        assert_eq!(step("Bash", "+a").lines(), None);
+    }
+
+    #[test]
+    fn times_are_short() {
+        assert_eq!([span(0), span(48_300), span(125_000), span(1_500_000)], ["1 s", "48 s", "2 min 5 s", "25 min"]);
     }
 }

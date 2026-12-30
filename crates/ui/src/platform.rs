@@ -311,6 +311,14 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64)
 }
 
+/// Whether shortcuts go with the command key.
+pub fn is_mac() -> bool {
+    #[cfg(target_family = "wasm")]
+    return web_sys::window().and_then(|window| window.navigator().platform().ok()).is_some_and(|name| name.starts_with("Mac"));
+    #[cfg(not(target_family = "wasm"))]
+    cfg!(target_os = "macos")
+}
+
 /// Whether the user has asked the system for less motion.
 pub fn less_motion() -> bool {
     #[cfg(target_family = "wasm")]

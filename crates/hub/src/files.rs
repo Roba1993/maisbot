@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use maisbot_api::Total;
 use maisbot_protocol::{Blob, Change, ExecOutput, ExecSpec, FolderState};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -171,6 +172,15 @@ fn parse(text: &str) -> Result<State> {
     }
     check_refs(&state.refs)?;
     Ok(state)
+}
+
+/// Adds up what `git diff --numstat` prints. Binary files have a line instead of numbers.
+fn count(text: &str) -> Total {
+    text.lines().fold(Total::default(), |all, line| {
+        let mut numbers = line.split('\t').map(|number| number.parse().unwrap_or(0));
+        let mut next = || numbers.next().unwrap_or(0);
+        Total { files: all.files + 1, added: all.added + next(), removed: all.removed + next() }
+    })
 }
 
 pub async fn finish(mut command: Command, stdin: &[u8]) -> Result<Vec<u8>> {
@@ -497,6 +507,16 @@ impl Files {
 
     /// Changes between two commits as a patch. An empty `from` means that there were no files.
     pub async fn diff(&self, place: &Place, from: &str, to: &str) -> Result<Vec<u8>> {
+        self.compare(place, "--patch", from, to).await
+    }
+
+    /// How much differs between two commits.
+    pub async fn total(&self, place: &Place, from: &str, to: &str) -> Result<Total> {
+        let lines = self.compare(place, "--numstat", from, to).await?;
+        Ok(count(&String::from_utf8_lossy(&lines)))
+    }
+
+    async fn compare(&self, place: &Place, how: &str, from: &str, to: &str) -> Result<Vec<u8>> {
         let nothing;
         let from = if from.is_empty() {
             nothing = self.empty(place).await?;
@@ -504,7 +524,7 @@ impl Files {
         } else {
             from
         };
-        finish(self.git(place, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", from, to]), b"").await
+        finish(self.git(place, &["diff", how, "--no-color", "--no-ext-diff", "--no-textconv", from, to]), b"").await
     }
 
     pub async fn list(&self, place: &Place, commit: &str) -> Result<Vec<String>> {
@@ -558,6 +578,12 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_lines_add_up() {
+        assert_eq!(count("3\t1\ta b.rs\n-\t-\tlogo.png\n0\t2\tc\n"), Total { files: 3, added: 3, removed: 3 });
+        assert_eq!(count(""), Total::default());
+    }
 
     #[test]
     fn answers_of_the_vm_are_checked() {

@@ -12,6 +12,7 @@ use maisbot_api::{Call, Effort};
 
 use crate::{
     app::{Maisbot, Pending},
+    chat::WIDTH,
     look::scaled,
     text::Language,
 };
@@ -41,6 +42,8 @@ pub struct Ways {
     pub files: bool,
     pub back: bool,
     pub fork: bool,
+    /// Without a mouse everything has to be visible at once.
+    pub touch: bool,
 }
 
 const EFFORTS: [(Option<Effort>, &str); 4] = [
@@ -217,7 +220,7 @@ impl Maisbot {
             let lines = v_flex().id("all-steps").w_full().max_h(scaled(220.)).overflow_y_scroll().pl_5().gap_1();
             lines.children(steps.iter().enumerate().map(line).collect::<Vec<_>>())
         });
-        let steps = v_flex().w_full().max_w(scaled(820.)).px_4().py_1().gap_1().text_sm();
+        let steps = v_flex().w_full().max_w(scaled(WIDTH)).mx_auto().px_4().py_1().gap_1().text_sm();
         Some(steps.child(head).children(all))
     }
 }

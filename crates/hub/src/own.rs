@@ -134,7 +134,7 @@ fn line(record: &Record) -> String {
         Entry::Tool { name, detail, .. } => format!("used {name} {detail}"),
         Entry::Output { text, failed, .. } => format!("{}: {}", if *failed { "failed" } else { "output" }, cut(text, 500)),
         Entry::Waiting { reason } => format!("waiting: {reason}"),
-        Entry::Saved { number, files } => format!("{files} files changed, state {number}"),
+        Entry::Saved { number, files, .. } => format!("{files} files changed, state {number}"),
         Entry::Note { text } => format!("note: {text}"),
         Entry::Ask { tool, .. } => format!("waits for the user's permission to use {tool}"),
         Entry::Answered { allowed, .. } => if *allowed { "the user allowed it" } else { "not allowed" }.into(),

@@ -10,7 +10,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
 
-use crate::{app::Maisbot, changes::fenced, look::scaled, text::Language, tree::Row};
+use crate::{
+    app::Maisbot,
+    changes::fenced,
+    look::scaled,
+    text::Language,
+    tree::{Row, Sign},
+};
 
 const WIDTH: f32 = 260.;
 const INDENT: f32 = 14.;
@@ -155,7 +161,7 @@ impl Files {
                 };
                 let name = line.path.rsplit('/').next().unwrap_or_default().to_owned();
                 let selected = line.folder.is_none() && open.as_ref() == Some(&line.path);
-                let look = Row { selected, ..Row::new(Some(icon), name, 8. + INDENT * line.depth as f32) };
+                let look = Row { selected, ..Row::new(Sign::Icon(icon), name, 8. + INDENT * line.depth as f32) };
                 let button = Button::new(("file", ix)).on_click(move |_, _, cx| {
                     _ = maisbot.update(cx, |this, cx| {
                         match line.folder {

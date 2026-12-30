@@ -132,7 +132,12 @@ impl Maisbot {
     /// Opens the page about all devices.
     pub fn load_button(&self, cx: &mut Context<Self>) -> Button {
         let open = self.panel.as_ref().is_some_and(|panel| panel.kind == Kind::Load);
-        let button = Button::new("load").xsmall().ghost().label(self.language.get("load")).selected(open);
+        let button = Button::new("load")
+            .small()
+            .ghost()
+            .icon(gpui_kit::assets::IconName::Activity)
+            .tooltip(self.language.get("load"))
+            .selected(open);
         button.on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Load, window, cx)))
     }
 

@@ -13,8 +13,10 @@ use maisbot_api::{Call, Task, TaskState};
 use crate::{
     app::{Maisbot, Pending},
     look::scaled,
+    panels::length,
+    platform,
     start::Start,
-    tree::sign,
+    tree::Sign,
 };
 
 /// The fields for a new task or for one that changes.
@@ -264,9 +266,11 @@ impl Maisbot {
         let text = |key| self.language.get(key);
         let project = self.planned_project();
         let mine = |info: &&maisbot_api::SessionInfo| !info.planner && Some(&info.project) == project.as_ref();
-        let (border, hover, muted) = (cx.theme().border, cx.theme().accent, cx.theme().muted_foreground);
-        // The newest first, because somebody looks for them.
-        let (old, new): (Vec<_>, Vec<_>) = self.overview().sessions.iter().rev().filter(mine).partition(|info| info.archived);
+        let (hover, muted) = (cx.theme().accent, cx.theme().muted_foreground);
+        let mut sessions: Vec<_> = self.overview().sessions.iter().rev().filter(mine).collect();
+        // The same order as in the side bar.
+        sessions.sort_by_key(|info| std::cmp::Reverse(info.at));
+        let (old, new): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|info| info.archived);
         let archive = (!old.is_empty()).then(|| {
             let button = Button::new("sessions-archive").small().ghost().selected(self.archive_open);
             let button = button.label(format!("{} ({})", text("archive"), old.len()));
@@ -295,16 +299,22 @@ impl Maisbot {
             h_flex()
                 .id(("session-line", ix))
                 .w_full()
-                .p_3()
+                .h(scaled(34.))
+                .pl_1()
+                .pr_1()
                 .gap_2()
-                .border_1()
-                .border_color(border)
+                .text_sm()
                 .rounded_md()
                 .cursor_pointer()
                 .hover(|row| row.bg(hover))
-                .child(div().flex_1().min_w_0().truncate().child(format!("{}{}", sign(info), info.title)))
-                .child(div().text_sm().text_color(muted).child(state))
-                .children(info.device.clone().map(|device| div().text_sm().text_color(muted).child(device)))
+                .child(Sign::of(info, false).render(cx))
+                .child(div().flex_1().min_w_0().truncate().child(info.title.clone()))
+                .child(div().text_xs().text_color(muted).child(state))
+                .children(info.device.clone().map(|device| div().text_xs().text_color(muted).child(device)))
+                .children((info.at > 0).then(|| {
+                    let age = length(((platform::now() - info.at) / 60_000).max(1));
+                    div().w(scaled(44.)).flex_none().text_right().text_xs().text_color(muted).child(age)
+                }))
                 .children(put)
                 .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)))
         });
@@ -320,9 +330,9 @@ impl Maisbot {
         let list = v_flex()
             .w_full()
             .max_w(scaled(900.))
-            .gap_2()
+            .gap_0p5()
             .items_start()
-            .child(h_flex().w_full().gap_2().children(new).children(archive));
+            .child(h_flex().w_full().pb_2().gap_2().children(new).children(archive));
         let empty = rows.is_empty().then(|| self.hint(text("no_sessions"), cx));
         let page = v_flex().id("sessions").size_full().p_4().items_start().overflow_y_scroll();
         page.child(list.children(empty).children(rows))

@@ -28,7 +28,7 @@ use crate::{
     automations::AutomationsView,
     browser::{Browser, key_input},
     changes::{Changes, Range},
-    chat::Chat,
+    chat::{Chat, WIDTH, changed_lines},
     connectors::{ConnectorsView, Wanted},
     console::Console,
     files::Files,
@@ -60,8 +60,8 @@ fn is_narrow(window: &Window) -> bool {
     window.viewport_size().width < scaled(SIDEBAR).to_pixels(window.rem_size()) + px(NARROW)
 }
 
-/// Of the tab bar, so that its lower line meets the one of the side bar.
-pub const TAB_HEIGHT: f32 = 28.;
+/// Height of the line above a session, and of the first and last line of the side bar.
+pub const BAR: f32 = 38.;
 
 /// What to do with the answer to a call.
 pub enum Pending {
@@ -833,17 +833,30 @@ impl Maisbot {
         self.overview.projects.iter().any(|known| known.id == project && known.machine)
     }
 
-    /// The line above the side bar and the session.
-    pub fn bar(&self, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        h_flex().w_full().h(scaled(TAB_HEIGHT)).flex_none().bg(theme.tab_bar).border_b_1().border_color(theme.border)
+    /// The line above the session.
+    fn bar(&self, cx: &Context<Self>) -> Div {
+        h_flex().w_full().h(scaled(BAR)).flex_none().px_2().gap_2().border_b_1().border_color(cx.theme().border)
     }
 
-    /// The line at the bottom: what is connected, and the ways to the settings.
-    fn render_status(&self, cx: &mut Context<Self>) -> Div {
+    /// Where the user is.
+    fn render_title(&self, cx: &Context<Self>) -> Option<Div> {
+        let info = self.current()?;
+        let project = self.projects().iter().find(|project| project.id == info.project && !project.chats);
+        let (muted, name) = (cx.theme().muted_foreground, project.map(|project| SharedString::from(project.name.clone())));
+        let title = h_flex().flex_1().min_w(scaled(120.)).pl_2().gap_1p5().text_sm();
+        if info.planner {
+            return Some(title.child(div().min_w_0().truncate().children(name)));
+        }
+        let name = name.map(|name| h_flex().flex_none().max_w(relative(0.4)).gap_1p5().text_color(muted).child(name).child("/"));
+        Some(title.children(name).child(div().min_w_0().truncate().child(info.title.clone())))
+    }
+
+    /// Below the side bar: what is connected, and the ways to the settings.
+    pub fn render_foot(&self, cx: &mut Context<Self>) -> Div {
         let text = |key| self.language.get(key);
         let online = self.overview.devices.iter().filter(|device| device.online).map(|device| device.name.as_str());
         let online = online.collect::<Vec<_>>().join(", ");
+        let ready = !matches!(self.state, State::Connecting) && !online.is_empty() && self.overview.agents;
         let state = if matches!(self.state, State::Connecting) {
             text("connecting")
         } else if online.is_empty() {
@@ -851,28 +864,31 @@ impl Maisbot {
         } else if !self.overview.agents {
             text("agents_starting")
         } else {
-            format!("● {online}").into()
+            online.into()
         };
         let dark = cx.theme().is_dark();
         let open = self.panel.as_ref().is_some_and(|panel| panels::TABS.iter().any(|(kind, _)| *kind == panel.kind));
-        let settings = Button::new("settings").xsmall().ghost().label(text("settings")).selected(open);
+        let settings = Button::new("settings").small().ghost().icon(IconName::Settings).tooltip(text("settings")).selected(open);
         let settings = settings.on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Settings, window, cx)));
-        let look = Button::new("look").xsmall().ghost().icon(if dark { IconName::Sun } else { IconName::Moon });
+        let look = Button::new("look").small().ghost().icon(if dark { IconName::Sun } else { IconName::Moon });
         let look = look.tooltip(text("look_switch")).on_click(cx.listener(move |this, _, window, cx| {
             this.set_look(if dark { "light" } else { "dark" }, window, cx);
         }));
         let theme = cx.theme();
+        let dot =
+            div().flex_none().size(scaled(7.)).rounded_full().bg(if ready { theme.success } else { theme.muted_foreground });
         h_flex()
             .w_full()
-            .h(scaled(28.))
+            .h(scaled(BAR))
             .flex_none()
-            .px_2()
-            .gap_1()
-            .bg(theme.status_bar)
+            .pl(scaled(14.5))
+            .pr_1p5()
+            .gap_0p5()
             .border_t_1()
             .border_color(theme.border)
-            .child(div().flex_1().min_w_0().truncate().px_1().text_xs().text_color(theme.muted_foreground).child(state))
-            .children([self.load_button(cx), settings, look])
+            .child(dot)
+            .child(div().flex_1().min_w_0().truncate().pl(scaled(10.)).text_sm().text_color(theme.muted_foreground).child(state))
+            .children([self.load_button(cx), look, settings])
     }
 
     pub fn browse_folders(&mut self, device: String, path: Option<String>, cx: &mut Context<Self>) {
@@ -1002,7 +1018,10 @@ impl Maisbot {
         let chosen = |ai: &Ai| self.chosen_model(ai).or_else(|| ai.preferred().map(|model| model.name.clone()));
         let used = chosen(current);
         let mut groups = Vec::new();
-        for ai in self.overview.ais.iter().filter(|ai| ai.enabled) {
+        let mut ais: Vec<_> = self.overview.ais.iter().filter(|ai| ai.enabled).collect();
+        // The user's own ones first, and last those that cannot answer now.
+        ais.sort_by_key(|ai| (ai.account == Account::LoggedOut, !ai.is_own()));
+        for ai in ais {
             let usual = ai.preferred().map(|model| &model.name);
             let models = ai.models.iter().filter(|model| model.shown || Some(&model.name) == usual).map(|model| {
                 let standard =
@@ -1025,7 +1044,7 @@ impl Maisbot {
         let label = shown.map_or(current.name.clone(), |model| format!("{} · {}", current.name, model.label));
         let maisbot = cx.entity().downgrade();
         let button = Button::new("model").small().ghost().label(label).dropdown_caret(true);
-        Some(button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+        Some(button.dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
             let menu = menu.scrollable(true).max_h(px(420.));
             groups.iter().enumerate().fold(menu, |menu, (ix, (ai, name, models))| {
                 let menu = if ix > 0 { menu.separator() } else { menu };
@@ -1074,7 +1093,7 @@ impl Maisbot {
     }
 
     /// The buttons that bring the changes out of the session.
-    fn folder_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn folder_buttons(&self, cx: &mut Context<Self>) -> Option<Div> {
         let info = self.current().filter(|_| self.may_edit())?;
         let text = |key| self.language.get(key);
         let project = self.overview.projects.iter().find(|project| project.id == info.project)?;
@@ -1095,8 +1114,19 @@ impl Maisbot {
         });
         let publish = Button::new("publish-open-page").small().label(text("publish_open")).selected(self.publish.is_some());
         let publish = publish.on_click(cx.listener(|this, _, window, cx| this.open_publish(window, cx)));
-        let bar = h_flex().w_full().p_2().gap_2().border_b_1().border_color(cx.theme().border);
-        Some(bar.children(write).children(undo).child(publish))
+        Some(h_flex().gap_1().children(undo).children(write).child(publish))
+    }
+
+    fn render_changes(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let buttons = self.folder_buttons(cx);
+        let view = match (&self.plan, &self.publish) {
+            (_, Some(publish)) => self.render_publish(publish, cx),
+            (Some(plan), _) => plan.render(self.language, self.writing, cx),
+            _ => return self.changes.render(self.language, self.last_state(), narrow, buttons, cx),
+        };
+        let bar = h_flex().w_full().px_2().py_1p5().justify_end().border_b_1().border_color(cx.theme().border);
+        let view = div().flex_1().min_h_0().w_full().child(view);
+        v_flex().size_full().children(buttons.map(|buttons| bar.child(buttons))).child(view).into_any_element()
     }
 
     fn last_state(&self) -> i64 {
@@ -1268,15 +1298,20 @@ impl Maisbot {
         });
         let start = self.starting();
         let shows_tabs = start.is_none() && self.picker.is_none() && self.panel.is_none();
-        let device = self.current().filter(|_| shows_tabs && !narrow && self.shows_files());
+        // With only one there is nothing to choose.
+        let several = self.overview.devices.len() > 1;
+        let device = self.current().filter(|_| several && shows_tabs && !narrow && self.shows_files());
         let device = device.and_then(|info| Some((info.device.clone()?, Kind::Session(info.id.clone()))));
         let device = device.map(|(name, kind)| {
             let button = Button::new("device").xsmall().ghost().label(name).tooltip(self.language.get("move_session"));
             let button = button.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)));
-            div().flex_none().self_center().px_2().child(button)
+            div().flex_none().child(button)
         });
-        let bar =
-            self.bar(cx).children(menu).when(shows_tabs, |bar| bar.items_start().child(self.render_tabs(cx))).children(device);
+        let title = if shows_tabs && !narrow { self.render_title(cx) } else { None };
+        let bar = (shows_tabs || narrow).then(|| {
+            let tabs = shows_tabs.then(|| self.render_tabs(cx));
+            self.bar(cx).children(menu).children(title).children(device).children(tabs)
+        });
         let view = match open {
             _ if self.panel.is_some() => {
                 let render = |panel: &Panel| match panel.kind {
@@ -1307,21 +1342,13 @@ impl Maisbot {
             _ if start.is_some() => {
                 div().size_full().children(start.map(|start| self.render_start(&start, cx))).into_any_element()
             }
-            View::Chat => self.render_chat(cx).into_any_element(),
+            View::Chat => self.render_chat(narrow, cx).into_any_element(),
             View::Tasks => self.render_tasks(cx).into_any_element(),
             View::Automations => self.render_automations(cx).into_any_element(),
             View::Sessions => self.render_sessions(cx).into_any_element(),
             View::Skills => self.render_skills(cx).into_any_element(),
             View::Memory => self.render_memory(cx).into_any_element(),
-            View::Changes => {
-                let view = match (&self.plan, &self.publish) {
-                    (_, Some(publish)) => self.render_publish(publish, cx),
-                    (Some(plan), _) => plan.render(self.language, self.writing, cx),
-                    _ => self.changes.render(self.language, self.last_state(), narrow, cx),
-                };
-                let view = div().flex_1().min_h_0().w_full().child(view);
-                v_flex().size_full().children(self.folder_bar(cx)).child(view).into_any_element()
-            }
+            View::Changes => self.render_changes(narrow, cx),
             View::Files => self.files.render(self.language, narrow, cx),
             View::Live(_) => self.browser.render(&self.seen.vm.ports, self.language, cx),
             View::Console => self.console.render(self.language, window, cx),
@@ -1352,32 +1379,46 @@ impl Maisbot {
                 })))
         });
         let view = div().flex_1().min_h_0().w_full().child(view);
-        v_flex().size_full().min_w_0().child(bar).children(error).child(view)
+        v_flex().size_full().min_w_0().children(bar).children(error).child(view)
     }
 
     /// The field for messages with everything that belongs to it.
     pub fn render_composer(&self, stop: Option<String>, model: bool, cx: &mut Context<Self>) -> Div {
         let text = |key| self.language.get(key);
         let stop = stop.map(|session| {
-            let button = Button::new("stop").small().danger().label(text("stop"));
+            let button = Button::new("stop").small().icon(IconName::Square).tooltip(text("stop"));
             button
                 .on_click(cx.listener(move |this, _, _, _| this.call(Call::Stop { session: session.clone() }, Pending::Nothing)))
         });
         let plans = self.starting().is_none() && self.current().is_some_and(|info| info.planner);
         let session = self.chat.as_ref().map(|chat| Whose::Session(chat.session.clone()));
         let whose = self.starting().map(Whose::Next).or(session);
-        let label = if matches!(self.starting(), Some(Start::Session(_))) { "start_session" } else { "send" };
         let waits = self.send.is_none() || self.creating || self.speech.will_send() || !self.pictures.is_ready();
-        let send = Button::new("send").small().primary().disabled(waits).label(text(label));
+        let send = Button::new("send").small().primary().disabled(waits);
+        let send = match self.starting() {
+            Some(Start::Session(_)) => send.label(text("start_session")),
+            _ => send.icon(IconName::ArrowUp).tooltip(text("send")),
+        };
         let send = send.on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx)));
         let maisbot = cx.entity().downgrade();
         let field = Textarea::new(&self.message).aria_label(text("message")).disabled(self.speech.is_hearing());
+        let field = field.appearance(false).bordered(false);
         let field = field.on_paste(move |item, _, cx| maisbot.update(cx, |this, cx| this.paste(item, cx)).unwrap_or_default());
+        let theme = cx.theme();
+        let buttons = h_flex().flex_none().gap_1().children(stop).child(send);
+        let frame = v_flex()
+            .w_full()
+            .p_1p5()
+            .gap_1p5()
+            .bg(if theme.is_dark() { theme.sidebar } else { white() })
+            .border_1()
+            .border_color(theme.input)
+            .rounded(theme.radius_lg)
+            .children(self.render_attached(cx))
+            .child(h_flex().w_full().gap_1().items_end().child(div().flex_1().min_w_0().child(field)).child(buttons));
         v_flex()
             .w_full()
-            .p_2()
-            .gap_2()
-            .bg(cx.theme().sidebar)
+            .gap_1()
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths(), cx)))
             // The field takes no keys while somebody speaks, but Enter still sends.
@@ -1388,25 +1429,52 @@ impl Maisbot {
                     cx.stop_propagation();
                 }
             }))
-            .children(self.render_attached(cx))
-            .child(field)
+            .child(frame)
             .children(self.render_speech(cx))
             .children(self.render_missing_login(self.chosen_ai(), cx))
             .child(
                 h_flex()
-                    .gap_2()
+                    .w_full()
+                    .gap_0p5()
                     .flex_wrap()
-                    .children(model.then(|| self.model_button(cx)).flatten())
-                    .children(whose.and_then(|whose| self.tools_button(whose, cx)))
-                    .children(model.then(|| self.effort_button(cx)))
-                    .children((!plans).then(|| self.plan_button(cx)))
-                    .children(self.fill_place(cx))
-                    .child(div().flex_1())
-                    .children(stop)
                     .child(self.attach_button(cx))
                     .child(self.dictate_button(cx))
-                    .child(send),
+                    .children(whose.and_then(|whose| self.tools_button(whose, cx)))
+                    .children((!plans).then(|| self.plan_button(cx)))
+                    .child(
+                        // In a narrow window they go to the next line together.
+                        h_flex()
+                            .ml_auto()
+                            .min_w_0()
+                            .gap_0p5()
+                            .children(model.then(|| self.effort_button(cx)))
+                            .children(model.then(|| self.model_button(cx)).flatten())
+                            .children(self.fill_place(cx)),
+                    ),
             )
+    }
+
+    /// How much the session has changed, and what can be done with it.
+    fn render_total(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let total = self.chat.as_ref()?.total.filter(|total| total.files > 0 && self.shows_files())?;
+        let look = Button::new("total-show").xsmall().ghost().label(self.language.get("show_changes"));
+        let look = look.on_click(cx.listener(|this, _, window, cx| {
+            this.show_tab(View::Changes);
+            this.show_view(window, cx);
+            cx.notify();
+        }));
+        let publish = Button::new("total-publish").xsmall().label(self.language.get("publish"));
+        let publish = publish.on_click(cx.listener(|this, _, window, cx| {
+            this.show_tab(View::Changes);
+            this.show_view(window, cx);
+            this.open_publish(window, cx);
+        }));
+        let theme = cx.theme();
+        let row = h_flex().w_full().pl_3().pr_1().py_1().gap_2().border_1().border_color(theme.border).rounded(theme.radius_lg);
+        let files = self.language.count("n_changed", total.files);
+        let files = div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(files);
+        let lines = changed_lines(total.added, total.removed, cx);
+        Some(row.text_sm().child(files).child(lines).child(look).child(publish))
     }
 
     /// What the AIs may use in all sessions of the project.
@@ -1417,32 +1485,34 @@ impl Maisbot {
         Some(v_flex().w_full().items_start().gap_1().child(div().ml(scaled(-8.)).child(button)).child(hint))
     }
 
-    fn render_chat(&self, cx: &mut Context<Self>) -> Div {
+    fn render_chat(&self, touch: bool, cx: &mut Context<Self>) -> Div {
         let Some(chat) = &self.chat else { return div() };
         let busy = self.current().is_some_and(|info| info.working || info.waiting > 0);
         let files = self.current().is_some_and(|info| self.has_machine(&info.project));
         let works = self.current().is_some_and(|info| info.working) && (chat.sums_up || !chat.is_lively());
         let works = works.then(|| {
-            let line = h_flex().w_full().max_w(scaled(820.)).px_4().py_1().gap_2();
+            let line = h_flex().w_full().max_w(scaled(WIDTH)).mx_auto().px_4().py_1().gap_2();
             line.child(Spinner::new().small())
                 .child(self.hint(self.language.get(if chat.sums_up { "sums_up" } else { "works" }), cx))
         });
         let composer = self.may_edit().then(|| {
+            let column = v_flex().w_full().max_w(scaled(WIDTH)).mx_auto().px_4().pt_1().pb_2().gap_2();
             let composer = self.render_composer(busy.then(|| chat.session.clone()), true, cx);
-            composer.border_t_1().border_color(cx.theme().border)
+            column.children(self.render_total(cx)).child(composer)
         });
         let planner = self.current().is_some_and(|info| info.planner);
         let history = if planner && chat.is_empty() {
             self.render_new_plan(cx).into_any_element()
         } else {
-            let ways = Ways { files, back: self.may_edit() && !busy, fork: self.may_edit() && !planner };
+            let ways = Ways { files, back: self.may_edit() && !busy, fork: self.may_edit() && !planner, touch };
             let project = self.current().map(|info| info.project.clone()).unwrap_or_default();
             let notes = (project, self.may_edit().then(|| self.overview.memories.clone()));
             chat.render(self.language, ways, notes, self.speech.reading(), self.known_pictures(), cx).into_any_element()
         };
         let tasks = if planner { self.render_task_bar(cx) } else { None };
         let archived = self.current().is_some_and(|info| info.archived);
-        let archived = archived.then(|| self.hint(self.language.get("is_archived"), cx).w_full().px_4().py_1());
+        let archived = archived
+            .then(|| self.hint(self.language.get("is_archived"), cx).w_full().max_w(scaled(WIDTH)).mx_auto().px_4().py_1());
         let below = v_flex()
             .w_full()
             .flex_none()
@@ -1466,12 +1536,9 @@ impl Render for Maisbot {
         let proof = self.access.proof.as_ref().map(|proof| self.render_proof(proof, cx));
         let (narrow, border) = (is_narrow(window), cx.theme().border);
         if narrow {
-            let view = if self.menu { self.render_sidebar(cx) } else { self.render_session(true, window, cx) };
-            // A phone needs its height for the session itself.
-            let status = self.menu.then(|| self.render_status(cx));
-            return root.child(div().flex_1().min_h_0().w_full().child(view)).children(proof).children(status).children(large);
+            let view = if self.menu { self.render_sidebar(true, cx) } else { self.render_session(true, window, cx) };
+            return root.child(div().flex_1().min_h_0().w_full().child(view)).children(proof).children(large);
         }
-        let status = self.render_status(cx);
         let column = || div().h_full().min_w_0();
         root.child(
             h_flex()
@@ -1479,11 +1546,17 @@ impl Render for Maisbot {
                 .min_h_0()
                 .w_full()
                 .items_start()
-                .child(column().w(scaled(SIDEBAR)).flex_none().border_r_1().border_color(border).child(self.render_sidebar(cx)))
+                .child(
+                    column()
+                        .w(scaled(SIDEBAR))
+                        .flex_none()
+                        .border_r_1()
+                        .border_color(border)
+                        .child(self.render_sidebar(false, cx)),
+                )
                 .child(column().flex_1().child(self.render_session(false, window, cx))),
         )
         .children(proof)
-        .child(status)
         .children(large)
     }
 }

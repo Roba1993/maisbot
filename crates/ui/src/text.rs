@@ -34,6 +34,12 @@ impl Language {
         Self((self.0 + 1) % LANGUAGES.len())
     }
 
+    /// A number with the word for one or for several.
+    pub fn count(self, key: &str, number: usize) -> SharedString {
+        let word = if number == 1 { self.get(&format!("{key}_one")) } else { self.get(key) };
+        format!("{number} {word}").into()
+    }
+
     pub fn get(self, key: &str) -> SharedString {
         all()[self.0].get(key).or_else(|| all()[0].get(key)).cloned().unwrap_or_else(|| key.to_owned().into())
     }

@@ -2,65 +2,141 @@
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    spinner::Spinner,
+    v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
 use maisbot_api::{ProjectInfo, Role, SessionInfo};
 
-use crate::{app::Maisbot, look::scaled, panels::Kind, start::Start};
+use crate::{
+    app::Maisbot,
+    look::scaled,
+    panels::{Kind, length},
+    platform,
+    start::Start,
+    text::Language,
+};
 
-pub const ROW: f32 = 28.;
+const ROW: f32 = 28.;
+/// The hover of a line shows its buttons.
+const GROUP: &str = "row";
+
+/// What stands before a name, always at the same place.
+#[derive(Clone, PartialEq)]
+pub enum Sign {
+    None,
+    Icon(IconName),
+    Works,
+    Waits,
+    /// The user has to answer.
+    Asks,
+    /// Something new that the user has not seen.
+    Fresh,
+    Failed,
+}
+
+impl Sign {
+    pub fn of(info: &SessionInfo, fresh: bool) -> Self {
+        if info.asks {
+            Self::Asks
+        } else if info.working {
+            Self::Works
+        } else if info.waiting > 0 {
+            Self::Waits
+        } else if info.failed {
+            Self::Failed
+        } else if fresh {
+            Self::Fresh
+        } else {
+            Self::None
+        }
+    }
+
+    /// For those who cannot see it.
+    fn name(&self, language: Language) -> Option<SharedString> {
+        let key = match self {
+            Self::None | Self::Icon(_) => return None,
+            Self::Works => "sign_works",
+            Self::Waits => "sign_waits",
+            Self::Asks => "sign_asks",
+            Self::Fresh => "sign_fresh",
+            Self::Failed => "sign_failed",
+        };
+        Some(language.get(key))
+    }
+
+    pub fn render(&self, cx: &App) -> Div {
+        let theme = cx.theme();
+        let dot = |color| div().size(scaled(7.)).rounded_full().bg(color).into_any_element();
+        let sign = match self {
+            Self::None => None,
+            Self::Icon(icon) => Some(Icon::new(*icon).small().text_color(theme.muted_foreground).into_any_element()),
+            Self::Works => Some(Spinner::new().xsmall().color(theme.muted_foreground).into_any_element()),
+            Self::Waits => {
+                Some(div().size(scaled(7.)).rounded_full().border_1().border_color(theme.muted_foreground).into_any_element())
+            }
+            Self::Asks => Some(dot(theme.yellow)),
+            Self::Fresh => Some(dot(theme.primary)),
+            Self::Failed => Some(Icon::new(IconName::X).xsmall().text_color(theme.danger).into_any_element()),
+        };
+        h_flex().w(scaled(16.)).flex_none().justify_center().children(sign)
+    }
+}
 
 /// How a line of the tree looks.
 pub struct Row {
-    pub icon: Option<IconName>,
+    pub sign: Sign,
     pub label: SharedString,
     pub indent: f32,
     pub selected: bool,
-    /// Something new that the user has not seen.
-    pub fresh: bool,
+    pub quiet: bool,
+    /// Stands at the end until the buttons take its place.
+    pub side: Option<AnyElement>,
+    pub buttons: Vec<Button>,
+    /// Whether the buttons are there without a mouse on the line.
+    pub open: bool,
 }
 
 impl Row {
-    pub fn new(icon: Option<IconName>, label: impl Into<SharedString>, indent: f32) -> Self {
-        Self { icon, label: label.into(), indent, selected: false, fresh: false }
+    pub fn new(sign: Sign, label: impl Into<SharedString>, indent: f32) -> Self {
+        Self { sign, label: label.into(), indent, selected: false, quiet: false, side: None, buttons: Vec::new(), open: false }
     }
 
     /// The button for the name fills the line, so that it can be hit easily.
     pub fn render(self, button: Button, cx: &App) -> Div {
-        let Self { icon, label, indent, selected, fresh } = self;
-        // A button centers its own label, so the name comes as a child of full width.
-        let name = h_flex().w_full().min_w_0().gap_1p5().children(icon.map(|icon| Icon::new(icon).small()));
-        let name = name.child(div().flex_1().min_w_0().truncate().child(label.clone()));
-        let name = name.when(fresh, |name| {
-            let dot = div().flex_none().size(scaled(7.)).rounded_full().bg(cx.theme().primary);
-            name.font_weight(FontWeight::BOLD).child(dot)
-        });
-        let button = button.accessibility_label(label).child(name);
+        let Self { sign, label, indent, selected, quiet, side, buttons, open } = self;
         let theme = cx.theme();
+        // A button centers its own label, so the name comes as a child of full width.
+        let name = h_flex().w_full().min_w_0().gap_1p5().child(sign.render(cx));
+        let name =
+            name.child(div().flex_1().min_w_0().truncate().when(quiet, |n| n.text_color(theme.muted_foreground)).child(label));
         let (active, hover) = (theme.sidebar_accent, theme.accent);
-        h_flex()
-            .w_full()
-            .h(scaled(ROW))
-            .pl(scaled(indent))
+        let open = open || selected;
+        let end = (side.is_some() || !buttons.is_empty()).then(|| {
+            let side = side.map(|side| {
+                let side = div().text_xs().text_color(theme.muted_foreground).pr_1().child(side);
+                side.when(!buttons.is_empty(), |side| {
+                    side.when(open, |side| side.invisible()).group_hover(GROUP, |side| side.invisible())
+                })
+            });
+            let width = scaled(24. * buttons.len() as f32);
+            let buttons = h_flex().absolute().right_0().top_0().h_full().children(buttons);
+            let buttons = buttons.when(!open, |all| all.invisible().group_hover(GROUP, |all| all.visible()));
+            h_flex().relative().flex_none().h_full().min_w(width).justify_end().children(side).child(buttons)
+        });
+        let line = h_flex()
+            .group(GROUP)
+            .size_full()
+            .pl(scaled(4. + indent))
             .pr_1()
+            .rounded(theme.radius)
             .when(selected, |row| row.bg(active))
             .when(!selected, |row| row.hover(|row| row.bg(hover)))
-            .child(div().flex_1().min_w_0().child(button.small().text().w_full()))
-    }
-}
-
-pub fn sign(info: &SessionInfo) -> &'static str {
-    if info.asks {
-        "? "
-    } else if info.working {
-        "● "
-    } else if info.waiting > 0 {
-        "… "
-    } else if info.failed {
-        "! "
-    } else {
-        ""
+            .child(div().flex_1().min_w_0().child(button.small().compact().text().w_full().child(name)))
+            .children(end);
+        // In a long list the lines would otherwise share the height of the window.
+        div().w_full().h(scaled(ROW)).flex_none().px_1p5().py(px(0.5)).child(line)
     }
 }
 
@@ -85,7 +161,7 @@ impl Maisbot {
         !covered && self.current().is_some_and(|info| info.planner && info.project == project)
     }
 
-    fn project_row(&self, ix: usize, project: &ProjectInfo, cx: &mut Context<Self>) -> Div {
+    fn project_row(&self, ix: usize, project: &ProjectInfo, touch: bool, cx: &mut Context<Self>) -> Div {
         // With the name, because screen readers only have this text.
         let hint = |key| format!("{}: {}", self.language.get(key), project.name);
         let open = self.unfolded.contains(&project.id);
@@ -94,11 +170,15 @@ impl Maisbot {
         let fold = fold.icon(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }));
         let fold = fold.tooltip(hint(if open { "fold" } else { "unfold" }));
         let fold = fold.on_click(cx.listener(move |this, _, _, cx| this.fold(&id, cx)));
-        // The project itself has no sign, so the one of its planner stands here.
-        let planner = self.overview().sessions.iter().find(|info| info.planner && info.project == project.id);
-        let label = format!("{}{}", planner.map_or("", sign), project.name);
+        // The planner has no line of its own, and a folded project speaks for its sessions too.
+        let mine = |info: &&SessionInfo| info.project == project.id && !info.archived && (info.planner || !open);
+        let signs = self.overview().sessions.iter().filter(mine).map(|info| Sign::of(info, self.unseen.contains(&info.id)));
+        let signs: Vec<_> = signs.collect();
+        let order = [Sign::Asks, Sign::Works, Sign::Waits, Sign::Fresh];
+        let sign = order.into_iter().find(|sign| signs.contains(sign));
+        let state = sign.as_ref().and_then(|sign| sign.name(self.language));
         let id = project.id.clone();
-        let button = Button::new(("project", ix));
+        let button = Button::new(("project", ix)).accessibility_label(labelled(&project.name, state));
         let button = button.on_click(cx.listener(move |this, _, window, cx| this.click_project(id.clone(), window, cx)));
         let new = (project.role >= Role::Editor).then(|| {
             let id = project.id.clone();
@@ -108,101 +188,111 @@ impl Maisbot {
         });
         let kind = Kind::Project(project.id.clone());
         let settings = self.panel.as_ref().is_some_and(|panel| panel.kind == kind);
+        let more =
+            Button::new(("project-more", ix)).small().ghost().icon(Icon::new(IconName::Ellipsis)).tooltip(hint("settings"));
+        let more = more.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)));
         let shown = self.shows_project(&project.id);
-        let more = (shown || settings).then(|| {
-            let more =
-                Button::new(("project-more", ix)).small().ghost().icon(Icon::new(IconName::Ellipsis)).tooltip(hint("settings"));
-            more.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
-        });
-        // A folded project speaks for its sessions.
-        let mine = |info: &&SessionInfo| info.project == project.id && (info.planner || !open);
-        let fresh = self.overview().sessions.iter().filter(mine).any(|info| self.unseen.contains(&info.id));
         let selected = settings || shown || self.starting() == Some(Start::Session(project.id.clone()));
-        let row = Row { selected, fresh, ..Row::new(None, label, 24.) }.render(button, cx).children(more).children(new);
-        div().w_full().relative().child(row).child(div().absolute().left_1().top(scaled(4.)).child(fold))
+        let side = sign.map(|sign| sign.render(cx).into_any_element());
+        let buttons = std::iter::once(more).chain(new).collect();
+        let look = Row { selected, side, buttons, open: touch, quiet: true, ..Row::new(Sign::None, project.name.clone(), 0.) };
+        let row = look.render(button, cx);
+        let fold = div().absolute().left(scaled(8.)).top(scaled(4.)).child(fold);
+        div().w_full().flex_none().relative().pt_2().child(div().w_full().relative().child(row).child(fold))
     }
 
-    fn session_row(&self, ix: usize, info: &SessionInfo, indent: f32, cx: &mut Context<Self>) -> Div {
+    fn session_row(&self, ix: usize, info: &SessionInfo, touch: bool, cx: &mut Context<Self>) -> Div {
         let kind = Kind::Session(info.id.clone());
         let settings = self.panel.as_ref().is_some_and(|panel| panel.kind == kind);
         let covered = self.panel.is_some() || self.picker.is_some() || self.starting().is_some();
         let shown = self.chat.as_ref().is_some_and(|chat| chat.session == info.id);
+        let sign = Sign::of(info, self.unseen.contains(&info.id));
         let id = info.id.clone();
-        let button = Button::new(("session", ix));
+        let button = Button::new(("session", ix)).accessibility_label(labelled(&info.title, sign.name(self.language)));
         let button = button.on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)));
-        let more = (shown || settings).then(|| {
-            let hint = format!("{}: {}", self.language.get("settings"), info.title);
-            let more = Button::new(("session-more", ix)).small().ghost().icon(Icon::new(IconName::Ellipsis)).tooltip(hint);
-            more.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
-        });
-        let label = format!("{}{}", sign(info), info.title);
+        let hint = format!("{}: {}", self.language.get("settings"), info.title);
+        let more = Button::new(("session-more", ix)).small().ghost().icon(Icon::new(IconName::Ellipsis)).tooltip(hint);
+        let more = more.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)));
+        let age = (info.at > 0).then(|| length(((platform::now() - info.at) / 60_000).max(1)).into_any_element());
         let look = Row {
             selected: settings || (shown && !covered),
-            fresh: self.unseen.contains(&info.id),
-            ..Row::new(None, label, indent)
+            side: age,
+            // On a phone it comes with the open session.
+            buttons: if touch && !shown { Vec::new() } else { vec![more] },
+            quiet: sign == Sign::None && !shown,
+            ..Row::new(sign, info.title.clone(), 0.)
         };
-        look.render(button, cx).children(more)
+        look.render(button, cx)
     }
 
-    pub fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+    /// `touch` if there is no mouse that could show more.
+    pub fn render_sidebar(&self, touch: bool, cx: &mut Context<Self>) -> Div {
         let text = |key| self.language.get(key);
-        let look = |icon, key, selected| Row { selected, ..Row::new(Some(icon), text(key), 8.) };
-        let chat = Button::new("new-chat").on_click(cx.listener(|this, _, window, cx| this.prepare(Start::Chat, window, cx)));
+        let look = |icon, key, selected| Row { selected, ..Row::new(Sign::Icon(icon), text(key), 0.) };
+        let chat = Button::new("new-chat").accessibility_label(text("new_chat"));
+        let chat = chat.on_click(cx.listener(|this, _, window, cx| this.prepare(Start::Chat, window, cx)));
         let chat = look(IconName::SquarePen, "new_chat", self.starting() == Some(Start::Chat)).render(chat, cx);
-        let new = Button::new("new-project").on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)));
+        let new = Button::new("new-project").accessibility_label(text("new_project"));
+        let new = new.on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)));
         let new = look(IconName::FolderPlus, "new_project", self.picker.is_some()).render(new, cx);
 
         let finds = self.panel.as_ref().is_some_and(|panel| panel.kind == Kind::Find);
-        let find = Button::new("find").on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)));
-        let find = look(IconName::Search, "find", finds).render(find, cx);
+        let find = Button::new("find").accessibility_label(text("find"));
+        let find = find.on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)));
+        let keys = if platform::is_mac() { "⌘K".into() } else { text("ctrl_k") };
+        let keys = (!touch).then(|| keys.into_any_element());
+        let find = Row { side: keys, ..look(IconName::Search, "find", finds) }.render(find, cx);
 
-        let title = |key| self.hint(text(key), cx).px_3().pt_4().pb_1().text_xs();
-        let (projects, chats) = (title("projects"), title("chats"));
+        // Who was used last stands first.
+        let mut sessions: Vec<_> = self.overview().sessions.iter().enumerate().collect();
+        sessions.sort_by_key(|(ix, info)| std::cmp::Reverse((info.at, *ix)));
         let mut rows = Vec::new();
         for (ix, project) in self.projects().iter().enumerate().filter(|(_, project)| !project.chats) {
-            rows.push(self.project_row(ix, project, cx));
+            rows.push(self.project_row(ix, project, touch, cx));
             if self.unfolded.contains(&project.id) {
-                let sessions = self
-                    .overview()
-                    .sessions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, info)| info.project == project.id && !info.planner && !info.archived);
-                rows.extend(sessions.map(|(ix, info)| self.session_row(ix, info, 28., cx)));
+                let mine = sessions.iter().filter(|(_, info)| info.project == project.id && !info.planner && !info.archived);
+                rows.extend(mine.map(|(ix, info)| self.session_row(*ix, info, touch, cx)));
             }
         }
         let chatty = |info: &SessionInfo| self.projects().iter().any(|project| project.chats && project.id == info.project);
-        // The newest are the ones that somebody looks for.
-        let talks = self.overview().sessions.iter().enumerate().rev().filter(|(_, info)| chatty(info));
+        let talks = sessions.iter().filter(|(_, info)| chatty(info));
         let (old, talks): (Vec<_>, Vec<_>) = talks.partition(|(_, info)| info.archived);
-        let mut talks: Vec<_> = talks.into_iter().map(|(ix, info)| self.session_row(ix, info, 8., cx)).collect();
+        let mut talks: Vec<_> = talks.into_iter().map(|(ix, info)| self.session_row(ix, info, touch, cx)).collect();
         if !old.is_empty() {
             let icon = if self.archive_open { IconName::ChevronDown } else { IconName::ChevronRight };
-            let button = Button::new("archive").on_click(cx.listener(|this, _, _, cx| {
+            let label = format!("{} ({})", text("archive"), old.len());
+            let button = Button::new("archive").accessibility_label(label.clone()).on_click(cx.listener(|this, _, _, cx| {
                 this.archive_open = !this.archive_open;
                 cx.notify();
             }));
-            talks.push(Row::new(Some(icon), format!("{} ({})", text("archive"), old.len()), 8.).render(button, cx));
+            talks.push(Row { quiet: true, ..Row::new(Sign::Icon(icon), label, 0.) }.render(button, cx));
             if self.archive_open {
-                talks.extend(old.into_iter().map(|(ix, info)| self.session_row(ix, info, 28., cx)));
+                talks.extend(old.into_iter().map(|(ix, info)| self.session_row(ix, info, touch, cx)));
             }
         }
-        let head = self.bar(cx).px_3().gap_2().child(crate::logo::small(cx)).child(self.hint("Maisbot".into(), cx));
-        v_flex().size_full().bg(cx.theme().sidebar).child(head).child(
-            v_flex()
-                .id("projects")
-                .flex_1()
-                .min_h_0()
-                .py_1()
-                .items_start()
-                .overflow_y_scroll()
-                .child(find)
-                .child(chat)
-                .child(new)
-                .child(projects)
-                .when(rows.is_empty(), |list| list.child(self.hint(text("no_projects"), cx).px_3().py_1()))
-                .children(rows)
-                .when(!talks.is_empty(), |list| list.child(chats).children(talks)),
-        )
+        let chats = self.hint(text("chats"), cx).flex_none().pl(scaled(10.)).pt_4().pb_1();
+        let head = h_flex().flex_none().h(scaled(crate::app::BAR)).pl(scaled(8.)).gap(scaled(4.));
+        let head = head.child(crate::logo::small(cx)).child(div().text_sm().child("Maisbot"));
+        let list = v_flex()
+            .id("projects")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .pb_2()
+            .overflow_y_scroll()
+            .child(chat)
+            .child(new)
+            .child(find)
+            .when(rows.is_empty(), |list| list.child(self.hint(text("no_projects"), cx).pl(scaled(10.)).pt_4()))
+            .children(rows)
+            .when(!talks.is_empty(), |list| list.child(chats).children(talks));
+        v_flex().size_full().bg(cx.theme().sidebar).child(head).child(list).child(self.render_foot(cx))
+    }
+}
+
+fn labelled(name: &str, state: Option<SharedString>) -> SharedString {
+    match state {
+        Some(state) => format!("{name}, {state}").into(),
+        None => name.to_owned().into(),
     }
 }

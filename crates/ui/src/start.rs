@@ -1,6 +1,6 @@
 //! The page for a new chat or a new session. The first message goes along with it.
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    Sizable as _,
     button::Button,
     h_flex,
     input::Input,
@@ -132,7 +132,6 @@ impl Maisbot {
     pub fn render_start(&self, start: &Start, cx: &mut Context<Self>) -> AnyElement {
         let text = |key| self.language.get(key);
         let page = v_flex().id("start").size_full().p_4().overflow_y_scroll();
-        let field = div().w_full().border_1().border_color(cx.theme().border).rounded_md().overflow_hidden();
         let Start::Session(id) = start else {
             let form = v_flex()
                 .w_full()
@@ -140,7 +139,7 @@ impl Maisbot {
                 .gap_3()
                 .child(h_flex().justify_center().child(crate::newyear::mascot(cx)))
                 .child(div().text_xl().text_center().child(text("chat_title")))
-                .child(field.child(self.render_composer(None, true, cx)))
+                .child(self.render_composer(None, true, cx))
                 .child(self.hint(text("chat_hint"), cx).text_center());
             return page.items_center().justify_center().child(form).into_any_element();
         };
@@ -169,7 +168,7 @@ impl Maisbot {
             )
             .children(device)
             .child(section("ai_and_model").children(self.model_button(cx)))
-            .child(section("first_task").child(field.child(self.render_composer(None, false, cx))))
+            .child(section("first_task").child(self.render_composer(None, false, cx)))
             .child(section("files_and_network").child(self.hint(text("project_wide"), cx)).child(settings));
         page.items_start().child(form).into_any_element()
     }

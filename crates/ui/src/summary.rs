@@ -4,6 +4,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
+    progress::ProgressCircle,
     text::{TextView, TextViewState},
     v_flex,
 };
@@ -84,15 +85,15 @@ impl Maisbot {
         let ai = self.chosen_ai().filter(|ai| ai.is_own() && self.starting().is_none())?;
         let fill = self.chat.as_ref()?.fill(&ai.name)?;
         let theme = cx.theme();
-        let (percent, color) =
-            (percent(fill), if fill.used * 3 > fill.size * 2 { theme.warning } else { theme.muted_foreground });
+        let (percent, color) = (percent(fill), if fill.used * 3 > fill.size * 2 { theme.warning } else { theme.primary });
         let button = Button::new("fill").small().ghost().tooltip(self.language.get("fill_hint"));
-        let button = button.child(div().text_color(color).child(format!("{percent} %")));
-        let about = format!("{} / {} Tokens", short(fill.used), short(fill.size));
+        let ring = ProgressCircle::new("fill-ring").value(percent as f32).color(color).size(scaled(14.));
+        let button = button.accessibility_label(format!("{percent} %")).child(ring);
+        let about = format!("{percent} % · {} / {} Tokens", short(fill.used), short(fill.size));
         let (now, hinted) = (self.language.get("summarize"), self.language.get("summarize_hinted"));
         let hint = self.message.read(cx).value().trim().to_owned();
         let maisbot = cx.entity().downgrade();
-        Some(button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+        Some(button.dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
             let item = |label: SharedString, hint: String| {
                 let maisbot = maisbot.clone();
                 PopupMenuItem::new(label).on_click(move |_, window, cx| {
@@ -122,7 +123,7 @@ impl Maisbot {
     /// The menu keeps its place in a row that wraps.
     pub fn fill_place(&self, cx: &mut Context<Self>) -> Option<Div> {
         let button = self.fill_button(cx)?;
-        Some(div().flex_none().min_w(scaled(44.)).child(button))
+        Some(div().flex_none().child(button))
     }
 }
 

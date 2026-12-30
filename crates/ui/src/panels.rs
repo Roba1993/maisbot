@@ -136,7 +136,7 @@ impl Panel {
             });
             h_flex().gap_1().flex_wrap().children(tabs.collect::<Vec<_>>())
         });
-        let close = Button::new("panel-close").small().ghost().label(text("close"));
+        let close = Button::new("panel-close").small().ghost().icon(gpui_kit::assets::IconName::X).tooltip(text("close"));
         let head = h_flex().w_full().gap_2().child(div().flex_1().text_lg().child(title)).child(close.on_click(cx.listener(
             |this, _, _, cx| {
                 this.panel = None;

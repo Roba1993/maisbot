@@ -229,6 +229,15 @@ pub struct UsageRow {
     pub usage: Usage,
 }
 
+/// How much a session has changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Total {
+    pub files: usize,
+    /// Lines; those of binary files do not count.
+    pub added: usize,
+    pub removed: usize,
+}
+
 /// One line of a session's history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -276,6 +285,9 @@ pub enum Entry {
     Saved {
         number: i64,
         files: usize,
+        /// Since the start of the session. Missing in older entries.
+        #[serde(default)]
+        total: Option<Total>,
     },
     Note {
         text: String,
@@ -464,6 +476,9 @@ pub struct SessionInfo {
     pub saved: Option<i64>,
     /// Whether changes were written to the folder and can be taken back.
     pub applied: bool,
+    /// When somebody last wrote there, or when it was made. Milliseconds since 1970.
+    #[serde(default)]
+    pub at: i64,
     /// What differs from the project, by the id of the tool.
     #[serde(default)]
     pub tools: BTreeMap<String, bool>,

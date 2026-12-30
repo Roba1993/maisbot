@@ -340,7 +340,8 @@ impl Hub {
         }
         new.number = last.as_ref().map_or(0, |last| last.number) + 1;
         let files = self.files.keep(&self.place(session)?, last.as_ref(), &new).await?;
-        self.db.add_snapshot(session, turn, &new, files)?;
+        let total = self.files.total(&self.place(session)?, &self.db.base(session)?, &new.commit).await?;
+        self.db.add_snapshot(session, turn, &new, files, total)?;
         if !skipped.is_empty() {
             let text = format!("not stored, because they are Git repositories of their own: {}", skipped.join(", "));
             self.db.append(session, turn, &Entry::Note { text })?;
