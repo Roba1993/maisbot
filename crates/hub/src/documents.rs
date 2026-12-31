@@ -770,7 +770,7 @@ mod tests {
         let names: Vec<_> = hub.db.documents(&session).unwrap().into_iter().map(|one| one.name).collect();
         assert_eq!(names.len(), 2);
         assert!(names.contains(&"a.txt".into()) && names.contains(&"a 2.txt".into()));
-        let Entry::User { documents, .. } = &hub.db.events(&session, 0, 10).unwrap()[0].entry else { panic!("no message") };
+        let Entry::User { documents, .. } = &hub.db.events(&session, None, 0, 10).unwrap()[0].entry else { panic!("no message") };
 
         let attached = hub.attached(documents, true, 0, Picture::LIMIT).unwrap();
         assert!(attached.text.contains("kurz") && attached.text.contains("/work/documents/a 2.txt"));
@@ -788,8 +788,8 @@ mod tests {
 
         // A copy of the session has its own.
         hub.db.end_turn(&session, hub.db.running_turn(&session).unwrap().unwrap(), &Entry::Stopped).unwrap();
-        hub.db.stop_waiting(&session).unwrap();
-        let copy = hub.fork(&who, &session, None).await.map_err(|error| error.1).unwrap();
+        hub.db.stop_waiting(&session, None).unwrap();
+        let copy = hub.fork(&who, &session, hub.db.last_chat(&session).unwrap(), None).await.map_err(|error| error.1).unwrap();
         let copies = hub.db.documents(&copy).unwrap();
         ask(&[&two]).unwrap();
         hub.db.start_next(&session).unwrap();

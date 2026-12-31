@@ -1,18 +1,20 @@
-//! The views of a session as tabs. Chat, changes and files are always there. The others only come when there is
+//! The line of tabs above every page. A VM always has chat and files. Its other views only come when there is
 //! something to see in them or when the user adds them.
 use std::{collections::BTreeSet, time::Duration};
 
 use gpui_kit::component::{
-    Selectable as _, Sizable as _,
+    ActiveTheme as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use maisbot_api::{BROWSERS, Call, InVm, Live, Reply};
+use maisbot_api::{BROWSERS, BrowserInput, Call, InVm, Live, Reply};
 
 use crate::{
     app::{Maisbot, Pending},
+    panels::{Kind, PARTS, Panel, Part, TABS},
+    start::Start,
     text::Language,
 };
 
@@ -24,13 +26,6 @@ const PAUSE: Duration = Duration::from_secs(3);
 pub enum View {
     #[default]
     Chat,
-    /// Tasks and sessions of the project, beside its planner.
-    Tasks,
-    Automations,
-    Sessions,
-    Skills,
-    Memory,
-    Changes,
     Files,
     Live(Live),
     Console,
@@ -38,21 +33,13 @@ pub enum View {
     Machine,
 }
 
-/// The page of a project: its planner with what belongs to it.
-const PROJECT: [View; 6] = [View::Chat, View::Tasks, View::Automations, View::Sessions, View::Skills, View::Memory];
-const ALWAYS: [View; 3] = [View::Chat, View::Changes, View::Files];
+const ALWAYS: [View; 2] = [View::Chat, View::Files];
 
 impl View {
     fn name(self, planner: bool, language: Language) -> SharedString {
         let key = match self {
             Self::Chat if planner => "planner",
             Self::Chat => "chat",
-            Self::Tasks => "task_list",
-            Self::Automations => "automations",
-            Self::Sessions => "sessions",
-            Self::Skills => "skills",
-            Self::Memory => "memory",
-            Self::Changes => "changes",
             Self::Files => "files",
             Self::Live(Live::Browser(1)) => "browser",
             Self::Live(Live::Browser(number)) => return format!("{} {number}", language.get("browser")).into(),
@@ -153,9 +140,7 @@ impl Maisbot {
     }
 
     fn shown_tabs(&self) -> Vec<View> {
-        if self.is_planner() {
-            PROJECT.into()
-        } else if !self.shows_files() {
+        if !self.shows_files() {
             vec![View::Chat]
         } else {
             let tabs = self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session));
@@ -176,6 +161,8 @@ impl Maisbot {
 
     fn change_tabs(&mut self, change: impl FnOnce(&mut Tabs, &InVm), window: &mut Window, cx: &mut Context<Self>) {
         let vm = self.in_vm();
+        // The settings of the VM or of a chat lie over the others.
+        (self.panel, self.error) = (None, None);
         if let Some(chat) = &self.chat {
             change(self.tabs.entry(chat.session.clone()).or_default(), &vm);
         }
@@ -183,16 +170,87 @@ impl Maisbot {
         cx.notify();
     }
 
+    /// One tab, which looks the same on every page.
+    pub fn render_tab(
+        &self,
+        id: impl Into<SharedString>,
+        name: SharedString,
+        active: bool,
+        close: Option<Button>,
+        click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme();
+        let (border, back, hover) = (theme.border, theme.tab_active, theme.accent);
+        let name = div().text_color(if active { theme.tab_active_foreground } else { theme.tab_foreground }).child(name);
+        // It fills the tab, so that it can be hit easily.
+        let tab = Button::new(id.into()).small().compact().text().selected(active).h_full().px_3().child(name);
+        h_flex()
+            .flex_none()
+            .h_full()
+            .border_r_1()
+            .border_color(border)
+            .when(active, |tab| tab.bg(back))
+            .when(!active, |tab| tab.hover(|tab| tab.bg(hover)))
+            .child(tab.on_click(cx.listener(move |this, _, window, cx| click(this, window, cx))))
+            .children(close.map(|close| div().flex_none().ml(px(-6.)).pr_1p5().child(close)))
+    }
+
+    /// The tabs of whatever is on the screen.
     pub fn render_tabs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let text = |key| self.language.get(key);
+        // A page without others beside it.
+        let single =
+            |key, cx: &mut Context<Self>| vec![self.render_tab(format!("tab-{key}"), text(key), true, None, |_, _, _| (), cx)];
+        let tabs = if let Some(panel) = &self.panel {
+            match &panel.kind {
+                Kind::Load => single("load", cx),
+                Kind::Find => single("find", cx),
+                Kind::Automations => single("automations", cx),
+                Kind::Project(id) => self.render_parts(id, panel.part, cx),
+                Kind::Session(_) | Kind::Chat(..) => self.render_session_tabs(Some(panel), cx),
+                open => {
+                    let tabs = TABS.into_iter().map(|(kind, key)| {
+                        let active = kind == *open;
+                        let click = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                            this.open_panel(kind.clone(), window, cx);
+                        };
+                        self.render_tab(format!("tab-{key}"), text(key), active, None, click, cx)
+                    });
+                    tabs.collect()
+                }
+            }
+        } else if self.picker.is_some() {
+            single("new_project", cx)
+        } else {
+            match self.starting() {
+                Some(Start::Session(project)) if self.has_machine(&project) => single("new_vm", cx),
+                Some(_) => single("new_chat", cx),
+                None => self.render_session_tabs(None, cx),
+            }
+        };
+        // It gives way so that somebody can scroll to the last ones.
+        h_flex().id("tabs").h_full().min_w_0().overflow_x_scroll().children(tabs)
+    }
+
+    fn render_parts(&self, project: &str, open: Part, cx: &mut Context<Self>) -> Vec<Div> {
+        let machine = self.has_machine(project);
+        let tabs = PARTS.into_iter().map(|(part, key)| {
+            // Without VMs the project has only chats.
+            let key = if part == Part::Sessions && !machine { "chats" } else { key };
+            let click = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.show_part(part, cx);
+            self.render_tab(format!("part-{key}"), self.language.get(key), part == open, None, click, cx)
+        });
+        tabs.collect()
+    }
+
+    /// The views of the open session. `settings` are its own or those of its chat.
+    fn render_session_tabs(&self, settings: Option<&Panel>, cx: &mut Context<Self>) -> Vec<Div> {
         let (open, shown, planner) = (self.tab(), self.shown_tabs(), self.is_planner());
         let tabs = shown.iter().map(|view| {
-            let view = *view;
-            let id = SharedString::from(format!("tab-{view:?}"));
-            let tab = Button::new(id).small().ghost().selected(view == open).label(view.name(planner, self.language));
-            let tab = tab.on_click(cx.listener(move |this, _, window, cx| {
-                this.change_tabs(|tabs, _| tabs.open = view, window, cx);
-            }));
-            let closes = !PROJECT.contains(&view) && !ALWAYS.contains(&view);
+            let (view, active) = (*view, *view == open && settings.is_none());
+            let name = view.name(planner, self.language);
+            let closes = !ALWAYS.contains(&view);
             let close = closes.then(|| {
                 let close = Button::new(SharedString::from(format!("close-{view:?}"))).xsmall().ghost().icon(IconName::X);
                 close.tooltip(self.language.get("close_view")).on_click(cx.listener(move |this, _, window, cx| {
@@ -203,11 +261,23 @@ impl Maisbot {
                     this.change_tabs(|tabs, vm| tabs.close(view, vm), window, cx);
                 }))
             });
-            h_flex().flex_none().child(tab).children(close)
+            let click = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                this.change_tabs(|tabs, _| tabs.open = view, window, cx);
+            };
+            self.render_tab(format!("tab-{view:?}"), name, active, close, click, cx)
         });
-        let tabs: Vec<_> = tabs.collect();
-        // It gives way so that somebody can scroll to the last ones.
-        h_flex().id("tabs").min_w_0().gap_0p5().overflow_x_scroll().children(tabs).children(self.render_more(cx))
+        let mut tabs: Vec<_> = tabs.collect();
+        if let Some(panel) = settings {
+            let key = match panel.kind {
+                Kind::Session(_) if panel.machine => "vm_settings",
+                _ => "chat_settings",
+            };
+            let close = Button::new("close-settings").xsmall().ghost().icon(IconName::X).tooltip(self.language.get("close_view"));
+            let close = close.on_click(cx.listener(|this, _, window, cx| this.change_tabs(|_, _| (), window, cx)));
+            tabs.push(self.render_tab("tab-settings", self.language.get(key), true, Some(close), |_, _, _| (), cx));
+        }
+        tabs.extend(self.render_more(cx).map(|more| div().flex_none().px_1p5().child(more)));
+        tabs
     }
 
     /// The plus behind the tabs.
@@ -270,13 +340,41 @@ impl Maisbot {
         self.browser.asks &= vm.ports.len() != 1;
         (self.seen.session, self.seen.vm) = (session, vm);
     }
+
+    /// Links to a server in the VM only work in its own browser. All others open outside.
+    pub fn follow_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !is_local(url) || !self.shows_files() {
+            return cx.open_url(url);
+        }
+        self.change_tabs(|tabs, _| tabs.add(View::Live(Live::Browser(1))), window, cx);
+        self.browse(BrowserInput::Open { url: url.into() });
+    }
+}
+
+fn is_local(url: &str) -> bool {
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"));
+    let host = rest.and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or_default();
+    let name = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(name, _)| name);
+    ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"].contains(&name)
 }
 
 #[cfg(test)]
 mod tests {
     use maisbot_api::{InVm, Live};
 
-    use super::{Tabs, View};
+    use super::{Tabs, View, is_local};
+
+    #[test]
+    fn only_servers_of_the_vm_are_local() {
+        for url in ["http://localhost:8000", "http://localhost/a:b", "https://127.0.0.1:3000/x?y", "http://[::1]:80/"] {
+            assert!(is_local(url), "{url}");
+        }
+        for url in
+            ["https://example.com", "http://localhost.example.com:80/", "http://localhost:1@example.com/", "mailto:a@localhost"]
+        {
+            assert!(!is_local(url), "{url}");
+        }
+    }
 
     const BROWSER: View = View::Live(Live::Browser(1));
     const SECOND: View = View::Live(Live::Browser(2));
@@ -286,8 +384,8 @@ mod tests {
     fn tabs_come_when_something_runs() {
         let mut tabs = Tabs::default();
         let (quiet, busy) = (InVm::default(), InVm { browsers: vec![1], screen: true, ..Default::default() });
-        assert_eq!(tabs.shown(&quiet), [View::Chat, View::Changes, View::Files]);
-        assert_eq!(tabs.shown(&busy), [View::Chat, View::Changes, View::Files, BROWSER, SCREEN]);
+        assert_eq!(tabs.shown(&quiet), [View::Chat, View::Files]);
+        assert_eq!(tabs.shown(&busy), [View::Chat, View::Files, BROWSER, SCREEN]);
         // Closed, it only comes back with a new start.
         tabs.open = SCREEN;
         tabs.close(SCREEN, &busy);
@@ -306,9 +404,9 @@ mod tests {
         assert_eq!(tabs.more(&vm), [SECOND, SCREEN, View::Console, View::Services, View::Machine]);
         tabs.add(SECOND);
         tabs.add(View::Console);
-        assert_eq!(tabs.shown(&vm)[3..], [BROWSER, SECOND, View::Console]);
+        assert_eq!(tabs.shown(&vm)[2..], [BROWSER, SECOND, View::Console]);
         tabs.close(View::Console, &vm);
         tabs.close(SECOND, &vm);
-        assert_eq!((tabs.open, tabs.shown(&vm).len()), (BROWSER, 4));
+        assert_eq!((tabs.open, tabs.shown(&vm).len()), (BROWSER, 3));
     }
 }

@@ -42,7 +42,11 @@ pub fn start(hub: &Arc<Hub>, session: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn stop(hub: &Hub, session: &str) {
+/// Ends the turn that runs in the session, or only one of this chat.
+pub fn stop(hub: &Hub, session: &str, chat: Option<i64>) {
+    if chat.is_some() && hub.db.running_chat(session).ok().flatten() != chat {
+        return;
+    }
     // The entry stays until the turn has cleaned up, so the next one cannot overlap.
     if let Some(stop) = hub.state.lock().unwrap().working.get_mut(session) {
         std::mem::replace(stop, oneshot::channel().0).send(()).ok();
@@ -54,11 +58,11 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
         result = work(&hub, &turn) => result.unwrap_or_else(|error| Entry::Failed { error: format!("{error:#}") }),
         _ = stopped => Entry::Stopped,
     };
-    sums_up(&hub, &turn.session, false);
+    sums_up(&hub, turn.chat, false);
     // What the AI had written before it was cut off is worth keeping.
     let mut begun = None;
     hub.drafts.send_if_modified(|all| {
-        begun = all.remove(&turn.session);
+        begun = all.remove(&turn.chat);
         begun.is_some()
     });
     if let Some(Draft { text, .. }) = begun.filter(|draft| !draft.text.trim().is_empty()) {
@@ -82,7 +86,7 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
     // Nothing was done or answered there.
     if !turn.wish.summarize {
         plugins::task_ended(&hub, &turn, &end);
-        tasks::turn_ended(&hub, &turn.session, &end);
+        tasks::turn_ended(&hub, &turn, &end);
     }
     if let Err(error) = start(&hub, &turn.session) {
         tracing::error!(session = turn.session, "could not start the next turn: {error:#}");
@@ -90,8 +94,8 @@ async fn run(hub: Arc<Hub>, turn: TurnRow, stopped: oneshot::Receiver<()>) {
 }
 
 /// Interfaces show it as long as it lasts.
-fn sums_up(hub: &Hub, session: &str, now: bool) {
-    let change = |all: &mut HashSet<String>| if now { all.insert(session.into()) } else { all.remove(session) };
+fn sums_up(hub: &Hub, chat: i64, now: bool) {
+    let change = |all: &mut HashSet<i64>| if now { all.insert(chat) } else { all.remove(&chat) };
     hub.summing.send_if_modified(change);
 }
 
@@ -196,7 +200,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     if let Some(server) = &mut server {
         let found = room::ask(server, turn.model.as_deref().unwrap_or_default()).await;
         server.context = Some(room::agree(server.context, found));
-        if found.is_some_and(|found| found < room::LITTLE) && hub.db.thread(&turn.session, &turn.ai)?.is_none() {
+        if found.is_some_and(|found| found < room::LITTLE) && hub.db.thread(turn.chat, &turn.ai)?.is_none() {
             record(Entry::Note { text: room::TOO_LITTLE.into() })?;
         }
     }
@@ -243,7 +247,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
     } else if !machine {
         Some(ONLY_CHAT.into())
     } else {
-        tasks::task_rules(hub, &turn.session)?
+        tasks::task_rules(hub, turn)?
     };
     // Without them the agent can still work.
     let skills = if machine || planner { hub.skills_of(&turn.session).await.unwrap_or_default() } else { Vec::new() };
@@ -269,7 +273,7 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         machine,
         server,
         model: turn.model.clone(),
-        thread: hub.db.thread(&turn.session, &turn.ai)?,
+        thread: hub.db.thread(turn.chat, &turn.ai)?,
         prompt,
         pictures,
         rules: Some(notes.join("\n\n")).filter(|notes| !notes.is_empty()),
@@ -302,12 +306,12 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
             answered = true;
             hub.db.set_seen(turn)?;
         }
-        sums_up(hub, &turn.session, matches!(event, AgentEvent::SummingUp));
+        sums_up(hub, turn.chat, matches!(event, AgentEvent::SummingUp));
         if let AgentEvent::Delta { text } = event {
             drafts += u64::from(!drafting);
             drafting = true;
             hub.drafts.send_modify(|all| {
-                let draft = all.entry(turn.session.clone()).or_default();
+                let draft = all.entry(turn.chat).or_default();
                 let number = (turn.id as u64) << 20 | drafts;
                 if draft.number != number {
                     *draft = Draft { number, text: String::new() };
@@ -318,11 +322,11 @@ async fn work(hub: &Arc<Hub>, turn: &TurnRow) -> Result<Entry> {
         }
         if matches!(event, AgentEvent::Text { .. } | AgentEvent::Tool { .. }) && std::mem::take(&mut drafting) {
             // Interfaces show the draft until the entry has come.
-            hub.drafts.send_if_modified(|all| all.remove(&turn.session).is_some());
+            hub.drafts.send_if_modified(|all| all.remove(&turn.chat).is_some());
         }
         match event {
-            AgentEvent::Thread { id } => hub.db.set_thread(&turn.session, &turn.ai, Some(&id))?,
-            AgentEvent::ThreadLost => hub.db.set_thread(&turn.session, &turn.ai, None)?,
+            AgentEvent::Thread { id } => hub.db.set_thread(turn.chat, &turn.ai, Some(&id))?,
+            AgentEvent::ThreadLost => hub.db.set_thread(turn.chat, &turn.ai, None)?,
             AgentEvent::Text { text } => drop(record(Entry::Text { text })?),
             AgentEvent::Tool { id, name, detail, more } => drop(record(Entry::Tool { id, name, detail, more })?),
             AgentEvent::Output { id, text, failed } => drop(record(Entry::Output { id, text, failed })?),

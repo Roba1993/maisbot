@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
@@ -129,18 +129,6 @@ impl Maisbot {
         self.load = devices;
     }
 
-    /// Opens the page about all devices.
-    pub fn load_button(&self, cx: &mut Context<Self>) -> Button {
-        let open = self.panel.as_ref().is_some_and(|panel| panel.kind == Kind::Load);
-        let button = Button::new("load")
-            .small()
-            .ghost()
-            .icon(gpui_kit::assets::IconName::Activity)
-            .tooltip(self.language.get("load"))
-            .selected(open);
-        button.on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Load, window, cx)))
-    }
-
     /// The VM of the open session: where it runs, what it uses and what it reaches.
     pub fn render_machine(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let text = |key| self.language.get(key);
@@ -154,18 +142,24 @@ impl Maisbot {
             }
             None => text("machine_off"),
         };
-        let head = h_flex().gap_2().flex_wrap().children(info.device.clone()).child(self.hint(state, cx));
+        let head = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .children(info.device.clone().filter(|_| self.several_devices()))
+            .child(self.hint(state, cx));
+        let head = head.children(self.power_button("machine", info, false, cx));
         let load = vm.map(|load| {
             let load = v_flex().w_full().max_w(scaled(900.)).gap_2().child(self.render_load(load, cx));
             load.child(self.hint(text("load_hint"), cx))
         });
         let network = self.projects().iter().find(|project| project.id == info.project).map(|project| {
-            let internet = match &project.network.internet {
+            let network = info.network.as_ref().unwrap_or(&project.network);
+            let internet = match &network.internet {
                 Internet::All => text("internet_on"),
                 Internet::None => text("internet_off"),
                 Internet::Only(hosts) => format!("{}: {}", text("internet_only"), hosts.join(" ")).into(),
             };
-            let local = text(if project.network.local { "internet_on" } else { "internet_off" });
+            let local = text(if network.local { "internet_on" } else { "internet_off" });
             let line = |name, value: SharedString| {
                 h_flex()
                     .gap_2()
@@ -173,7 +167,7 @@ impl Maisbot {
                     .child(div().flex_none().w(scaled(150.)).child(self.hint(text(name), cx)))
                     .child(value)
             };
-            let kind = Kind::Project(project.id.clone());
+            let kind = Kind::Session(info.id.clone());
             let change = Button::new("machine-network").small().label(text("machine_network"));
             let change = change.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)));
             v_flex()
@@ -182,7 +176,6 @@ impl Maisbot {
                 .text_sm()
                 .child(line("internet", internet))
                 .child(line("local_network", local))
-                .child(self.hint(text("network_hint"), cx))
                 .child(div().mt_1().child(change))
         });
         page.child(head).children(load).children(network)

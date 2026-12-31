@@ -272,7 +272,7 @@ mod tests {
         let (a, b, chats) = (project("a"), project("b"), hub.db.chats(&who.user).unwrap());
         let [one, two, chat] = [&a, &b, &chats].map(|project| hub.db.create_session(project, "x", None, None).unwrap());
         for session in [&one, &two, &chat] {
-            hub.db.queue_turn(session, ("own", "Own"), None, "x", &[], &[], None, Default::default()).unwrap();
+            hub.db.queue_turn(session, None, ("own", "Own"), None, "x", &[], &[], None, Default::default()).unwrap();
         }
         let call = |session: &str, name: &str, input: Value| super::call(&hub, (session, 1), name, &input);
         call(&one, REMEMBER, json!({"text": "Tests  with just", "source": "work"})).unwrap();

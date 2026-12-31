@@ -221,7 +221,7 @@ impl Maisbot {
             .children(rows)
     }
 
-    /// The tab on the page of a project.
+    /// On the page of a project.
     pub fn render_memory(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let page = v_flex().id("memory").size_full().p_4().gap_4().items_start().overflow_y_scroll();
         let page = page.child(self.hint(self.language.get("memory_hint"), cx).max_w(scaled(900.)));

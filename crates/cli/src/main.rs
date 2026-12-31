@@ -10,7 +10,8 @@ use anyhow::{Context, Result, bail};
 use maisbot_pair::{Login, pair};
 use maisbot_protocol::{
     AccessKind, Call, DeviceLoad, Entry, ExecResult, ExecSpec, FolderPlace, FolderPlan, InVm, Internet, Live, Load, NewProject,
-    NewSession, Overview, PairRequest, Permission, ProjectInfo, Record, Reply, TurnRequest, TurnStarted, preview_url, title_of,
+    NewSession, Overview, PairRequest, Permission, ProjectInfo, Record, Reply, Size, TurnRequest, TurnStarted, preview_url,
+    title_of,
 };
 
 use crate::{
@@ -38,40 +39,45 @@ maisbot project new <name> --chat                   create one without files and
 maisbot project rename <project> <name>
 maisbot project internet <project> all|none|<names> where its new VMs may connect to, such as example.com
 maisbot project local <project> on|off              whether its new VMs reach the network of their device
-maisbot project files <project> on|off              whether its sessions have files and a VM, or are only chats
-maisbot project large <project> on|off              whether its VMs get more processors, memory and disk
-maisbot project delete <project>                    with all its sessions
+maisbot project files <project> on|off              whether it has VMs with files, or only chats
+maisbot project size <project> <size>               what its VMs may use: auto, or for example cpus=4 memory=8 disk=30,
+                                                  the last two in GB; the device chooses what is missing
+maisbot project delete <project>                    with all its VMs and chats
 maisbot folders <device> [folder]                   list folders that the device allows
 maisbot scan <device> <folder>                      show what a project from this folder would copy
 
-Sessions
-maisbot sessions                                    list them
-maisbot new <project> <session> [device]            create one, if wanted on a certain device
+VMs and their chats
+maisbot vms                                         list them
+maisbot new <project> <vm> [device]                 create one, if wanted on a certain device
 maisbot chat <AI> [--model M] <text>                start a chat that belongs to no project
-maisbot rename <session> <name>
-maisbot move <session> <device>                     give it a VM on another device. Its files come along, except for
+maisbot rename <vm> <name>
+maisbot start <vm>                                  start it without a task
+maisbot halt <vm>                                   stop it with everything in it. Its files stay
+maisbot size <vm> <size>|project                    like that of a project, or the same as in the project
+maisbot internet <vm> all|none|<names>|project      where it may connect to, or the same as in the project
+maisbot move <vm> <device>                          give it a VM on another device. Its files come along, except for
                                                   ignored ones
-maisbot delete <session>                            delete its history, files and VM for good
-maisbot turn <session> <AI> [--model M] <text>      give an AI a task and watch it
-maisbot log <session> [--follow]                    show the history, and what else happens
-maisbot answer <session> once|session|no            answer the agent's question whether it may use a tool
-maisbot stop <session>                              stop the current and all waiting tasks
-maisbot diff <session> [from] [to]                  show changes, if wanted between two numbered states
-maisbot files <session>                             list the files
-maisbot file <session> <path>                       show a file
-maisbot apply <session> [--write]                   show what would change in the project's folder, or change it
-maisbot undo <session>                              take back the last change of the folder
+maisbot delete <vm>                                 delete its history, files and VM for good
+maisbot turn <vm> <AI> [--model M] <text>           give an AI a task and watch it
+maisbot log <vm> [--follow]                         show the history, and what else happens
+maisbot answer <vm> once|session|no                 answer the agent's question whether it may use a tool
+maisbot stop <vm>                                   stop the current and all waiting tasks
+maisbot diff <vm> [from] [to]                       show changes, if wanted between two numbered states
+maisbot files <vm>                                  list the files
+maisbot file <vm> <path>                            show a file
+maisbot apply <vm> [--write]                        show what would change in the project's folder, or change it
+maisbot undo <vm>                                   take back the last change of the folder
 
-VM of a session
-maisbot console <session>                           open a shell
-maisbot exec <session> <command> [arguments]        run a single command
-maisbot preview <session> [<port>]                  open the web server of the VM through the hub; a port if there are several
-maisbot ports <session>                             ports of the VM with a web server
-maisbot browser <session> [steps]                   use its browser. Steps: open <address>, back, forward, reload,
+Inside a VM
+maisbot console <vm>                                open a shell
+maisbot exec <vm> <command> [arguments]             run a single command
+maisbot preview <vm> [<port>]                       open the web server of the VM through the hub; a port if there are several
+maisbot ports <vm>                                  ports of the VM with a web server
+maisbot browser <vm> [steps]                        use its browser. Steps: open <address>, back, forward, reload,
                                                   click <x> <y>, type <text>, key <name>, scroll <pixels>,
                                                   picture <file>; the page has 1280 x 800 pixels
-maisbot screen <session> [steps]                    the same with the screen for programs with windows; open <command>, stop
-maisbot latency <session>                           measure hub to VM and back
+maisbot screen <vm> [steps]                         the same with the screen for programs with windows; open <command>, stop
+maisbot latency <vm>                                measure hub to VM and back
 
 AIs
 maisbot ais                                         list them with logins, limits and models
@@ -86,7 +92,7 @@ maisbot ai standard <AI> [model]                    the model for tasks without 
 maisbot ai on|off|delete <AI>
 
 Tools for the agents
-maisbot tools [<session>]                           list them, or what the agents of a session may use
+maisbot tools [<vm>]                                list them, or what the agents of a VM may use
 maisbot tool add <name> http <address>|vm <command>|plugin <file>|maisbot [options]
 maisbot tool change <tool> [http <address>|vm <command>|plugin <file>] [options]
                                                   options: --name N, --project P|all, --ask always|changes|never,
@@ -104,7 +110,7 @@ maisbot new-key <name>                              create a key for a program t
 maisbot remove-passkey <passkey>
 maisbot new-recovery                                replace the recovery codes
 
-Things are named by their id or name, sessions also as project/session. A task goes on if this program ends.
+Things are named by their id or name, VMs also as project/vm. A task goes on if this program ends.
 --yes answers questions before something is deleted. --key asks for a key, or reads it from the input.
 Changes that need your passkey show a page to open in a browser. The key of this program is kept in
 ~/.maisbot/cli.json; MAISBOT_LOGIN names another file.";
@@ -292,7 +298,7 @@ fn status(hub: &Hub) -> Result<()> {
         println!("  {}: {}", plain(&ai.name), ais::state(ai));
         ais::limits(&limits, &ai.id).iter().for_each(|limit| println!("    {limit}"));
     }
-    println!("Sessions: {} in {} projects", sessions.len(), projects.len());
+    println!("VMs and chats: {} in {} projects", sessions.len(), projects.len());
     for session in sessions.iter().filter(|session| session.working || session.asks || session.waiting > 0) {
         println!("  {}: {}", plain(&session.title), doing(session.asks, session.working, session.waiting));
     }
@@ -339,10 +345,34 @@ fn projects(hub: &Hub) -> Result<()> {
     Ok(())
 }
 
+fn internet_of(hosts: &[&str]) -> Internet {
+    match hosts {
+        ["all"] => Internet::All,
+        ["none"] => Internet::None,
+        hosts => Internet::only(&hosts.join(" ")),
+    }
+}
+
+/// Reads `auto` or for example `cpus=4 memory=8`.
+fn size_of(words: &[&str]) -> Result<Size> {
+    let mut size = Size::default();
+    for word in words.iter().filter(|word| **word != "auto") {
+        let (name, value) = word.split_once('=').context("write auto, or for example cpus=4 memory=8 disk=30")?;
+        let value = Some(value.parse().context("write whole numbers")?);
+        match name {
+            "cpus" => size.cpus = value,
+            "memory" => size.memory = value,
+            "disk" => size.disk = value,
+            _ => bail!("there are cpus, memory and disk"),
+        }
+    }
+    Ok(size)
+}
+
 fn change_project(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
     let save = |project: ProjectInfo| {
-        let ProjectInfo { id, name, network, machine, large, .. } = project;
-        hub.call(&Call::ChangeProject { project: id, name, network, machine, large })
+        let ProjectInfo { id, name, network, machine, size, .. } = project;
+        hub.call(&Call::ChangeProject { project: id, name, network, machine, size })
     };
     let on = |word: &str| match word {
         "on" => Ok(true),
@@ -363,11 +393,7 @@ fn change_project(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
         }
         ["internet", project, hosts @ ..] if !hosts.is_empty() => {
             let mut project = hub.project(project)?;
-            project.network.internet = match hosts {
-                ["all"] => Internet::All,
-                ["none"] => Internet::None,
-                hosts => Internet::only(&hosts.join(" ")),
-            };
+            project.network.internet = internet_of(hosts);
             save(project)?;
         }
         ["local", project, word] => {
@@ -378,12 +404,12 @@ fn change_project(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
         ["files", project, word] => {
             save(ProjectInfo { machine: on(word)?, ..hub.project(project)? })?;
         }
-        ["large", project, word] => {
-            save(ProjectInfo { large: on(word)?, ..hub.project(project)? })?;
+        ["size", project, words @ ..] if !words.is_empty() => {
+            save(ProjectInfo { size: size_of(words)?, ..hub.project(project)? })?;
         }
         ["delete", project] => {
             let project = hub.project(project)?;
-            let question = "with the history, files and VMs of all its sessions? A folder on a device stays as it is.";
+            let question = "with the history, files and VMs of all its VMs? A folder on a device stays as it is.";
             confirm(&format!("Delete the project {} {question}", plain(&project.name)), yes)?;
             hub.call(&Call::DeleteProject { project: project.id })?;
         }
@@ -498,7 +524,7 @@ fn general(hub: &Hub, words: &[&str]) -> Result<bool> {
         ["load"] => load(hub)?,
         ["usage"] => usage(hub, 30)?,
         ["usage", days] => usage(hub, days.parse().context("the days are a number")?)?,
-        ["sessions"] => sessions(hub)?,
+        ["vms" | "sessions"] => sessions(hub)?,
         ["projects"] => projects(hub)?,
         ["ais"] => ais::list(hub)?,
         ["tools"] => tools::list(hub)?,
@@ -559,12 +585,27 @@ fn session(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
             let question = open_question(&records).context("the agent has no question")?;
             hub.call(&Call::Permit { session, id: question.into(), permission })?;
         }
-        ("stop", []) => drop(hub.call(&Call::Stop { session: id()? })?),
+        ("stop", []) => drop(hub.call(&Call::Stop { session: id()?, chat: None })?),
+        ("start", []) => drop(hub.call(&Call::StartSession { session: id()? })?),
+        ("halt", []) => drop(hub.call(&Call::StopSession { session: id()? })?),
+        ("size", words @ [_, ..]) => {
+            let info = hub.session_info(name)?;
+            let size = if *words == ["project"] { None } else { Some(size_of(words)?) };
+            hub.call(&Call::ChangeVm { session: info.id, network: info.network, size })?;
+        }
+        ("internet", hosts @ [_, ..]) => {
+            let info = hub.session_info(name)?;
+            let project = hub.overview()?.projects.into_iter().find(|project| project.id == info.project);
+            let mut network = info.network.or(project.map(|project| project.network)).context("the project is gone")?;
+            network.internet = internet_of(hosts);
+            let network = (*hosts != ["project"]).then_some(network);
+            hub.call(&Call::ChangeVm { session: info.id, network, size: info.size })?;
+        }
         ("rename", [title]) => drop(hub.call(&Call::RenameSession { session: id()?, title: (*title).into() })?),
         ("move", [device]) => drop(hub.call(&Call::MoveSession { session: id()?, device: hub.device(device)? })?),
         ("delete", []) => {
             let info = hub.session_info(name)?;
-            confirm(&format!("Delete the session {} with its history, files and VM?", plain(&info.title)), yes)?;
+            confirm(&format!("Delete {} with its chats, files and VM?", plain(&info.title)), yes)?;
             hub.call(&Call::DeleteSession { session: info.id })?;
         }
         ("diff", []) => {
@@ -579,11 +620,13 @@ fn session(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
             write_out(patch.as_bytes())?;
         }
         ("files", []) => {
-            let Reply::Files(paths) = hub.call(&Call::Files { session: id()? })? else { return unexpected() };
+            let Reply::Files(paths) = hub.call(&Call::Files { session: id()?, at: Default::default() })? else {
+                return unexpected();
+            };
             paths.iter().for_each(|path| println!("{}", plain(path)));
         }
         ("file", [path]) => {
-            let call = Call::File { session: id()?, path: (*path).into() };
+            let call = Call::File { session: id()?, path: (*path).into(), at: Default::default() };
             let Reply::File(text) = hub.call(&call)? else { return unexpected() };
             write_out(text.context("the file does not exist, is no text or is too large to show")?.as_bytes())?;
         }

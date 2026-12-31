@@ -205,13 +205,21 @@ impl Hub {
         if !pictures.iter().all(good) {
             return Err(bad_request("only pictures in PNG and JPEG are possible"));
         }
+        if let Some(chat) = request.chat
+            && !self.db.is_chat_of(chat, &request.session)?
+        {
+            return Err(bad_request("there is no such chat"));
+        }
         let ais = self.ais(true)?;
         let named = || ais.iter().find(|ai| ai.name.to_lowercase() == request.ai.to_lowercase());
         let ai = ais.iter().find(|ai| ai.id == request.ai).or_else(named).ok_or_else(|| bad_request("there is no such AI"))?;
         if !ai.enabled {
             return Err(bad_request("this AI is turned off"));
         }
-        if request.summarize && !(ai.is_own() && self.db.thread(&request.session, &ai.id)?.is_some()) {
+        if request.summarize
+            && !(ai.is_own()
+                && self.db.thread(request.chat.map_or_else(|| self.db.last_chat(&request.session), Ok)?, &ai.id)?.is_some())
+        {
             return Err(bad_request("there is nothing to sum up yet"));
         }
         let by = if request.summarize { Some(SUMMARY) } else { by };
@@ -221,8 +229,8 @@ impl Hub {
         if ai.is_own() && model.is_none() {
             return Err(bad_request("choose a model"));
         }
-        let TurnRequest { session, prompt, pictures, documents, .. } = request;
-        Ok(self.db.queue_turn(session, (&ai.id, &ai.name), model, prompt, pictures, documents, by, wish)?)
+        let TurnRequest { session, chat, prompt, pictures, documents, .. } = request;
+        Ok(self.db.queue_turn(session, *chat, (&ai.id, &ai.name), model, prompt, pictures, documents, by, wish)?)
     }
 
     /// Which program works for a turn, and with whose models.

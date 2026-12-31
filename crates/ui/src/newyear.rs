@@ -95,16 +95,15 @@ pub fn mascot(cx: &App) -> AnyElement {
         return logo::large(cx).into_any_element();
     }
     let figure = div().relative().child(logo::large(cx)).child(logo::hat(cx).absolute().top(px(-29.)).left(px(23.)));
-    let round = || Animation::new(ROUND).repeat_synced().with_max_fps(30.);
-    let hop = |time: f32| (time * TAU * 6.).sin().abs() * 5.;
-    let place = div().absolute().w_full().flex().justify_center().child(figure);
+    let round = Animation::new(ROUND).repeat_synced().with_max_fps(30.);
+    let place = div().absolute().bottom_0().w_full().flex().justify_center().child(figure);
     div()
         .relative()
         .w(scaled(WIDTH))
         .max_w_full()
         .h(px(HEIGHT))
-        .child(div().absolute().size_full().with_animation("fireworks", round(), |sky, time| sky.child(fireworks(time))))
-        .child(place.with_animation("hop", round(), move |place, time| place.bottom(px(hop(time)))))
+        .child(div().absolute().size_full().with_animation("fireworks", round, |sky, time| sky.child(fireworks(time))))
+        .child(place)
         .into_any_element()
 }
 

@@ -21,6 +21,7 @@ gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre
 maisbot-api = { workspace = true, features = ["pictures"] }
 serde.workspace = true
 serde_json.workspace = true
+similar = "2.7"
 vt100 = "0.18"
 zune-jpeg = "0.5"
 image = { version = "0.25", default-features = false }

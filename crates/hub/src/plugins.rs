@@ -601,6 +601,7 @@ fn on_time() -> Any | Error { ret maisbot::log("time"); }
         let turn = TurnRow {
             id: 1,
             session: session.into(),
+            chat: hub.db.last_chat(session).unwrap(),
             ai: "codex".into(),
             model: None,
             prompt: "x".into(),

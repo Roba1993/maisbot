@@ -79,6 +79,7 @@ pub fn apply(settings: &Settings, window: &Window, cx: &mut App) {
         let share = f32::from(settings.size()) / 100.;
         (theme.font_size, theme.mono_font_size) = (px(TEXT * share), px(CODE * share));
     });
+    crate::frame::place_buttons(px(TEXT * f32::from(settings.size()) / 100.), window);
 }
 
 #[cfg(test)]

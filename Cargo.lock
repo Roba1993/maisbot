@@ -6350,6 +6350,7 @@ dependencies = [
  "notify-rust",
  "serde",
  "serde_json",
+ "similar",
  "tokio",
  "tokio-tungstenite 0.28.0",
  "vt100",

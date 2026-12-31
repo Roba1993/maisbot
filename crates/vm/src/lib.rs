@@ -2,7 +2,7 @@
 use std::{collections::HashSet, process::Stdio, sync::Mutex};
 
 use anyhow::{Context, Result, bail};
-use maisbot_protocol::{ExecSpec, Internet, Load, Network};
+use maisbot_protocol::{ExecSpec, Internet, Load, Network, Size};
 use serde::Deserialize;
 use tokio::process::Command;
 
@@ -11,10 +11,10 @@ pub trait VmRuntime: Send + Sync {
     /// Prepares what all VMs share. Slow the first time only.
     async fn prepare(&self) -> Result<()>;
     /// Creates the VM or starts it again with its files intact. Returns whether it did not run before.
-    /// A VM that runs keeps its size.
-    async fn ensure(&self, name: &str, network: &Network, large: bool) -> Result<bool>;
-    /// Whether the running VM has this size.
-    async fn has_size(&self, name: &str, large: bool) -> Result<bool>;
+    /// A VM that runs keeps its size and network.
+    async fn ensure(&self, name: &str, network: &Network, size: Size) -> Result<bool>;
+    /// Whether the VM was started with this network and size.
+    async fn fits(&self, name: &str, network: &Network, size: Size) -> Result<bool>;
     /// Deletes the VM with its files. Fine if there is none.
     async fn remove(&self, name: &str) -> Result<()>;
     async fn stop(&self, name: &str) -> Result<()>;
@@ -28,15 +28,17 @@ pub trait VmRuntime: Send + Sync {
 
 pub struct Limits {
     pub cpus: u32,
+    /// As `msb` reads it, like the disk.
     pub memory: String,
-    /// Size of the disk, or the usual one. It can only grow.
-    pub disk: Option<String>,
+    /// It can only grow.
+    pub disk: String,
 }
 
 pub struct Microsandbox {
-    pub limits: Limits,
-    /// For projects that want more.
-    pub large: Limits,
+    /// What a VM gets if nobody has chosen.
+    pub usual: Limits,
+    /// What the device has. The memory is in GB.
+    pub most: (u32, u32),
     /// Runners on the same computer need different ones, or they stop the VMs of each other.
     pub prefix: String,
     /// VMs that have the programs of this version.
@@ -165,16 +167,102 @@ fn parse_list(table: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-impl Microsandbox {
-    fn size(&self, large: bool) -> &Limits {
-        if large { &self.large } else { &self.limits }
+/// Labels of the VMs. They say what a VM was made and started with.
+const NETWORK: &str = "maisbot.network";
+const SIZE: &str = "maisbot.size";
+
+/// A short text that is the same for the same words (FNV-1a).
+fn mark(words: &[String]) -> String {
+    let bytes = words.iter().flat_map(|word| word.bytes().chain([0]));
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+/// The label in what `msb inspect` says about the next start.
+fn label(json: &str, name: &str) -> Result<Option<String>> {
+    let vm: serde_json::Value = serde_json::from_str(json).context("unreadable description of msb")?;
+    Ok(vm["config"]["labels"][name].as_str().map(Into::into))
+}
+
+impl Limits {
+    fn mark(&self) -> String {
+        mark(&[self.cpus.to_string(), self.memory.clone(), self.disk.clone()])
     }
+}
+
+impl Microsandbox {
+    fn limits(&self, size: Size) -> Limits {
+        let gb = |value: u32| format!("{value}G");
+        let (cpus, memory) = self.most;
+        Limits {
+            cpus: size.cpus.map_or(self.usual.cpus, |wanted| wanted.clamp(1, cpus.max(1))),
+            memory: size.memory.map_or(self.usual.memory.clone(), |wanted| gb(wanted.clamp(1, memory.max(1)))),
+            disk: size.disk.map_or(self.usual.disk.clone(), |wanted| gb(wanted.clamp(Size::MIN_DISK, Size::MAX_DISK))),
+        }
+    }
+
+    /// Makes a VM from a snapshot. Without a size for the disk it keeps the one that it has there.
+    async fn create(&self, vm: &str, from: &str, network: &[String], limits: &Limits, disk: bool) -> Result<()> {
+        let (net, size) = (format!("{NETWORK}={}", mark(network)), format!("{SIZE}={}", limits.mark()));
+        let cpus = limits.cpus.to_string();
+        // The long name would fill half of every prompt.
+        let mut args = vec!["create", "--name", vm, "--hostname", "vm", "--cpus", &cpus, "--memory", &limits.memory];
+        args.extend(["--from-snapshot", from, "--label", &net, "--label", &size]);
+        args.extend(network.iter().map(String::as_str));
+        if disk {
+            args.extend(["--root-disk", &limits.disk]);
+        }
+        msb(&args).await.map(drop)
+    }
+
+    /// Gives a stopped VM another network. msb cannot do that, so a new VM takes over the whole disk of the old one.
+    /// From the first step on there is always the VM or its snapshot.
+    async fn renew(&self, vm: &str, network: &[String], limits: &Limits, there: bool) -> Result<()> {
+        let kept = kept(vm);
+        if there {
+            // One that is left from before is older than the VM.
+            if has_snapshot(&kept).await? {
+                msb(&["snapshot", "remove", "--all", &kept]).await?;
+            }
+            msb(&["snapshot", "create", &kept, "--sandbox", vm, "--name", "now"]).await?;
+            msb(&["rm", vm]).await?;
+        }
+        self.create(vm, &kept, network, limits, false).await?;
+        msb(&["stop", vm]).await?;
+        msb(&["snapshot", "remove", "--all", &kept]).await.map(drop)
+    }
+}
+
+impl Microsandbox {
+    /// For the next start of a stopped VM.
+    async fn resize(&self, vm: &str, limits: &Limits) -> Result<()> {
+        if let Err(error) = msb(&["modify", vm, "--next-start", "--root-disk", &limits.disk]).await
+            // It has this size already or is even larger.
+            && !error.to_string().contains("only grow")
+        {
+            return Err(error);
+        }
+        let (cpus, size) = (limits.cpus.to_string(), format!("{SIZE}={}", limits.mark()));
+        let memory = &limits.memory;
+        let mut args = vec!["modify", vm, "--next-start", "--cpus", &cpus, "--max-cpus", &cpus];
+        args.extend(["--memory", memory, "--max-memory", memory, "--label", &size]);
+        msb(&args).await.map(drop)
+    }
+}
+
+/// Name of the snapshot that a VM takes its disk from while it changes.
+fn kept(vm: &str) -> String {
+    format!("{vm}-kept")
+}
+
+async fn has_snapshot(name: &str) -> Result<bool> {
+    Ok(msb(&["snapshot", "list"]).await?.lines().any(|line| line.split_whitespace().next() == Some(name)))
 }
 
 #[async_trait::async_trait]
 impl VmRuntime for Microsandbox {
     async fn prepare(&self) -> Result<()> {
-        if msb(&["snapshot", "list"]).await?.lines().any(|l| l.split_whitespace().next() == Some(BASE)) {
+        if has_snapshot(BASE).await? {
             return Ok(());
         }
         tracing::info!("preparing the base VM, this takes a few minutes once");
@@ -189,6 +277,9 @@ impl VmRuntime for Microsandbox {
     async fn remove(&self, name: &str) -> Result<()> {
         let vm = valid(&self.prefix, name)?;
         self.current.lock().unwrap().remove(&vm);
+        if has_snapshot(&kept(&vm)).await? {
+            msb(&["snapshot", "remove", "--all", &kept(&vm)]).await?;
+        }
         let Some((_, running)) = parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) else { return Ok(()) };
         if running {
             msb(&["stop", &vm]).await?;
@@ -196,51 +287,30 @@ impl VmRuntime for Microsandbox {
         msb(&["rm", &vm]).await.map(drop)
     }
 
-    async fn has_size(&self, name: &str, large: bool) -> Result<bool> {
-        let wanted = self.size(large).cpus;
-        Ok(self.load().await?.into_iter().find(|(vm, _)| vm == name).is_none_or(|(_, load)| load.cpus == wanted))
+    async fn fits(&self, name: &str, reach: &Network, size: Size) -> Result<bool> {
+        let json = msb(&["inspect", "--format", "json", &valid(&self.prefix, name)?]).await?;
+        Ok(label(&json, NETWORK)? == Some(mark(&network(reach)?)) && label(&json, SIZE)? == Some(self.limits(size).mark()))
     }
 
-    async fn ensure(&self, name: &str, reach: &Network, large: bool) -> Result<bool> {
+    async fn ensure(&self, name: &str, reach: &Network, size: Size) -> Result<bool> {
         let vm = valid(&self.prefix, name)?;
-        let size = self.size(large);
-        let cpus = size.cpus.to_string();
-        let started = match parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm) {
-            Some((_, true)) => false,
-            Some((_, false)) => {
-                msb(&["modify", &vm, "--next-start", "--cpus", &cpus, "--memory", &size.memory]).await?;
-                if let Some(disk) = &size.disk
-                    && let Err(error) = msb(&["modify", &vm, "--next-start", "--root-disk", disk]).await
-                    // It has this size already or is even larger.
-                    && !error.to_string().contains("only grow")
-                {
-                    return Err(error);
-                }
+        let (network, limits) = (network(reach)?, self.limits(size));
+        let state = parse_list(&msb(&["ls"]).await?).into_iter().find(|(n, _)| *n == vm).map(|(_, running)| running);
+        let started = state != Some(true);
+        if started {
+            let there = state.is_some();
+            let known = if there { label(&msb(&["inspect", "--format", "json", &vm]).await?, NETWORK)? } else { None };
+            if there && known.as_ref() == Some(&mark(&network)) {
+                self.resize(&vm, &limits).await?;
                 msb(&["start", &vm]).await?;
-                true
+            } else if there || has_snapshot(&kept(&vm)).await? {
+                self.renew(&vm, &network, &limits, there).await?;
+                self.resize(&vm, &limits).await?;
+                msb(&["start", &vm]).await?;
+            } else {
+                self.create(&vm, BASE, &network, &limits, true).await?;
             }
-            None => {
-                let network = network(reach)?;
-                let mut args = vec![
-                    "create",
-                    "--name",
-                    &vm,
-                    // The long name would fill half of every prompt.
-                    "--hostname",
-                    "vm",
-                    "--cpus",
-                    &cpus,
-                    "--memory",
-                    &size.memory,
-                    "--from-snapshot",
-                    BASE,
-                ];
-                args.extend(network.iter().map(String::as_str));
-                args.extend(size.disk.iter().flat_map(|disk| ["--root-disk", disk]));
-                msb(&args).await?;
-                true
-            }
-        };
+        }
         if started || !self.current.lock().unwrap().contains(&vm) {
             msb(&["exec", "-q", &vm, "--", "sh", "-c", &guest_script()]).await?;
             self.current.lock().unwrap().insert(vm);
@@ -297,6 +367,28 @@ mod tests {
         for bad in ["", "--help", "a b", "../x", "A"] {
             assert!(valid(PREFIX, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn sizes_stay_within_the_device() {
+        let usual = Limits { cpus: 2, memory: "3G".into(), disk: "20G".into() };
+        let vms = Microsandbox { usual, most: (8, 16), prefix: PREFIX.into(), current: Default::default() };
+        let limits = |cpus, memory, disk| {
+            let limits = vms.limits(Size { cpus, memory, disk });
+            (limits.cpus, limits.memory, limits.disk)
+        };
+        assert_eq!(limits(None, None, None), (2, "3G".into(), "20G".into()));
+        assert_eq!(limits(Some(4), None, Some(50)), (4, "3G".into(), "50G".into()));
+        assert_eq!(limits(Some(64), Some(256), Some(1)), (8, "16G".into(), "4G".into()));
+    }
+
+    #[test]
+    fn labels_tell_what_a_vm_was_made_with() {
+        let marks = [&["a", "b"][..], &["ab"], &["b", "a"], &[]]
+            .map(|words| mark(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>()));
+        assert_eq!(marks.iter().collect::<HashSet<_>>().len(), 4);
+        let json = r#"{"active_config":{"labels":{"maisbot.size":"old"}},"config":{"labels":{"maisbot.size":"new"}}}"#;
+        assert_eq!((label(json, SIZE).unwrap(), label(json, NETWORK).unwrap()), (Some("new".into()), None));
     }
 
     #[test]

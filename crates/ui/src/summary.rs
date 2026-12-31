@@ -109,12 +109,12 @@ impl Maisbot {
     fn summarize(&mut self, hint: String, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(chat), Some(ai)) = (&self.chat, self.chosen_ai()) else { return };
         chat.scroll_to_end();
-        let (session, model) = (chat.session.clone(), self.chosen_model(ai));
+        let (session, chat, model) = (chat.session.clone(), Some(chat.id), self.chosen_model(ai));
         if !hint.is_empty() {
             self.message.update(cx, |state, cx| state.set_value("", window, cx));
         }
         let ai = self.chosen_ai().map(|ai| ai.id.clone()).unwrap_or_default();
-        let request = TurnRequest { session, ai, model, prompt: hint, summarize: true, ..Default::default() };
+        let request = TurnRequest { session, chat, ai, model, prompt: hint, summarize: true, ..Default::default() };
         self.error = None;
         self.call(Call::Send(request), Pending::Nothing);
         cx.notify();

@@ -356,6 +356,21 @@ pub fn zone() -> String {
     name.unwrap_or_else(|| "UTC".into())
 }
 
+/// Day of the week from 1 for Monday, and minutes since midnight, where the user is.
+pub fn local(at: i64) -> (u8, u16) {
+    #[cfg(target_family = "wasm")]
+    {
+        let time = js_sys::Date::new(&(at as f64).into());
+        // There Sunday is 0.
+        ((time.get_day() as u8 + 6) % 7 + 1, (time.get_hours() * 60 + time.get_minutes()) as u16)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let time = jiff::Timestamp::from_millisecond(at).unwrap_or_default().to_zoned_datetime(jiff::tz::TimeZone::system());
+        (time.weekday().to_monday_one_offset() as u8, time.hour() as u16 * 60 + time.minute() as u16)
+    }
+}
+
 /// Month and day where the user is.
 pub fn today() -> (u8, u8) {
     #[cfg(target_family = "wasm")]

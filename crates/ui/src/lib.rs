@@ -4,14 +4,15 @@ mod ais;
 mod app;
 mod automations;
 mod browser;
-mod changes;
 mod chat;
+mod compare;
 mod connectors;
 mod console;
 mod documents;
 mod files;
 mod find;
 mod folders;
+mod frame;
 mod load;
 mod logo;
 mod look;
@@ -23,6 +24,7 @@ mod pictures;
 mod platform;
 mod publish;
 mod services;
+mod size;
 mod skills;
 mod speech;
 mod start;
@@ -39,7 +41,7 @@ use std::borrow::Cow;
 
 use gpui_kit::{prelude::*, *};
 
-gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, File, Folder, FolderOpen, FolderPlus, SquarePen, Search, Settings, Sun, Moon, Mic, Square, Volume2, Paperclip, Loader, Undo2, ListTodo, Brain, Bookmark, ArrowUp, Activity]);
+gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, File, Folder, FolderOpen, FolderPlus, SquarePen, Search, Settings, Sun, Moon, Mic, Square, Volume2, Paperclip, Loader, Undo2, ListTodo, Brain, Bookmark, ArrowUp, Activity, Clock, CircleDashed, MessageSquare, Archive, Play, CalendarClock, FileDiff, Save, ArrowLeft, Flag, GitCommitHorizontal]);
 
 pub fn launch(cx: &mut App) {
     gpui_kit::init(cx);
@@ -55,8 +57,8 @@ pub fn launch(cx: &mut App) {
     look::init(cx);
     typing::init(cx);
     find::bind(cx);
-    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| app::Maisbot::new(window, cx)))
-        .detach_and_log_err(cx);
+    files::bind(cx);
+    gpui_kit::open_window(frame::options(), cx, |window, cx| cx.new(|cx| app::Maisbot::new(window, cx))).detach_and_log_err(cx);
     cx.activate(true);
 }
 

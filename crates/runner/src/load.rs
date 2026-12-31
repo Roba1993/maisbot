@@ -36,6 +36,16 @@ impl Rates {
     }
 }
 
+/// Processors of the device, and its memory in GB.
+pub fn device() -> (u32, u32) {
+    let cpus = std::thread::available_parallelism().map_or(1, |all| all.get() as u32);
+    let memory = System::new().map_or(1, |mut system| {
+        system.refresh_memory();
+        (system.total_memory() as f64 / f64::from(1 << 30)).round() as u32
+    });
+    (cpus, memory.max(1))
+}
+
 pub struct Meter {
     system: System,
     networks: Networks,

@@ -164,6 +164,7 @@ impl Hub {
         // What is not in the folder yet belongs to the changes of the new session too.
         let base = self.db.last_apply(before)?.map_or_else(|| self.db.base(before), |(_, commit)| Ok(commit))?;
         self.db.create_session(project, title, None, Some((&id, &live, &base)))?;
+        self.db.copy_vm(before, &id)?;
         self.follow_push(before, &Place { session: id.clone(), ..from }).await?;
         Ok(id)
     }

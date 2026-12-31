@@ -20,8 +20,8 @@ impl Hub {
     }
 
     async fn remove_session(self: &Arc<Self>, session: &str) -> Result<(), ApiError> {
-        self.db.stop_waiting(session)?;
-        turns::stop(self, session);
+        self.db.stop_waiting(session, None)?;
+        turns::stop(self, session, None);
         let ended = async {
             while self.state.lock().unwrap().working.contains_key(session) {
                 sleep(Duration::from_millis(100)).await;

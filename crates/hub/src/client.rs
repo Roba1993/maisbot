@@ -1,13 +1,13 @@
 //! The connection of an interface: one WebSocket with JSON messages, the same for app and browser.
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message, WebSocket};
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use maisbot_protocol::{
-    API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, Entry, LOGIN_NEEDED, Login, MEMORY,
-    Overview, Reply, Role, Scope, ServerMessage, Tool, TurnStarted, WEB,
+    API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, LOGIN_NEEDED, Login, MEMORY, Overview,
+    Reply, Role, Scope, ServerMessage, Tool, TurnStarted, WEB,
 };
 use serde::Serialize;
 use tokio::{
@@ -17,7 +17,7 @@ use tokio::{
 };
 
 use crate::{
-    ApiError, Hub, PING, auth::Caller, automations, bad_request, check_name, check_network, live, memory::Place, plugins,
+    ApiError, Hub, PING, auth::Caller, automations, bad_request, check_name, check_network, check_size, live, memory::Place,
     preview, services, tasks, turns,
 };
 
@@ -25,7 +25,6 @@ use crate::{
 const GATHER: Duration = Duration::from_millis(100);
 const PAGE: u32 = 200;
 const PATCH_LIMIT: usize = 10 * 1024 * 1024;
-const FILE_LIMIT: usize = 1024 * 1024;
 
 /// Ends its task when the client goes away or follows something else.
 struct Guard(JoinHandle<()>);
@@ -92,8 +91,8 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                 };
                 let ClientMessage { id, call } = serde_json::from_str(&data).context("unreadable message")?;
                 let result = match call {
-                    Call::Follow { session, after } => hub.may_session(who, &session, Role::Viewer).map(|()| {
-                        _following = Some(Guard(tokio::spawn(follow(hub.clone(), session, after, to.clone()))));
+                    Call::Follow { session, chat, after } => hub.may_chat(who, &session, chat, Role::Viewer).map(|()| {
+                        _following = Some(Guard(tokio::spawn(follow(hub.clone(), session, chat, after, to.clone()))));
                         Reply::Nothing
                     }),
                     call => match views.handle(&hub, who, &call) {
@@ -105,7 +104,11 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::CreateSession(_)
                                 | Call::AddDocument { .. }
                                 | Call::Document { .. }
+                                | Call::SaveTask { .. }
                                 | Call::Diff { .. }
+                                | Call::SaveFile { .. }
+                                | Call::Moments { .. }
+                                | Call::Changed { .. }
                                 | Call::Folders { .. }
                                 | Call::ScanFolder(_)
                                 | Call::Apply { .. }
@@ -127,6 +130,8 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::StartTasks { .. }
                                 | Call::Search { .. }
                                 | Call::ArchiveSession { .. }
+                                | Call::StopSession { .. }
+                                | Call::StartSession { .. }
                                 | Call::RunAutomation { .. }
                                 | Call::Services { .. }
                                 | Call::StartService { .. }
@@ -211,12 +216,9 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             turns::start(hub, &new.session)?;
             Reply::Started(TurnStarted { turn, seq })
         }
-        Call::Stop { session } => {
+        Call::Stop { session, chat } => {
             hub.may_session(who, &session, Role::Editor)?;
-            for turn in hub.db.stop_waiting(&session)? {
-                plugins::task_ended(hub, &turn, &Entry::Stopped);
-            }
-            turns::stop(hub, &session);
+            hub.stop_work(&session, chat)?;
             Reply::Nothing
         }
         Call::Diff { session, from, to } => {
@@ -226,13 +228,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             }
             Reply::Diff(String::from_utf8_lossy(&patch).into_owned())
         }
-        Call::Files { session } => {
-            hub.may_session(who, &session, Role::Viewer)?;
-            Reply::Files(match hub.db.live(&session)? {
-                Some(live) => hub.files.list(&hub.place(&session)?, &live.commit).await?,
-                None => Vec::new(),
-            })
-        }
+        Call::Files { session, at } => Reply::Files(hub.files_at(who, &session, &at).await?),
         Call::Picture { session, id } => {
             hub.may_session(who, &session, Role::Viewer)?;
             Reply::Picture(hub.db.picture(&session, &id)?.ok_or_else(|| bad_request("there is no such picture"))?)
@@ -243,24 +239,24 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             let data = hub.db.document(&session, &id)?.ok_or_else(|| bad_request("there is no such document"))?;
             Reply::Data(BASE64_STANDARD.encode(data))
         }
-        Call::File { session, path } => {
-            hub.may_session(who, &session, Role::Viewer)?;
-            Reply::File(match hub.db.live(&session)? {
-                Some(live) => hub.files.read(&hub.place(&session)?, &live.commit, &path, FILE_LIMIT).await?,
-                None => None,
-            })
+        Call::File { session, path, at } => Reply::File(hub.file_at(who, &session, &path, &at).await?),
+        Call::SaveFile { session, path, text, known } => {
+            Reply::Written(hub.save_file(who, &session, &path, &text, known.as_deref()).await?)
         }
-        Call::ChangeProject { project, name, network, machine, large } => {
+        Call::Moments { session } => Reply::Moments(hub.moments(who, &session).await?),
+        Call::Changed { session, from, to } => Reply::Changed(hub.changed(who, &session, &from, &to).await?),
+        Call::ChangeProject { project, name, network, machine, size } => {
             hub.may_project(who, &project, Role::Owner)?;
             check_name(&name)?;
             check_network(&network)?;
+            check_size(&size)?;
             if machine && hub.db.chats(&who.user)? == project {
                 return Err(bad_request("chats without a project have no files"));
             }
             if !machine && hub.db.folder(&project)?.is_some() {
                 return Err(bad_request("a project with a folder needs its files"));
             }
-            hub.db.change_project(&project, name.trim(), &network, machine, large)?;
+            hub.db.change_project(&project, name.trim(), &network, machine, size)?;
             Reply::Nothing
         }
         Call::RenameSession { session, title } => {
@@ -277,7 +273,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.go_back(who, &session, to, files).await?;
             Reply::Nothing
         }
-        Call::Fork { session, to } => Reply::Created(hub.fork(who, &session, to).await?),
+        Call::Fork { session, chat, to } => Reply::Created(hub.fork(who, &session, chat, to).await?),
         Call::DeleteSession { session } => {
             hub.delete_session(who, &session).await?;
             Reply::Nothing
@@ -325,11 +321,11 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.may_session(who, &session, Role::Editor)?;
             Reply::InVm(preview::in_vm(hub, &session).await?)
         }
-        Call::SaveTask { project, id, title, text, independent } => {
+        Call::SaveTask { project, id, title, text, vm } => {
             hub.may_project(who, &project, Role::Editor)?;
             match id {
-                Some(id) => hub.db.change_task(&project, id, &title, &text, independent)?,
-                None => drop(hub.db.add_tasks(&project, &[tasks::NewTask { title, text, independent }])?),
+                Some(id) => tasks::change(hub, &project, id, tasks::NewTask { title, text, vm }).await?,
+                None => drop(tasks::add(hub, &project, vec![tasks::NewTask { title, text, vm }]).await?),
             }
             Reply::Nothing
         }
@@ -350,6 +346,32 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         }
         Call::ArchiveSession { session, archived } => {
             hub.archive(who, &session, archived).await?;
+            Reply::Nothing
+        }
+        Call::StopSession { session } => {
+            hub.stop_session(who, &session).await?;
+            Reply::Nothing
+        }
+        Call::StartSession { session } => {
+            hub.start_session(who, &session).await?;
+            Reply::Nothing
+        }
+        Call::ChangeVm { session, network, size } => {
+            // Like in the project, only its owner opens the way to the internet.
+            hub.may_session(who, &session, Role::Owner)?;
+            network.as_ref().map_or(Ok(()), check_network)?;
+            size.as_ref().map_or(Ok(()), check_size)?;
+            hub.db.change_vm(&session, network.as_ref(), size)?;
+            Reply::Nothing
+        }
+        Call::NewChat { session } => Reply::Chat(hub.new_chat(who, &session)?),
+        Call::RenameChat { session, chat, title } => {
+            check_name(&title)?;
+            hub.rename_chat(who, &session, chat, title.trim())?;
+            Reply::Nothing
+        }
+        Call::DeleteChat { session, chat } => {
+            hub.delete_chat(who, &session, chat)?;
             Reply::Nothing
         }
         Call::Search { text, session } => {
@@ -379,6 +401,10 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
         }
         Call::SaveAutomation(new) => {
             hub.may_project(who, &new.project, Role::Editor)?;
+            if new.id != 0 {
+                // It may come from another project.
+                hub.may_project(who, &hub.db.project_of_automation(new.id)?, Role::Editor)?;
+            }
             hub.db.save_automation(&new)?;
             Reply::Nothing
         }
@@ -527,19 +553,24 @@ pub fn status(hub: &Hub, who: &Caller) -> Result<Status> {
 pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
     let online = hub.runners.borrow();
     let device = |(id, name): (String, String)| {
-        let max_vms = online.get(&id).map(|link| link.max_vms);
-        DeviceInfo { online: max_vms.is_some(), max_vms, id, name }
+        let link = online.get(&id);
+        let (cpus, memory) = link.map(|link| link.has).unzip();
+        DeviceInfo { online: link.is_some(), max_vms: link.map(|link| link.max_vms), cpus, memory, id, name }
     };
     let manages_ais = hub.manages_ais(who);
-    let mut sessions = hub.db.sessions(&who.user)?;
-    {
+    let (mut sessions, mut chats) = (hub.db.sessions(&who.user)?, hub.db.all_chats(&who.user)?);
+    let ask: HashSet<_> = {
         let state = hub.state.lock().unwrap();
-        for session in &mut sessions {
-            session.asks = state.permissions.open.values().any(|question| question.session == session.id)
-                // Its next answer may settle it.
-                || (session.asks && !session.working && session.waiting == 0);
+        for chat in &mut chats {
+            let permission = chat.working && state.permissions.open.values().any(|question| question.session == chat.session);
+            // Its next answer may settle it.
+            chat.asks = permission || (chat.asks && !chat.working && chat.waiting == 0);
         }
-    }
+        chats.iter().filter(|chat| chat.asks).map(|chat| chat.session.clone()).collect()
+    };
+    sessions.iter_mut().for_each(|session| session.asks = ask.contains(&session.id));
+    let running: HashSet<_> = online.values().flat_map(|link| link.loads.lock().unwrap().running()).collect();
+    sessions.iter_mut().for_each(|session| session.runs = running.contains(&session.id));
     let mut projects = hub.db.projects(&who.user)?;
     let connectors = hub.db.connectors(&who.user)?.into_iter();
     let connectors = connectors.map(|c| Tool { id: c.id, name: c.name, project: c.project, on: c.enabled });
@@ -559,6 +590,7 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
         projects,
         tools,
         sessions,
+        chats,
         devices: hub.db.devices(&who.user)?.into_iter().map(device).collect(),
         agents: hub.bridge.borrow().is_some(),
         max_agents: hub.max_agents,
@@ -596,7 +628,7 @@ async fn send_overview(hub: Arc<Hub>, who: Caller, to: mpsc::Sender<Message>) {
     }
 }
 
-async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender<Message>) {
+async fn follow(hub: Arc<Hub>, session: String, chat: i64, mut after: i64, to: mpsc::Sender<Message>) {
     let (mut latest, mut data) = (hub.db.latest.subscribe(), hub.db.changed.subscribe());
     let mut files = None;
     let (mut drafts, mut summing) = (hub.drafts.subscribe(), hub.summing.subscribe());
@@ -607,31 +639,31 @@ async fn follow(hub: Arc<Hub>, session: String, mut after: i64, to: mpsc::Sender
         latest.borrow_and_update();
         data.borrow_and_update();
         loop {
-            let records = match hub.db.events(&session, after, PAGE) {
+            let records = match hub.db.events(&session, Some(chat), after, PAGE) {
                 Ok(records) => records,
                 Err(error) => return tracing::error!("history: {error:#}"),
             };
             let Some(last) = records.last() else { break };
             after = last.seq;
-            if to.send(text(&ServerMessage::Records { session: session.clone(), records })).await.is_err() {
+            if to.send(text(&ServerMessage::Records { chat, records })).await.is_err() {
                 return;
             }
         }
-        let more = drafts.borrow_and_update().get(&session).and_then(|now| {
+        let more = drafts.borrow_and_update().get(&chat).and_then(|now| {
             let known = if now.number == draft.0 { draft.1 } else { 0 };
             draft = (now.number, now.text.len());
             (known < now.text.len()).then(|| now.text[known..].to_owned())
         });
         if let Some(more) = more {
-            let message = ServerMessage::Draft { session: session.clone(), number: draft.0, text: more };
+            let message = ServerMessage::Draft { chat, number: draft.0, text: more };
             if to.send(text(&message)).await.is_err() {
                 return;
             }
         }
-        let now = summing.borrow_and_update().contains(&session);
+        let now = summing.borrow_and_update().contains(&chat);
         if now != sums_up {
             sums_up = now;
-            if to.send(text(&ServerMessage::SummingUp { session: session.clone(), now })).await.is_err() {
+            if to.send(text(&ServerMessage::SummingUp { chat, now })).await.is_err() {
                 return;
             }
         }

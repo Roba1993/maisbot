@@ -146,7 +146,8 @@ impl Maisbot {
         let project = self.projects().iter().find(|project| project.id == *id);
         let name = project.map(|project| project.name.clone()).unwrap_or_default();
         let section = |title| v_flex().w_full().gap_1().items_start().child(text(title));
-        let device = self.has_machine(id).then(|| {
+        let machine = self.has_machine(id);
+        let device = machine.then(|| {
             let menu = self.device_menu("session-device", self.device.clone(), true, |this, id| this.device = id, cx);
             section("device").child(menu).child(self.hint(text("device_hint"), cx))
         });
@@ -154,17 +155,17 @@ impl Maisbot {
         let settings = Button::new("start-project").small().label(text("project_settings"));
         let settings =
             settings.on_click(cx.listener(move |this, _, window, cx| this.open_panel(Kind::Project(id.clone()), window, cx)));
-        let input = Input::new(&self.name).aria_label(text("session_name"));
+        let input = Input::new(&self.name).aria_label(text(if machine { "vm_name" } else { "chat_name" }));
         let form = v_flex()
             .w_full()
             .max_w(scaled(680.))
             .gap_5()
             .items_start()
-            .child(h_flex().w_full().gap_2().text_lg().child(text("new_session")).child(self.hint(name.into(), cx).truncate()))
+            .child(self.hint(format!("{}: {name}", text("project")).into(), cx).truncate())
             .child(
                 section("name")
                     .child(div().w(scaled(320.)).max_w_full().child(input))
-                    .child(self.hint(text("session_name_hint"), cx)),
+                    .children(machine.then(|| self.hint(text("vm_name_hint"), cx))),
             )
             .children(device)
             .child(section("ai_and_model").children(self.model_button(cx)))

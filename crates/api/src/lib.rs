@@ -26,6 +26,9 @@ pub enum Effort {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRequest {
     pub session: String,
+    /// A chat of the session. Without it, the one that somebody wrote in last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<i64>,
     /// Id or name of an `Ai`.
     #[serde(alias = "agent")]
     pub ai: String,
@@ -238,6 +241,61 @@ pub struct Total {
     pub removed: usize,
 }
 
+/// A point in the history of a session's files.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Point {
+    /// When the session began.
+    Start,
+    /// A numbered state.
+    State(i64),
+    /// The id of a commit.
+    Commit(String),
+    /// The newest commit, whichever that is. Without one the same as `Start`.
+    Head,
+    #[default]
+    Now,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MomentKind {
+    Start,
+    Commit,
+    Message,
+}
+
+/// Something that the files can be compared with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moment {
+    pub kind: MomentKind,
+    /// The title of the commit or the beginning of the message.
+    pub name: String,
+    /// Milliseconds since 1970.
+    pub at: i64,
+    /// The files before the answer to a message. The same as `after` for all others.
+    pub before: Point,
+    pub after: Point,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileChange {
+    Added,
+    Changed,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedFile {
+    pub path: String,
+    pub change: FileChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Written {
+    Saved,
+    /// Somebody else has changed the file meanwhile, so nothing was written. Its text now, if there is one.
+    Differs(Option<String>),
+}
+
 /// One line of a session's history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -428,19 +486,44 @@ impl Internet {
     }
 }
 
+/// What a VM may use at most. The device chooses what is missing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub cpus: Option<u32>,
+    /// In GB, like the disk.
+    pub memory: Option<u32>,
+    /// It only grows. A smaller number changes nothing in a VM that is already there.
+    pub disk: Option<u32>,
+}
+
+impl Size {
+    pub const MAX_CPUS: u32 = 64;
+    pub const MAX_MEMORY: u32 = 256;
+    /// The programs that every VM has need some room.
+    pub const MIN_DISK: u32 = 4;
+    pub const MAX_DISK: u32 = 1000;
+
+    pub fn is_valid(&self) -> bool {
+        let fits = |value: Option<u32>, min, max| value.is_none_or(|value| (min..=max).contains(&value));
+        fits(self.cpus, 1, Self::MAX_CPUS)
+            && fits(self.memory, 1, Self::MAX_MEMORY)
+            && fits(self.disk, Self::MIN_DISK, Self::MAX_DISK)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInfo {
     pub id: String,
     pub name: String,
     pub role: Role,
     pub folder: Option<FolderPlace>,
-    /// For new VMs of the project.
+    /// Of its VMs that have no network of their own.
     pub network: Network,
     /// Whether sessions have files and a VM. Without them they are only chats and need no device.
     pub machine: bool,
-    /// Whether its VMs are large, for example to build big programs.
+    /// Of its VMs that have no size of their own.
     #[serde(default)]
-    pub large: bool,
+    pub size: Size,
     /// Where its work is published.
     #[serde(default)]
     pub git: Option<String>,
@@ -463,6 +546,9 @@ pub struct SessionInfo {
     pub working: bool,
     /// Whether the agent waits for the user's permission.
     pub asks: bool,
+    /// Whether its VM is running.
+    #[serde(default)]
+    pub runs: bool,
     pub turns: i64,
     /// The chat of the project in which its work is planned. Every project has one.
     #[serde(default)]
@@ -476,12 +562,38 @@ pub struct SessionInfo {
     pub saved: Option<i64>,
     /// Whether changes were written to the folder and can be taken back.
     pub applied: bool,
+    /// Whether the newest files are neither in the folder nor on a Git server.
+    #[serde(default)]
+    pub unpublished: bool,
     /// When somebody last wrote there, or when it was made. Milliseconds since 1970.
     #[serde(default)]
     pub at: i64,
     /// What differs from the project, by the id of the tool.
     #[serde(default)]
     pub tools: BTreeMap<String, bool>,
+    /// What its VM reaches, if that differs from the project.
+    #[serde(default)]
+    pub network: Option<Network>,
+    /// The size of its VM, if that differs from the project.
+    #[serde(default)]
+    pub size: Option<Size>,
+}
+
+/// A chat of a session. All chats of a session share its VM, so an AI works in only one of them at a time.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInfo {
+    pub id: i64,
+    pub session: String,
+    /// Empty until the first message.
+    pub title: String,
+    pub working: bool,
+    /// Messages that wait, for example until another chat of the session is done.
+    pub waiting: i64,
+    pub asks: bool,
+    pub failed: bool,
+    pub turns: i64,
+    /// When somebody last wrote there, or when it was made. Milliseconds since 1970.
+    pub at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,34 +601,51 @@ pub struct SessionInfo {
 pub enum TaskState {
     /// Only planned.
     Open,
-    /// Starts as soon as the task before it is done.
+    /// Starts as soon as the tasks before it in the same VM are done.
     Queued,
     Running,
     Done,
     Failed,
 }
 
-/// Something that an AI is to do in a session of its own.
+/// Something that an AI is to do in a chat of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub id: i64,
     pub project: String,
     pub title: String,
     pub text: String,
-    /// The task that has to be done first. This one goes on with its files.
-    pub after: Option<i64>,
     /// Chosen when it starts.
     pub ai: Option<String>,
     pub model: Option<String>,
     pub state: TaskState,
+    /// Where it runs. Without one it gets a new one when it starts.
     pub session: Option<String>,
+    /// Its chat, as soon as it has started.
+    #[serde(default)]
+    pub chat: Option<i64>,
+}
+
+/// Which VM a task runs in.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskVm {
+    /// The one that was used last, or a new one if there is none.
+    #[default]
+    Last,
+    /// Id of a session.
+    Known(String),
+    /// A new one with this name.
+    New(String),
 }
 
 /// A message or an answer that was found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hit {
     pub session: String,
-    /// Number of the entry; 0 if only the title was found.
+    /// Missing if the name of the session was found.
+    #[serde(default)]
+    pub chat: Option<i64>,
+    /// Number of the entry; 0 if only a title was found.
     pub seq: i64,
     pub at: i64,
     /// The part around the first word.
@@ -544,6 +673,13 @@ pub enum Trigger {
     ServiceFailed,
 }
 
+impl Trigger {
+    /// Whether it waits for something that happens in a VM and not for the time.
+    pub fn is_event(&self) -> bool {
+        matches!(self, Self::TaskDone | Self::ServiceFailed)
+    }
+}
+
 /// Work that an AI begins by itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Automation {
@@ -559,8 +695,14 @@ pub struct Automation {
     /// Milliseconds since 1970, as is `last`.
     pub next: Option<i64>,
     pub last: Option<i64>,
+    /// The VM it works in, each time in a new chat. Without one it gets a new VM each time. What waits for an event works
+    /// where that happened.
+    #[serde(default)]
+    pub vm: Option<String>,
     /// Where it worked last.
     pub session: Option<String>,
+    #[serde(default)]
+    pub chat: Option<i64>,
 }
 
 /// Answer to a request that created something.
@@ -633,6 +775,11 @@ pub struct DeviceInfo {
     pub online: bool,
     /// How many VMs may run there at the same time, as long as it is connected.
     pub max_vms: Option<u32>,
+    /// What it has, as long as it is connected. The memory is in GB.
+    #[serde(default)]
+    pub cpus: Option<u32>,
+    #[serde(default)]
+    pub memory: Option<u32>,
 }
 
 /// What an own key was given to.
@@ -809,17 +956,17 @@ pub struct Tool {
 }
 
 impl Tool {
-    /// Whether agents can have it in the project at all.
-    pub fn fits(&self, project: &ProjectInfo) -> bool {
+    /// Whether agents can have it at all. `network` is that of the VM, if it has its own.
+    pub fn fits(&self, project: &ProjectInfo, network: Option<&Network>) -> bool {
         let there = self.project.as_ref().is_none_or(|id| *id == project.id);
-        // A project that may not reach the whole internet must not get around that.
-        there && (self.id != WEB || project.network.internet == Internet::All)
+        // A VM that may not reach the whole internet must not get around that.
+        there && (self.id != WEB || network.unwrap_or(&project.network).internet == Internet::All)
     }
 
     /// Whether agents have it: what the session says counts first, then the project.
-    pub fn is_on(&self, project: &ProjectInfo, session: Option<&BTreeMap<String, bool>>) -> bool {
+    pub fn is_on(&self, project: &ProjectInfo, network: Option<&Network>, session: Option<&BTreeMap<String, bool>>) -> bool {
         let chosen = session.and_then(|tools| tools.get(&self.id)).or(project.tools.get(&self.id));
-        self.fits(project) && *chosen.unwrap_or(&self.on)
+        self.fits(project, network) && *chosen.unwrap_or(&self.on)
     }
 }
 
@@ -925,6 +1072,9 @@ pub struct DeviceLoad {
 pub struct Overview {
     pub projects: Vec<ProjectInfo>,
     pub sessions: Vec<SessionInfo>,
+    /// Of all sessions, the oldest first.
+    #[serde(default)]
+    pub chats: Vec<ChatInfo>,
     pub devices: Vec<DeviceInfo>,
     /// Whether the agents are ready on the hub.
     pub agents: bool,
@@ -997,7 +1147,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 28;
+pub const API_VERSION: u32 = 33;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1018,12 +1168,16 @@ pub enum Call {
     CreateProject(NewProject),
     CreateSession(NewSession),
     Send(TurnRequest),
+    /// Ends the work in a chat and what waits there, or in the whole session.
     Stop {
         session: String,
+        #[serde(default)]
+        chat: Option<i64>,
     },
-    /// Sends the history after a number and then every new entry. Replaces the session followed before.
+    /// Sends the history of a chat after a number and then every new entry. Replaces the chat followed before.
     Follow {
         session: String,
+        chat: i64,
         after: i64,
     },
     /// Changes between two states as a patch: from the start of the session if `from` is missing, up to
@@ -1036,6 +1190,8 @@ pub enum Call {
     /// Paths of all files of the session.
     Files {
         session: String,
+        #[serde(default)]
+        at: Point,
     },
     /// Shows a browser or the screen of the session's VM; see `FRAME`. Replaces the one shown before.
     OpenBrowser {
@@ -1059,7 +1215,13 @@ pub enum Call {
         name: String,
         network: Network,
         machine: bool,
-        large: bool,
+        size: Size,
+    },
+    /// What the VM has of its own. Without it, it follows the project. A running VM changes with its next start.
+    ChangeVm {
+        session: String,
+        network: Option<Network>,
+        size: Option<Size>,
     },
     RenameSession {
         session: String,
@@ -1181,14 +1343,13 @@ pub enum Call {
         id: Option<i64>,
         title: String,
         text: String,
-        /// It may run beside the tasks before it.
-        independent: bool,
+        vm: TaskVm,
     },
     DeleteTask {
         project: String,
         id: i64,
     },
-    /// Starts these tasks and those that they build on, or all if there are none.
+    /// Starts these tasks, or all if there are none. Those in the same VM run one after another.
     StartTasks {
         project: String,
         ids: Vec<i64>,
@@ -1199,10 +1360,32 @@ pub enum Call {
     StopTasks {
         project: String,
     },
-    /// Its VM stops. Sessions come back with the next message or without `archived`.
+    /// Its VM is deleted; chats and files stay in the hub. With the next message it comes back with a new VM.
     ArchiveSession {
         session: String,
         archived: bool,
+    },
+    /// Ends the work of the AI and stops the VM with everything in it. Its files stay, and it starts when it is needed.
+    StopSession {
+        session: String,
+    },
+    /// Starts the VM without work for an AI. Answered as soon as it runs.
+    StartSession {
+        session: String,
+    },
+    /// A chat in the same VM, in which the AIs know nothing of the others. Answered by `Reply::Chat`.
+    NewChat {
+        session: String,
+    },
+    RenameChat {
+        session: String,
+        chat: i64,
+        title: String,
+    },
+    /// Deletes what was said. The files stay as they are.
+    DeleteChat {
+        session: String,
+        chat: i64,
     },
     /// Finds messages and answers with all the words, in one session or everywhere.
     Search {
@@ -1257,6 +1440,25 @@ pub enum Call {
     File {
         session: String,
         path: String,
+        #[serde(default)]
+        at: Point,
+    },
+    /// Writes a file of the session. `known` is the text that the user started from, missing for a new file.
+    SaveFile {
+        session: String,
+        path: String,
+        text: String,
+        known: Option<String>,
+    },
+    /// What the files can be compared with, the newest first.
+    Moments {
+        session: String,
+    },
+    /// Which files differ between two points.
+    Changed {
+        session: String,
+        from: Point,
+        to: Point,
     },
     /// A picture of a message.
     Picture {
@@ -1279,9 +1481,10 @@ pub enum Call {
         to: i64,
         files: bool,
     },
-    /// Makes a new session that goes on from here, or as it was before the message `to`. Answered by `Reply::Created`.
+    /// Makes a new session that goes on with a chat, or as it was before the message `to`. Answered by `Reply::Created`.
     Fork {
         session: String,
+        chat: i64,
         to: Option<i64>,
     },
     /// Answers an `Entry::Ask`.
@@ -1491,6 +1694,7 @@ pub enum ConsoleInput {
 pub enum Reply {
     Nothing,
     Created(String),
+    Chat(i64),
     Started(TurnStarted),
     Diff(String),
     Files(Vec<String>),
@@ -1500,6 +1704,9 @@ pub enum Reply {
     ServiceLog(String),
     /// Nothing if the file is no text or too large to show.
     File(Option<String>),
+    Written(Written),
+    Moments(Vec<Moment>),
+    Changed(Vec<ChangedFile>),
     Picture(Picture),
     Document(Document),
     /// In Base64.
@@ -1580,20 +1787,20 @@ pub enum ServerMessage {
     },
     Overview(Overview),
     Records {
-        session: String,
+        chat: i64,
         records: Vec<Record>,
     },
-    /// What the AI is writing in the followed session. The whole text comes later as an entry.
+    /// What the AI is writing in the followed chat. The whole text comes later as an entry.
     Draft {
-        session: String,
+        chat: i64,
         /// Tells drafts apart. A new number starts an empty one.
         number: u64,
         /// Goes to the end of what came before.
         text: String,
     },
-    /// Whether the AI of the followed session sums up its chat at the moment.
+    /// Whether the AI sums up the followed chat at the moment.
     SummingUp {
-        session: String,
+        chat: i64,
         now: bool,
     },
     /// The hub has newer files of the followed session.

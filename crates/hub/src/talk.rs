@@ -111,7 +111,7 @@ fn entry(name: &str, input: &Value, known: Option<Vec<String>>) -> Result<Entry>
 }
 
 pub fn call(hub: &Hub, (session, turn): (&str, i64), name: &str, input: &Value) -> Result<String> {
-    let entry = entry(name, input, hub.db.steps(session)?)?;
+    let entry = entry(name, input, hub.db.steps(turn)?)?;
     let answer = match &entry {
         Entry::Steps { steps, current } if *current > steps.len() => "All steps are done.".into(),
         Entry::Steps { steps, current } => format!("The user sees that you are at step {current}: {}", steps[current - 1]),

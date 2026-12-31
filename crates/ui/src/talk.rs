@@ -4,7 +4,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
-    text::{TextView, TextViewState},
+    text::TextViewState,
     v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
@@ -12,7 +12,7 @@ use maisbot_api::{Call, Effort};
 
 use crate::{
     app::{Maisbot, Pending},
-    chat::WIDTH,
+    chat::{WIDTH, linked},
     look::scaled,
     text::Language,
 };
@@ -120,7 +120,7 @@ pub fn question(
         .border_1()
         .border_color(if open { theme.primary } else { theme.border })
         .children(title)
-        .child(div().w_full().child(TextView::new(text).selectable(true)))
+        .child(div().w_full().child(linked(text, maisbot)))
         .when(open, |card| card.child(buttons))
 }
 
@@ -128,10 +128,10 @@ impl Maisbot {
     pub fn go_back(&mut self, seq: i64, way: Back, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat) = &self.chat else { return };
         let Some((text, pictures, documents)) = chat.message(seq) else { return };
-        let session = chat.session.clone();
+        let (session, chat) = (chat.session.clone(), chat.id);
         self.error = None;
         if way == Back::Fork {
-            return self.call(Call::Fork { session, to: Some(seq) }, Pending::Forked { text });
+            return self.call(Call::Fork { session, chat, to: Some(seq) }, Pending::Forked { text });
         }
         // The message can be changed and sent again, but nothing that is just being written gets lost.
         if self.message.read(cx).value().trim().is_empty() {
@@ -146,9 +146,9 @@ impl Maisbot {
         cx.notify();
     }
 
-    /// Copies the session as it is.
-    pub fn fork_session(&mut self, session: String) {
-        self.call(Call::Fork { session, to: None }, Pending::Forked { text: String::new() });
+    /// Copies a chat and the files as they are into a new VM.
+    pub fn fork_chat(&mut self, session: String, chat: i64) {
+        self.call(Call::Fork { session, chat, to: None }, Pending::Forked { text: String::new() });
     }
 
     pub fn forked(&mut self, session: String, text: String, window: &mut Window, cx: &mut Context<Self>) {

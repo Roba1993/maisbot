@@ -8,13 +8,15 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use maisbot_api::{Overview, ProjectInfo, Role, Usage, UsageRow};
+use maisbot_api::{Network, Overview, Role, Size, Usage, UsageRow};
 
 use crate::{
     app::Maisbot,
     look::{LOOKS, SIZES, scaled},
     network::{Find, NetworkForm},
     platform::{self, Settings},
+    size::SizeForm,
+    switches::Whose,
     text::Language,
 };
 
@@ -31,9 +33,33 @@ pub enum Kind {
     Memory,
     Load,
     Find,
+    Automations,
     Project(String),
     Session(String),
+    /// With its session.
+    Chat(String, i64),
 }
+
+/// The parts of the page of a project.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    #[default]
+    Sessions,
+    Tasks,
+    Skills,
+    Tools,
+    Memory,
+    Settings,
+}
+
+pub const PARTS: [(Part, &str); 6] = [
+    (Part::Sessions, "vms"),
+    (Part::Tasks, "task_list"),
+    (Part::Skills, "skills"),
+    (Part::Tools, "connectors"),
+    (Part::Memory, "memory"),
+    (Part::Settings, "settings"),
+];
 
 /// The parts of the settings, with their names.
 pub const TABS: [(Kind, &str); 5] = [
@@ -46,16 +72,24 @@ pub const TABS: [(Kind, &str); 5] = [
 
 pub struct Panel {
     pub kind: Kind,
+    /// Only used for a project.
+    pub part: Part,
     pub name: Entity<InputState>,
-    /// These two are only used for a project.
     pub network: NetworkForm,
+    pub size: SizeForm,
+    /// Whether a VM differs from its project in these.
+    pub own_network: bool,
+    pub own_size: bool,
     pub machine: bool,
-    pub large: bool,
     /// Where a session is to move.
     pub device: Option<String>,
     /// Deleting needs a second click.
     pub confirm: bool,
+    /// So does archiving, because the VM goes.
+    pub confirm_archive: bool,
     pub busy: bool,
+    /// Whether the user has just saved. The page stays open then.
+    pub saved: bool,
     pub usage: [Option<Vec<UsageRow>>; SPANS.len()],
 }
 
@@ -82,11 +116,27 @@ pub fn length(minutes: i64) -> String {
 }
 
 impl Maisbot {
+    /// Whether the VM of a session runs, and the way to change that.
+    pub fn render_vm_state(&self, panel: &Panel, cx: &mut Context<Self>) -> Option<Div> {
+        let Kind::Session(id) = &panel.kind else { return None };
+        let info = self.overview().sessions.iter().find(|info| info.id == *id)?;
+        let button = self.power_button("panel-power", info, false, cx)?;
+        let state = self.language.get(if info.runs { "vm_runs" } else { "vm_stopped" });
+        Some(h_flex().gap_2().child(self.hint(state, cx)).child(button))
+    }
+
+    pub fn render_vm_tools(&self, panel: &Panel, cx: &mut Context<Self>) -> Option<Div> {
+        let Kind::Session(id) = &panel.kind else { return None };
+        Some(self.render_tools(Whose::Session(id.clone()), cx)?.pt_4())
+    }
+
     /// Which device holds the VM of a session, and the way to another one.
     pub fn render_move(&self, panel: &Panel, cx: &mut Context<Self>) -> Option<Div> {
         let Kind::Session(id) = &panel.kind else { return None };
         let info = self.overview().sessions.iter().find(|info| info.id == *id)?;
-        if !self.has_machine(&info.project) {
+        // With only one device there is nothing to choose, unless the VM is on one that is gone.
+        let elsewhere = info.device_id.as_ref().is_some_and(|id| !self.overview().devices.iter().any(|device| device.id == *id));
+        if !self.has_machine(&info.project) || !(self.several_devices() || elsewhere) {
             return None;
         }
         let text = |key| self.language.get(key);
@@ -110,40 +160,46 @@ impl Maisbot {
 }
 
 impl Panel {
-    pub fn new(kind: Kind, name: &str, project: Option<&ProjectInfo>, window: &mut Window, cx: &mut Context<Maisbot>) -> Self {
+    pub fn new(kind: Kind, name: &str, overview: &Overview, window: &mut Window, cx: &mut Context<Maisbot>) -> Self {
+        let session = match &kind {
+            Kind::Session(id) => overview.sessions.iter().find(|info| info.id == *id),
+            _ => None,
+        };
+        let project = match &kind {
+            Kind::Project(id) => Some(id),
+            _ => session.map(|info| &info.project),
+        };
+        let project = project.and_then(|id| overview.projects.iter().find(|project| project.id == *id));
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
-        let network = project.map(|project| project.network.clone()).unwrap_or_default();
-        let network = NetworkForm::new(network, window, cx);
+        let (network, size) = project.map(|project| (project.network.clone(), project.size)).unwrap_or_default();
+        let own = (session.and_then(|info| info.network.clone()), session.and_then(|info| info.size));
+        let (own_network, own_size) = (own.0.is_some(), own.1.is_some());
+        let network = NetworkForm::new(own.0.unwrap_or(network), window, cx);
+        let place = session.and_then(|info| info.device_id.as_ref());
+        let devices = overview.devices.iter().filter(|device| place.is_none_or(|id| *id == device.id));
+        let size = SizeForm::new(own.1.unwrap_or(size), devices, cx);
         let machine = project.is_none_or(|project| project.machine);
-        let large = project.is_some_and(|project| project.large);
-        Self { kind, name, network, machine, large, device: None, confirm: false, busy: false, usage: Default::default() }
+        Self {
+            kind,
+            part: Part::Settings,
+            name,
+            network,
+            size,
+            own_network,
+            own_size,
+            machine,
+            device: None,
+            confirm: false,
+            confirm_archive: false,
+            busy: false,
+            saved: false,
+            usage: Default::default(),
+        }
     }
 
-    /// The empty page with its title.
-    pub fn page(&self, language: Language, cx: &mut Context<Maisbot>) -> Stateful<Div> {
-        let text = |key| language.get(key);
-        let title = match self.kind {
-            Kind::Settings | Kind::Ais | Kind::Access | Kind::Connectors | Kind::Memory => text("settings"),
-            Kind::Load => text("load"),
-            Kind::Find => text("find"),
-            Kind::Project(_) => text("project"),
-            Kind::Session(_) => text("session"),
-        };
-        let tabs = TABS.iter().any(|(kind, _)| *kind == self.kind).then(|| {
-            let tabs = TABS.into_iter().map(|(kind, name)| {
-                let button = Button::new(name).small().ghost().selected(kind == self.kind).label(text(name));
-                button.on_click(cx.listener(move |this, _, window, cx| this.open_panel(kind.clone(), window, cx)))
-            });
-            h_flex().gap_1().flex_wrap().children(tabs.collect::<Vec<_>>())
-        });
-        let close = Button::new("panel-close").small().ghost().icon(gpui_kit::assets::IconName::X).tooltip(text("close"));
-        let head = h_flex().w_full().gap_2().child(div().flex_1().text_lg().child(title)).child(close.on_click(cx.listener(
-            |this, _, _, cx| {
-                this.panel = None;
-                cx.notify();
-            },
-        )));
-        v_flex().id("panel").size_full().p_4().gap_4().items_start().overflow_y_scroll().child(head).children(tabs)
+    /// The empty page. What it is stands in its tab.
+    pub fn page() -> Stateful<Div> {
+        v_flex().id("panel").size_full().p_4().gap_4().items_start().overflow_y_scroll()
     }
 
     pub fn render(
@@ -152,15 +208,17 @@ impl Panel {
         language: Language,
         error: bool,
         settings: &Settings,
-        // The device of a session or the tools of a project.
-        extra: Option<Div>,
+        // The state of a session's VM, its tools and its device.
+        extra: [Option<Div>; 3],
         cx: &mut Context<Maisbot>,
     ) -> AnyElement {
         let text = |key| language.get(key);
-        let page = self.page(language, cx);
+        let page = Self::page();
         match &self.kind {
             Kind::Settings => self.render_settings(page, overview, language, settings, cx).into_any_element(),
-            Kind::Ais | Kind::Access | Kind::Connectors | Kind::Memory | Kind::Load | Kind::Find => page.into_any_element(),
+            Kind::Ais | Kind::Access | Kind::Connectors | Kind::Memory | Kind::Load | Kind::Find | Kind::Automations => {
+                page.into_any_element()
+            }
             Kind::Project(id) => {
                 let Some(project) = overview.projects.iter().find(|project| project.id == *id) else {
                     return page.into_any_element();
@@ -181,25 +239,14 @@ impl Panel {
                     let title = v_flex().w_full().items_start().gap_1().child(text("machine"));
                     title.child(h_flex().gap_2().children(buttons)).child(hint)
                 });
-                let size = self.machine.then(|| {
-                    let buttons = [("vm-normal", "vm_normal", false), ("vm-large", "vm_large", true)].map(|(id, key, to)| {
-                        let button = Button::new(id).small().selected(self.large == to).label(text(key)).disabled(!owner);
-                        button.on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(panel) = &mut this.panel {
-                                panel.large = to;
-                            }
-                            cx.notify();
-                        }))
-                    });
-                    let hint = div().w_full().text_sm().text_color(cx.theme().muted_foreground).child(text("vm_size_hint"));
-                    let title = v_flex().w_full().items_start().gap_1().child(text("vm_size"));
-                    title.child(h_flex().gap_2().children(buttons)).child(hint)
-                });
-                let network = self.machine.then(|| {
-                    let find: Find = |this| this.panel.as_mut().map(|panel| &mut panel.network);
-                    self.network.render(owner, find, language, cx)
-                });
                 let muted = cx.theme().muted_foreground;
+                let hint = |key| div().w_full().max_w(scaled(640.)).text_sm().text_color(muted).child(text(key));
+                let size = self.machine.then(|| {
+                    let title = v_flex().w_full().items_start().gap_1().child(text("vm_sizes"));
+                    title.child(self.size.render(owner, language, cx)).child(hint("vm_size_hint"))
+                });
+                let network = self.machine.then(|| self.render_network(owner, language, cx));
+                let usual = self.machine.then(|| hint("vm_usual_hint"));
                 page.child(div().w(scaled(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("project_name"))))
                     .children(
                         project.folder.as_ref().map(|folder| {
@@ -209,41 +256,145 @@ impl Panel {
                     .children(machine)
                     .children(size)
                     .children(network)
-                    .children(extra)
+                    .children(usual)
                     .when(owner, |page| {
-                        page.child(self.save(language, cx)).child(self.delete("delete_project_hint", language, error, cx))
+                        let same = self.name.read(cx).value().trim() == project.name
+                            && self.network.read(cx).as_ref() == Some(&project.network)
+                            && (self.machine, self.size.read(cx)) == (project.machine, project.size);
+                        page.child(self.save_line(same, language, cx))
                     })
+                    .when(owner, |page| page.child(self.delete("delete_project_hint", language, error, cx)))
                     .into_any_element()
             }
-            Kind::Session(_) => page
-                .child(div().w(scaled(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("session_name"))))
-                .child(self.save(language, cx))
-                .children(extra)
-                .child(
-                    v_flex()
-                        .pt_4()
-                        .gap_1()
-                        .items_start()
-                        .child(Button::new("panel-fork").small().disabled(self.busy).label(text("fork_session")).on_click(
-                            cx.listener(|this, _, _, _| {
-                                if let Some(Kind::Session(session)) = this.panel.as_ref().map(|panel| panel.kind.clone()) {
-                                    this.fork_session(session);
-                                }
-                            }),
-                        ))
-                        .child(div().pb_4().text_sm().text_color(cx.theme().muted_foreground).child(text("fork_hint")))
-                        .child(Button::new("panel-archive").small().disabled(self.busy).label(text("to_archive")).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(Kind::Session(session)) = this.panel.as_ref().map(|panel| panel.kind.clone()) {
-                                    this.archive(session, true, cx);
-                                }
-                            }),
-                        ))
-                        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(text("archive_hint"))),
-                )
-                .child(self.delete("delete_session_hint", language, error, cx))
-                .into_any_element(),
+            Kind::Session(id) => {
+                let info = overview.sessions.iter().find(|info| info.id == *id);
+                let machine = info
+                    .is_some_and(|info| overview.projects.iter().any(|project| project.id == info.project && project.machine));
+                let (archived, unpublished) = info.map_or((false, false), |info| (info.archived, machine && info.unpublished));
+                let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+                let archive = {
+                    let label = if archived {
+                        "from_archive"
+                    } else if self.busy && self.confirm_archive && !error {
+                        "archiving"
+                    } else if self.confirm_archive {
+                        "archive_really"
+                    } else {
+                        "to_archive"
+                    };
+                    let hint = if machine { "archive_hint" } else { "archive_chat_hint" };
+                    let id = id.clone();
+                    let button = Button::new("panel-archive").small().disabled(self.busy && !error).label(text(label));
+                    let button = button.on_click(cx.listener(move |this, _, _, cx| {
+                        let Some(panel) = &mut this.panel else { return };
+                        cx.notify();
+                        // Without a VM nothing is lost.
+                        if machine && !archived && !std::mem::replace(&mut panel.confirm_archive, true) {
+                            return;
+                        }
+                        panel.busy = !archived;
+                        this.archive(id.clone(), !archived, cx);
+                    }));
+                    let hint = (!archived).then(|| div().text_sm().text_color(muted).child(text(hint)));
+                    v_flex().pt_4().gap_1().items_start().max_w(scaled(640.)).child(button).children(hint)
+                };
+                let warning = unpublished.then(|| div().text_sm().text_color(danger).child(text("unpublished_hint")));
+                let project = info.and_then(|info| overview.projects.iter().find(|project| project.id == info.project));
+                let owner = project.is_some_and(|project| project.role >= Role::Owner);
+                let same = info.is_some_and(|info| {
+                    self.name.read(cx).value().trim() == info.title
+                        && (!machine || (self.own_network(cx), self.own_size(cx)) == (Some(info.network.clone()), info.size))
+                });
+                let vm = machine.then(|| {
+                    let hint = |key| div().w_full().max_w(scaled(640.)).text_sm().text_color(muted).child(text(key));
+                    let part = |key| v_flex().w_full().items_start().gap_2().child(text(key));
+                    let size = part("vm_size")
+                        .child(self.own_buttons("size", self.own_size, owner, |panel| &mut panel.own_size, language, cx))
+                        .when(self.own_size, |part| {
+                            part.child(self.size.render(owner, language, cx)).child(hint("vm_size_hint"))
+                        });
+                    let network = part("vm_network")
+                        .child(self.own_buttons("net", self.own_network, owner, |panel| &mut panel.own_network, language, cx))
+                        .when(self.own_network, |part| part.child(self.render_network(owner, language, cx)));
+                    v_flex().w_full().gap_4().child(size).child(network).child(hint("vm_change_hint"))
+                });
+                let [state, tools, device] = extra;
+                page.children(state)
+                    .child(div().w(scaled(320.)).max_w_full().child(Input::new(&self.name).aria_label(text(if machine {
+                        "vm_name"
+                    } else {
+                        "chat_name"
+                    }))))
+                    .children(vm)
+                    .child(self.save_line(same, language, cx))
+                    .children(tools)
+                    .children(device.filter(|_| !archived))
+                    .child(archive)
+                    .child(
+                        self.delete(if machine { "delete_vm_hint" } else { "delete_chat_hint" }, language, error, cx)
+                            .children(warning),
+                    )
+                    .into_any_element()
+            }
+            Kind::Chat(session, chat) => {
+                let (session, chat) = (session.clone(), *chat);
+                let muted = cx.theme().muted_foreground;
+                let planner = overview.sessions.iter().any(|info| info.id == session && info.planner);
+                let fork = (!planner).then(|| {
+                    let button = Button::new("panel-fork").small().disabled(self.busy).label(text("fork_chat"));
+                    let button = button.on_click(cx.listener(move |this, _, _, _| this.fork_chat(session.clone(), chat)));
+                    let hint = div().text_sm().text_color(muted).child(text("fork_hint"));
+                    v_flex().pt_4().gap_1().items_start().child(button).child(hint)
+                });
+                page.child(div().w(scaled(320.)).max_w_full().child(Input::new(&self.name).aria_label(text("chat_name"))))
+                    .child(self.save(language, cx))
+                    .children(fork)
+                    .child(self.delete("delete_chat_hint", language, error, cx))
+                    .into_any_element()
+            }
         }
+    }
+
+    fn render_network(&self, owner: bool, language: Language, cx: &mut Context<Maisbot>) -> Div {
+        let find: Find = |this| this.panel.as_mut().map(|panel| &mut panel.network);
+        self.network.render(owner, find, language, cx)
+    }
+
+    /// Whether a VM is like its project or has something of its own.
+    fn own_buttons(
+        &self,
+        id: &'static str,
+        own: bool,
+        owner: bool,
+        find: fn(&mut Panel) -> &mut bool,
+        language: Language,
+        cx: &mut Context<Maisbot>,
+    ) -> Div {
+        let buttons = [("like_project", false), ("own_choice", true)].map(|(key, to)| {
+            let button = Button::new(SharedString::from(format!("{id}-{key}"))).small().selected(own == to);
+            button.label(language.get(key)).disabled(!owner).on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(panel) = &mut this.panel {
+                    *find(panel) = to;
+                }
+                cx.notify();
+            }))
+        });
+        h_flex().gap_2().children(buttons)
+    }
+
+    /// What the VM has of its own, if anything. Nothing at all if the list of hosts is wrong.
+    pub fn own_network(&self, cx: &App) -> Option<Option<Network>> {
+        if self.own_network { self.network.read(cx).map(Some) } else { Some(None) }
+    }
+
+    pub fn own_size(&self, cx: &App) -> Option<Size> {
+        self.own_size.then(|| self.size.read(cx))
+    }
+
+    /// `same` if there is nothing new to save.
+    fn save_line(&self, same: bool, language: Language, cx: &mut Context<Maisbot>) -> Div {
+        let saved = div().text_sm().text_color(cx.theme().muted_foreground).child(language.get("saved"));
+        h_flex().gap_2().child(self.save(language, cx)).children((self.saved && same).then_some(saved))
     }
 
     fn save(&self, language: Language, cx: &mut Context<Maisbot>) -> Button {

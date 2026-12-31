@@ -1,6 +1,6 @@
 //! Live views into a session's VM: its browsers, its screen and a console. Everything that comes from the VM is
 //! untrusted; it is only passed on as pictures, text and terminal output.
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::Message;
@@ -9,7 +9,7 @@ use maisbot_protocol::{
     BROWSERS, BrowserInput, CONSOLE, ConsoleInput, ExecInput, ExecOutput, ExecSpec, FRAME, Live, ServerMessage,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
     Hub,
@@ -22,6 +22,8 @@ const MAX_LINE: usize = 16 * 1024 * 1024;
 /// Console output that waits for a slow client; older output is dropped.
 const MAX_BACKLOG: usize = 512 * 1024;
 const MAX_SIDE: u32 = 4096;
+/// A window that is being resized changes many times.
+const QUIET: Duration = Duration::from_millis(250);
 
 type Client = mpsc::Sender<Message>;
 
@@ -200,7 +202,8 @@ async fn browser(
     write(&to, &json!({"id": ADDRESS, "method": "Runtime.evaluate", "params": {"expression": "location.href"}})).await?;
     call("Page.enable", json!({})).await?;
     let start = json!({"format": "jpeg", "quality": 70, "maxWidth": MAX_SIDE, "maxHeight": MAX_SIDE});
-    call("Page.startScreencast", start).await?;
+    call("Page.startScreencast", start.clone()).await?;
+    let mut fresh = None;
     loop {
         if let (Some(window), Some((width, height))) = (&window, wanted) {
             let (width, height) = (width.clamp(200, MAX_SIDE), height.clamp(200, MAX_SIDE));
@@ -210,6 +213,12 @@ async fn browser(
         // `next` keeps what it has read when it is dropped here.
         let line = tokio::select! {
             line = lines.next() => line?,
+            () = tokio::time::sleep_until(fresh.unwrap_or_else(Instant::now)), if fresh.is_some() => {
+                fresh = None;
+                call("Page.stopScreencast", json!({})).await?;
+                call("Page.startScreencast", start.clone()).await?;
+                continue;
+            }
             input = inputs.recv() => {
                 match input {
                     None => return Ok(()),
@@ -237,6 +246,9 @@ async fn browser(
                 // The next picture comes after this, so a slow client gets fewer instead of late ones.
                 call("Page.screencastFrameAck", json!({"sessionId": params["sessionId"]})).await?;
             }
+            // Perhaps somebody else who looks at the page has changed its size. A page on which nothing moves would not send a
+            // picture of that.
+            (_, Some("Page.frameResized")) => fresh = Some(Instant::now() + QUIET),
             (_, Some("Page.frameNavigated")) if message["params"]["frame"]["parentId"].is_null() => {
                 // Not the name of an error page; the address that failed is of more use.
                 if let Some(url) = message["params"]["frame"]["url"].as_str().filter(|url| !url.starts_with("chrome-error:")) {

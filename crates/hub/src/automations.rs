@@ -23,9 +23,9 @@ const CRASHES_AN_HOUR: i64 = 3;
 /// What ends sooner never ran; whoever started it has seen that.
 const RAN: i64 = 3_000;
 /// What stands above messages that nobody typed.
-const BY: &str = "automation";
+pub const BY: &str = "automation";
 
-const COLUMNS: &str = "id, project, name, text, on_what, ai, model, enabled, next, last, session";
+const COLUMNS: &str = "id, project, name, text, on_what, ai, model, enabled, next, last, session, vm, chat";
 
 fn read(row: &Row) -> rusqlite::Result<Automation> {
     let trigger: String = row.get(4)?;
@@ -42,6 +42,8 @@ fn read(row: &Row) -> rusqlite::Result<Automation> {
         next: row.get(8)?,
         last: row.get(9)?,
         session: row.get(10)?,
+        vm: row.get(11)?,
+        chat: row.get(12)?,
     })
 }
 
@@ -91,29 +93,48 @@ impl Db {
         })
     }
 
-    /// Adds it if its number is 0.
+    pub fn project_of_automation(&self, id: i64) -> Result<String> {
+        self.read(|connection| {
+            let project = connection.query_row("SELECT project FROM automations WHERE id = ?1", [id], |row| row.get(0));
+            project.optional()?.context("there is no such automation")
+        })
+    }
+
+    /// Adds it if its number is 0. Another project than before is a move.
     pub fn save_automation(&self, new: &Automation) -> Result<i64> {
         let name = new.name.trim();
         ensure!(!name.is_empty() && name.chars().count() <= NAME, "the name has 1 to {NAME} characters");
         ensure!(!new.text.trim().is_empty() && new.text.chars().count() <= TEXT, "the text has 1 to {TEXT} characters");
         let next = next(&new.trigger, now())?.filter(|_| new.enabled);
         let trigger = serde_json::to_string(&new.trigger)?;
+        let vm = new.vm.as_ref().filter(|_| !new.trigger.is_event());
         self.write(|tx| {
+            if let Some(vm) = vm {
+                let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND project = ?2 AND NOT planner)";
+                let known: bool = tx.query_row(sql, [vm, &new.project], |row| row.get(0))?;
+                ensure!(known, "there is no such VM in this project");
+            }
+            let sql = "SELECT count(*) FROM automations WHERE project = ?1 AND id != ?2";
+            let others: i64 = tx.query_row(sql, params![new.project, new.id], |row| row.get(0))?;
+            ensure!(others < COUNT, "a project has at most {COUNT} automations");
             if new.id == 0 {
-                let count: i64 =
-                    tx.query_row("SELECT count(*) FROM automations WHERE project = ?1", [&new.project], |row| row.get(0))?;
-                ensure!(count < COUNT, "a project has at most {COUNT} automations");
                 tx.execute(
-                    "INSERT INTO automations (project, name, text, on_what, ai, model, enabled, next)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![new.project, name, new.text.trim(), trigger, new.ai, new.model, new.enabled, next],
+                    "INSERT INTO automations (project, name, text, on_what, ai, model, enabled, next, vm)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![new.project, name, new.text.trim(), trigger, new.ai, new.model, new.enabled, next, vm],
                 )?;
                 return Ok(tx.last_insert_rowid());
             }
+            // A VM of the user must not be taken for one that it made for itself, which goes with the next run.
+            tx.execute(
+                "UPDATE automations SET session = NULL, chat = NULL
+                 WHERE id = ?2 AND (project != ?1 OR vm IS NOT ?3 OR on_what ->> 'type' != ?4 ->> 'type')",
+                params![new.project, new.id, vm, trigger],
+            )?;
             let changed = tx.execute(
-                "UPDATE automations SET name = ?3, text = ?4, on_what = ?5, ai = ?6, model = ?7, enabled = ?8, next = ?9, hour = 0
-                 WHERE project = ?1 AND id = ?2",
-                params![new.project, new.id, name, new.text.trim(), trigger, new.ai, new.model, new.enabled, next],
+                "UPDATE automations SET project = ?1, name = ?3, text = ?4, on_what = ?5, ai = ?6, model = ?7, enabled = ?8, next = ?9, vm = ?10, hour = 0
+                 WHERE id = ?2",
+                params![new.project, new.id, name, new.text.trim(), trigger, new.ai, new.model, new.enabled, next, vm],
             )?;
             ensure!(changed == 1, "there is no such automation");
             Ok(new.id)
@@ -126,17 +147,10 @@ impl Db {
         })
     }
 
-    pub fn is_automation(&self, session: &str) -> Result<bool> {
-        self.read(|connection| {
-            let sql = "SELECT EXISTS (SELECT 1 FROM automations WHERE session = ?1 AND on_what NOT LIKE '%service_failed%')";
-            Ok(connection.query_row(sql, [session], |row| row.get(0))?)
-        })
-    }
-
-    fn automation_ran(&self, id: i64, session: &str) -> Result<()> {
+    fn automation_ran(&self, id: i64, session: &str, chat: i64) -> Result<()> {
         self.write(|tx| {
-            let sql = "UPDATE automations SET last = ?2, session = ?3 WHERE id = ?1";
-            Ok(tx.execute(sql, params![id, now(), session]).map(drop)?)
+            let sql = "UPDATE automations SET last = ?2, session = ?3, chat = ?4 WHERE id = ?1";
+            Ok(tx.execute(sql, params![id, now(), session, chat]).map(drop)?)
         })
     }
 
@@ -183,30 +197,38 @@ impl Db {
     }
 }
 
-/// Gives the AI its text, in this session or in a new one.
-async fn work(hub: &Arc<Hub>, one: &Automation, session: Option<&str>, before: Option<&str>, reason: &str) -> Result<()> {
-    let session = match session {
+/// Gives the AI its text in a chat of its own: in this session, in the one of the automation or in a new one.
+async fn work(hub: &Arc<Hub>, one: &Automation, there: Option<&str>, reason: &str) -> Result<()> {
+    let there = there.or(one.vm.as_deref());
+    let session = match there {
         Some(session) => session.to_owned(),
-        None => tasks::fresh_session(hub, &one.project, &one.name, before).await?,
+        None => tasks::fresh_session(hub, &one.project, &one.name, None).await?,
     };
     if let Some(last) = one.session.as_ref().filter(|last| **last != session)
-        && one.trigger != Trigger::ServiceFailed
+        && there.is_none()
         && !hub.db.has_changes(last)?
     {
         // Runs that changed nothing would only pile up. One that is still at work stays.
         hub.put_away(last).await.ok();
     }
-    hub.db.automation_ran(one.id, &session)?;
     let prompt = if reason.is_empty() { one.text.clone() } else { format!("{}\n\n{reason}", one.text) };
-    let request =
-        TurnRequest { session: session.clone(), ai: one.ai.clone(), model: one.model.clone(), prompt, ..Default::default() };
+    let chat = hub.db.new_chat(&session, &one.name)?;
+    hub.db.automation_ran(one.id, &session, chat)?;
+    let request = TurnRequest {
+        session: session.clone(),
+        chat: Some(chat),
+        ai: one.ai.clone(),
+        model: one.model.clone(),
+        prompt,
+        ..Default::default()
+    };
     hub.queue(&request, Some(BY)).map_err(|ApiError(_, reason)| anyhow::anyhow!(reason))?;
     turns::start(hub, &session)
 }
 
 /// Like `work`; what goes wrong stands in the planner of the project.
-async fn run(hub: &Arc<Hub>, one: &Automation, session: Option<&str>, before: Option<&str>, reason: &str) {
-    if let Err(error) = work(hub, one, session, before, reason).await {
+async fn run(hub: &Arc<Hub>, one: &Automation, there: Option<&str>, reason: &str) {
+    if let Err(error) = work(hub, one, there, reason).await {
         let text = format!("the automation {} could not start: {error:#}", one.name);
         let note = || hub.db.append(&hub.db.planner_of(&one.project)?.context("no planner")?, None, &Entry::Note { text });
         if let Err(error) = note() {
@@ -221,14 +243,14 @@ pub async fn run_now(hub: &Arc<Hub>, project: &str, id: i64) -> Result<()> {
     if one.trigger == Trigger::ServiceFailed {
         bail!("this one begins only when a service has crashed");
     }
-    work(hub, &one, None, None, "").await
+    work(hub, &one, None, "").await
 }
 
 pub async fn task_done(hub: &Arc<Hub>, task: &Task) -> Result<()> {
-    let reason = format!("[The task \"{}\" is done. You work on with its files.]", task.title);
+    let reason = format!("[The task \"{}\" is done. You work on in the same VM.]", task.title);
     for one in hub.db.find_automations("project = ?1 AND enabled", &task.project)? {
         if one.trigger == Trigger::TaskDone {
-            run(hub, &one, None, task.session.as_deref(), &reason).await;
+            run(hub, &one, task.session.as_deref(), &reason).await;
         }
     }
     Ok(())
@@ -281,7 +303,7 @@ async fn service_failed(hub: &Arc<Hub>, session: &str, service: &Service) -> Res
             continue;
         }
         if hub.db.may_repair(one.id)? {
-            run(hub, &one, Some(session), None, &reason).await;
+            run(hub, &one, Some(session), &reason).await;
         } else {
             let text = format!("the automation {} is switched off, because the service crashes again and again", one.name);
             hub.db.append(session, None, &Entry::Note { text })?;
@@ -293,9 +315,9 @@ async fn service_failed(hub: &Arc<Hub>, session: &str, service: &Service) -> Res
 async fn look_at_time(hub: &Arc<Hub>) -> Result<()> {
     for one in hub.db.due(now())? {
         // The last one has not even finished.
-        let busy = one.session.as_ref().map_or(Ok(false), |session| hub.db.is_busy(session))?;
+        let busy = one.chat.map_or(Ok(false), |chat| hub.db.is_chat_busy(chat))?;
         if !busy {
-            run(hub, &one, None, None, "").await;
+            run(hub, &one, None, "").await;
         }
     }
     Ok(())
@@ -315,7 +337,7 @@ pub async fn clock(hub: Arc<Hub>, pause: Duration) {
 
 #[cfg(test)]
 mod tests {
-    use maisbot_protocol::AccessKind;
+    use maisbot_protocol::{AccessKind, NewSession};
     use serde_json::json;
 
     use super::*;
@@ -368,6 +390,8 @@ mod tests {
             next: None,
             last: None,
             session: None,
+            vm: None,
+            chat: None,
         };
         one.id = hub.db.save_automation(&one).unwrap();
         assert!(hub.db.due(now()).unwrap().is_empty());
@@ -376,12 +400,41 @@ mod tests {
         assert!(hub.db.due(later).unwrap().is_empty());
         run_now(&hub, &project, one.id).await.unwrap();
         let session = hub.db.automation(&project, one.id).unwrap().session.unwrap();
-        assert!(hub.db.is_automation(&session).unwrap() && hub.db.is_busy(&session).unwrap());
+        let chat = hub.db.last_chat(&session).unwrap();
+        assert_eq!(hub.db.began_by(chat).unwrap().as_deref(), Some(BY));
+        assert!(hub.db.is_chat_busy(chat).unwrap());
         assert_eq!((0..4).map(|_| hub.db.may_repair(one.id).unwrap()).collect::<Vec<_>>(), [true, true, true, false]);
         assert!(!hub.db.automation(&project, one.id).unwrap().enabled);
         assert!(hub.db.save_automation(&Automation { name: " ".into(), ..one.clone() }).is_err());
         assert!(hub.db.automation("other", one.id).is_err());
         assert_eq!(hub.db.all_automations(&who.user).unwrap().len(), 1);
+        // In a VM of the user every run is a chat of its own, and the VM stays when another choice is made.
+        let new = NewSession { project: Some(project.clone()), title: "Mine".into(), device: None, tools: Default::default() };
+        let vm = hub.create_session(&who, &new).await.unwrap();
+        one = Automation { vm: Some(vm.clone()), ..one };
+        hub.db.save_automation(&one).unwrap();
+        assert_eq!(hub.db.automation(&project, one.id).unwrap().session, None);
+        run_now(&hub, &project, one.id).await.unwrap();
+        let first = hub.db.automation(&project, one.id).unwrap();
+        run_now(&hub, &project, one.id).await.unwrap();
+        let second = hub.db.automation(&project, one.id).unwrap();
+        assert_eq!((first.session.as_ref(), second.session.as_ref()), (Some(&vm), Some(&vm)));
+        assert_ne!(first.chat, second.chat);
+        assert!(hub.db.save_automation(&Automation { vm: Some("other".into()), ..one.clone() }).is_err());
+        hub.db.save_automation(&Automation { vm: None, ..one.clone() }).unwrap();
+        assert_eq!(hub.db.automation(&project, one.id).unwrap().session, None);
+        // Moved to another project it needs another VM, and the last run stays where it was.
+        let other = hub.create_project(&who, &serde_json::from_value(json!({"name": "b"})).unwrap()).await.unwrap();
+        run_now(&hub, &project, one.id).await.unwrap();
+        assert!(hub.db.save_automation(&Automation { project: other.clone(), ..one.clone() }).is_err());
+        hub.db.save_automation(&Automation { project: other.clone(), vm: None, ..one.clone() }).unwrap();
+        assert_eq!(hub.db.project_of_automation(one.id).unwrap(), other);
+        assert!(hub.db.automation(&project, one.id).is_err());
+        assert_eq!(hub.db.automation(&other, one.id).unwrap().session, None);
+        hub.db.save_automation(&one).unwrap();
+        hub.delete_session(&who, &vm).await.unwrap();
+        let left = hub.db.automation(&project, one.id).unwrap();
+        assert_eq!((left.vm, left.enabled, left.next), (None, false, None));
         hub.db.delete_automation(&project, one.id).unwrap();
         assert!(hub.db.all_automations(&who.user).unwrap().is_empty());
     }

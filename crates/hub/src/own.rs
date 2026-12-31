@@ -54,7 +54,7 @@ pub fn tools() -> Vec<OwnTool> {
         tool(
             "create_session",
             false,
-            "Creates a session in a project. It has its own chat and, unless the project is only for chats, its own VM with a copy of \
+            "Creates a session in a project, which people see as a VM. It has its own chats and, unless the project is only for chats, its own VM with a copy of \
              the project's files.",
             &["project", "title"],
             json!({"project": text("Id of the project"), "title": text("Short title"), "device": text("Id of a device, only if a certain one is wanted")}),
@@ -66,7 +66,9 @@ pub fn tools() -> Vec<OwnTool> {
              Read the answer with read_history, starting after the returned number.",
             &["session", "agent", "text"],
             json!({"session": session(), "agent": agent, "text": text("The task, with everything the agent must know"),
-                "model": text("Name of a model from the overview; leave out for the usual one")}),
+                "model": text("Name of a model from the overview; leave out for the usual one"),
+                "new_chat": {"type": "boolean", "description": "Begins a new chat in the same VM, in which the agent knows \
+                    nothing of what was said before. Otherwise the last chat goes on"}}),
         ),
         tool(
             "read_history",
@@ -94,11 +96,12 @@ pub fn tools() -> Vec<OwnTool> {
         tool(
             "add_tasks",
             false,
-            "Adds tasks to the list of a project without starting them. Each runs in a session of its own once the user starts it.",
+            "Adds tasks to the list of a project without starting them. Each runs in a chat of its own once the user starts it, in the VM that you name or else in the one used last.",
             &["project", "tasks"],
             json!({"project": text("Id of the project"), "tasks": {"type": "array", "items": {"type": "object",
                 "required": ["title", "text"], "properties": {"title": text("Short title"),
-                "text": text("Everything the AI must know")}}}}),
+                "text": text("Everything the AI must know"),
+                "vm": text("Name of a session of the project, or a new name for a new one")}}}}),
         ),
         tool(
             "stop",
@@ -169,7 +172,7 @@ async fn history(hub: &Hub, session: &str, after: i64, wait: bool) -> Result<Str
     let busy = hub.db.is_busy(session)?;
     let (mut shown, mut size, mut last, mut more) = (Vec::new(), 0, after, false);
     'pages: loop {
-        let records = hub.db.events(session, last, 200)?;
+        let records = hub.db.events(session, None, last, 200)?;
         if records.is_empty() {
             break;
         }
@@ -229,6 +232,7 @@ pub async fn call(
             all.projects.retain(|project| inside(Some(&project.id)).is_ok());
             all.sessions.retain(|session| !session.archived && inside(Some(&session.project)).is_ok());
             all.tasks.clear();
+            all.chats.retain(|chat| all.sessions.iter().any(|session| session.id == chat.session));
             all.automations.clear();
             return Ok(serde_json::to_string(&all)?);
         }
@@ -250,7 +254,13 @@ pub async fn call(
             }
             let ai = text(args, "agent")?;
             let model = args["model"].as_str().map(Into::into);
-            ask(Call::Send(TurnRequest { session, ai, model, prompt: text(args, "text")?, ..Default::default() })).await?
+            let chat = if args["new_chat"] == true {
+                hub.may_session(who, &session, Role::Editor).map_err(|ApiError(_, reason)| anyhow!(reason))?;
+                Some(hub.db.new_chat(&session, "")?)
+            } else {
+                None
+            };
+            ask(Call::Send(TurnRequest { session, chat, ai, model, prompt: text(args, "text")?, ..Default::default() })).await?
         }
         "read_history" => {
             let session = session()?;
@@ -272,10 +282,10 @@ pub async fn call(
             let project = text(args, "project")?;
             inside(Some(&project))?;
             hub.may_project(who, &project, Role::Editor).map_err(|ApiError(_, reason)| anyhow!(reason))?;
-            let ids = hub.db.add_tasks(&project, &tasks::read_new(&args["tasks"])?)?;
+            let ids = tasks::add(hub, &project, tasks::read_new(&args["tasks"])?).await?;
             return Ok(format!("added {} tasks", ids.len()));
         }
-        "stop" => ask(Call::Stop { session: session()? }).await?,
+        "stop" => ask(Call::Stop { session: session()?, chat: None }).await?,
         _ => bail!("there is no such tool"),
     };
     Ok(match reply {

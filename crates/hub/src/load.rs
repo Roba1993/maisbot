@@ -39,22 +39,42 @@ pub struct Loads {
     last: i64,
     device: Option<History>,
     vms: HashMap<String, History>,
+    /// VMs that have started since the last report.
+    fresh: HashSet<String>,
 }
 
 impl Loads {
-    pub fn add(&mut self, device: Load, mut vms: Vec<(String, Load)>, at: i64) {
+    /// Returns whether other VMs run than before.
+    pub fn add(&mut self, device: Load, mut vms: Vec<(String, Load)>, at: i64) -> bool {
         if at < self.last + PAUSE {
-            return;
+            return false;
         }
         self.last = at;
         self.device.get_or_insert_default().add(device, at);
         vms.truncate(MAX_VMS);
         // A VM that stopped is no longer shown.
         let running: HashSet<_> = vms.iter().map(|(session, _)| session.clone()).collect();
+        let known: HashSet<_> = self.running().into_iter().collect();
+        self.fresh.clear();
         self.vms.retain(|session, _| running.contains(session));
         for (session, load) in vms {
             self.vms.entry(session).or_default().add(load, at);
         }
+        known != running
+    }
+
+    pub fn started(&mut self, session: &str) {
+        self.fresh.insert(session.into());
+    }
+
+    /// The VM was told to stop. Returns whether it was running.
+    pub fn forget(&mut self, session: &str) -> bool {
+        self.fresh.remove(session) | self.vms.remove(session).is_some()
+    }
+
+    /// The sessions whose VMs run.
+    pub fn running(&self) -> Vec<String> {
+        self.vms.keys().chain(self.fresh.iter().filter(|session| !self.vms.contains_key(*session))).cloned().collect()
     }
 }
 
@@ -93,13 +113,23 @@ mod tests {
     fn old_points_and_stopped_vms_go_away() {
         let load = |memory| Load { cpu: 7, memory, memory_total: 200, ..Default::default() };
         let mut loads = Loads::default();
-        loads.add(load(50), vec![("a".into(), load(1)), ("b".into(), load(100))], 5000);
-        loads.add(load(50), Vec::new(), 5001);
-        loads.add(load(60), vec![("b".into(), load(120))], 10_000);
+        assert!(loads.add(load(50), vec![("a".into(), load(1)), ("b".into(), load(100))], 5000));
+        assert!(!loads.add(load(50), Vec::new(), 5001));
+        assert!(loads.add(load(60), vec![("b".into(), load(120))], 10_000));
+        assert_eq!(loads.running(), ["b"]);
         assert_eq!(loads.vms.len(), 1);
         let memory = |after| loads.vms["b"].since(after).points.iter().map(|point| point.memory).collect::<Vec<_>>();
         assert_eq!((memory(0), memory(5000)), (vec![50, 60], vec![60]));
         loads.add(load(70), Vec::new(), 5000 + LOAD_SPAN);
         assert_eq!(loads.device.unwrap().points.len(), 2);
+    }
+
+    #[test]
+    fn only_a_start_or_an_end_of_a_vm_is_news() {
+        let mut loads = Loads::default();
+        let mut add = |names: &[&str], at| {
+            loads.add(Load::default(), names.iter().map(|name| (name.to_string(), Load::default())).collect(), at)
+        };
+        assert_eq!([add(&["a"], 5000), add(&["a"], 10_000), add(&["b"], 15_000), add(&[], 20_000)], [true, false, true, true]);
     }
 }

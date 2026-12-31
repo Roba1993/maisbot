@@ -1,4 +1,4 @@
-//! Going back in a session, and making a second one that goes on from the same place.
+//! Going back in a chat, and making a second session that goes on from the same place.
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -10,21 +10,21 @@ use crate::{
     ApiError, Hub,
     auth::Caller,
     bad_request,
-    db::{Db, Snapshot, append, new_id},
+    db::{Db, Snapshot, append_to, copy_vm, new_id},
     files::Place,
 };
 
 impl Db {
-    /// The turn of a message that still counts.
-    fn turn_of(&self, session: &str, message: i64) -> Result<Option<i64>> {
+    /// The turn and the chat of a message that still counts.
+    fn turn_of(&self, session: &str, message: i64) -> Result<Option<(i64, i64)>> {
         self.read(|connection| {
-            let sql = "SELECT turn FROM events WHERE session = ?1 AND seq = ?2 AND NOT gone AND entry ->> 'type' = 'user'";
-            Ok(connection.query_row(sql, params![session, message], |row| row.get(0)).optional()?)
+            let sql = "SELECT turn, chat FROM events WHERE session = ?1 AND seq = ?2 AND NOT gone AND entry ->> 'type' = 'user'";
+            Ok(connection.query_row(sql, params![session, message], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
         })
     }
 
     /// The files that this turn started with. Changes that the user made before it have a state of their own.
-    fn state_before(&self, session: &str, turn: i64) -> Result<Option<Snapshot>> {
+    pub fn state_before(&self, session: &str, turn: i64) -> Result<Option<Snapshot>> {
         let number = self.read(|connection| {
             let sql = "SELECT max(number) FROM states WHERE session = ?1 AND coalesce(turn, 0) < ?2
                  AND at <= (SELECT max(at) FROM events WHERE turn = ?2)";
@@ -34,39 +34,40 @@ impl Db {
     }
 
     /// Nothing is deleted, but neither people nor AIs see it any more. The AIs start new chats of their own.
-    fn go_back(&self, session: &str, turn: i64, message: i64) -> Result<()> {
+    fn go_back(&self, session: &str, chat: i64, turn: i64, message: i64) -> Result<()> {
         self.write(|tx| {
-            let sql =
-                "UPDATE events SET gone = 1 WHERE session = ?1 AND NOT gone AND (turn >= ?2 OR (turn IS NULL AND seq >= ?3))";
-            tx.execute(sql, params![session, turn, message])?;
-            // The search has its own index for this, but not for the session.
-            let sql = "DELETE FROM search WHERE rowid IN (SELECT seq FROM events WHERE session = ?1 AND gone)";
-            tx.execute(sql, [session])?;
-            tx.execute("DELETE FROM threads WHERE session = ?1", [session])?;
-            append(tx, session, None, &Entry::Back { to: message })?;
+            let sql = "UPDATE events SET gone = 1 WHERE chat = ?1 AND NOT gone AND (turn >= ?2 OR (turn IS NULL AND seq >= ?3))";
+            tx.execute(sql, params![chat, turn, message])?;
+            // The search has its own index for this, but not for the chat.
+            let sql = "DELETE FROM search WHERE rowid IN (SELECT seq FROM events WHERE chat = ?1 AND gone)";
+            tx.execute(sql, [chat])?;
+            tx.execute("DELETE FROM threads WHERE chat = ?1", [chat])?;
+            append_to(tx, session, chat, None, &Entry::Back { to: message })?;
             Ok(())
         })
     }
 
-    /// Copies what was said, up to a turn or whole. States of the files keep their numbers only in the old session.
-    fn copy_history(&self, from: &str, to: &str, before: Option<(i64, i64)>) -> Result<()> {
+    /// Copies what was said in a chat, up to a turn or whole. States of the files keep their numbers only in the old session.
+    fn copy_history(&self, from: &str, chat: i64, to: &str, before: Option<(i64, i64)>) -> Result<()> {
         let (turn, message) = before.unwrap_or((i64::MAX, i64::MAX));
         self.write(|tx| {
             let sql = "SELECT e.turn, e.at, e.entry FROM events e LEFT JOIN turns t ON t.id = e.turn
-                 WHERE e.session = ?1 AND NOT e.gone AND ((e.turn < ?2 AND t.state = 'ended') OR (e.turn IS NULL AND e.seq < ?3))
+                 WHERE e.chat = ?1 AND NOT e.gone AND ((e.turn < ?2 AND t.state = 'ended') OR (e.turn IS NULL AND e.seq < ?3))
                  ORDER BY e.seq";
             let mut statement = tx.prepare(sql)?;
-            let rows = statement.query_map(params![from, turn, message], |row| {
+            let rows = statement.query_map(params![chat, turn, message], |row| {
                 Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
             })?;
+            let target = crate::chats::last(tx, to)?;
+            tx.execute("UPDATE chats SET title = (SELECT title FROM chats WHERE id = ?2) WHERE id = ?1", [target, chat])?;
             let (mut turns, mut copies) = (std::collections::HashMap::new(), Vec::new());
             for row in rows {
                 let (turn, at, entry) = row?;
                 let turn = match turn {
                     Some(old) if !turns.contains_key(&old) => {
-                        let sql = "INSERT INTO turns (session, agent, model, prompt, state, effort, plan)
-                             SELECT ?1, agent, model, prompt, 'ended', effort, plan FROM turns WHERE id = ?2";
-                        tx.execute(sql, params![to, old])?;
+                        let sql = "INSERT INTO turns (session, chat, agent, model, prompt, state, effort, plan)
+                             SELECT ?1, ?3, agent, model, prompt, 'ended', effort, plan FROM turns WHERE id = ?2";
+                        tx.execute(sql, params![to, old, target])?;
                         let new = tx.last_insert_rowid();
                         turns.insert(old, new);
                         Some(new)
@@ -100,10 +101,11 @@ impl Db {
                     }
                     _ => {}
                 }
-                let sql = "INSERT INTO events (session, turn, at, entry) VALUES (?1, ?2, ?3, ?4)";
-                tx.execute(sql, params![to, turn, at, serde_json::to_string(&entry)?])?;
+                let sql = "INSERT INTO events (session, chat, turn, at, entry) VALUES (?1, ?2, ?3, ?4, ?5)";
+                tx.execute(sql, params![to, target, turn, at, serde_json::to_string(&entry)?])?;
             }
             tx.execute("INSERT INTO switches SELECT ?2, tool, state FROM switches WHERE place = ?1", [from, to])?;
+            copy_vm(tx, from, to)?;
             Ok(())
         })
     }
@@ -122,7 +124,7 @@ fn next_title(title: &str, known: &[String]) -> String {
 }
 
 impl Hub {
-    fn message(&self, session: &str, message: i64) -> Result<i64, ApiError> {
+    fn message(&self, session: &str, message: i64) -> Result<(i64, i64), ApiError> {
         let gone = || ApiError(StatusCode::NOT_FOUND, "there is no such message".into());
         self.db.turn_of(session, message)?.ok_or_else(gone)
     }
@@ -130,7 +132,7 @@ impl Hub {
     pub async fn go_back(self: &Arc<Self>, who: &Caller, session: &str, to: i64, files: bool) -> Result<(), ApiError> {
         self.may_session(who, session, Role::Editor)?;
         let _pause = self.pause(session)?;
-        let turn = self.message(session, to)?;
+        let (turn, chat) = self.message(session, to)?;
         let mut used = None;
         // Without a stored state no AI has worked there yet.
         if files && self.db.has_machine(session)? && self.db.last_snapshot(session)?.is_some() {
@@ -147,20 +149,20 @@ impl Hub {
                 used = Some(link);
             }
         }
-        self.db.go_back(session, turn, to)?;
+        self.db.go_back(session, chat, turn, to)?;
         if let Some(link) = used {
             self.save_files(&link, session, None).await?;
         }
         Ok(())
     }
 
-    /// Returns the new session.
-    pub async fn fork(&self, who: &Caller, session: &str, to: Option<i64>) -> Result<String, ApiError> {
-        self.may_session(who, session, Role::Editor)?;
+    /// Returns the new session. It has only this one chat.
+    pub async fn fork(&self, who: &Caller, session: &str, chat: i64, to: Option<i64>) -> Result<String, ApiError> {
+        self.may_chat(who, session, chat, Role::Editor)?;
         if self.db.is_planner(session)? {
             return Err(bad_request("a project has only one planner"));
         }
-        let before = to.map(|to| anyhow::Ok((self.message(session, to).map_err(|error| anyhow::anyhow!(error.1))?, to)));
+        let before = to.map(|to| anyhow::Ok((self.message(session, to).map_err(|error| anyhow::anyhow!(error.1))?.0, to)));
         let before = before.transpose()?;
         let state = before.map_or(Ok(None), |(turn, _)| self.db.state_before(session, turn))?;
         let base = self.db.base(session)?;
@@ -188,7 +190,7 @@ impl Hub {
             }
             None => self.db.create_session(&place.project, &title, None, None)?,
         };
-        self.db.copy_history(session, &new, before)?;
+        self.db.copy_history(session, chat, &new, before)?;
         Ok(new)
     }
 }
@@ -209,7 +211,7 @@ mod tests {
     }
 
     fn ask(db: &Db, session: &str, text: &str, commit: &str) -> (i64, i64) {
-        let (turn, seq) = db.queue_turn(session, ("own", "Own"), None, text, &[], &[], None, Wish::default()).unwrap();
+        let (turn, seq) = db.queue_turn(session, None, ("own", "Own"), None, text, &[], &[], None, Wish::default()).unwrap();
         db.start_next(session).unwrap();
         db.append(session, Some(turn), &Entry::Text { text: format!("re {text}") }).unwrap();
         db.end_turn(session, turn, &Entry::Done { usage: Usage { input: 5, output: 5 }, context: None }).unwrap();
@@ -220,7 +222,7 @@ mod tests {
     }
 
     fn said(db: &Db, session: &str) -> Vec<String> {
-        let texts = db.events(session, 0, 100).unwrap().into_iter().filter_map(|record| match record.entry {
+        let texts = db.events(session, None, 0, 100).unwrap().into_iter().filter_map(|record| match record.entry {
             Entry::User { text, .. } | Entry::Text { text } => Some(text),
             _ => None,
         });
@@ -238,24 +240,26 @@ mod tests {
         ask(&db, &session, "three", "c");
         let state = |turn| db.state_before(&session, turn).unwrap().map(|state| state.commit);
         assert_eq!((state(first), state(second)), (None, Some("a".into())));
-        db.set_thread(&session, "own", Some("t")).unwrap();
+        let chat = db.last_chat(&session).unwrap();
+        db.set_thread(chat, "own", Some("t")).unwrap();
 
         // The copy has the same words, and its tokens do not count twice.
         let copy = db.create_session(&project, "s 2", None, None).unwrap();
-        db.copy_history(&session, &copy, Some((second, message))).unwrap();
+        db.copy_history(&session, chat, &copy, Some((second, message))).unwrap();
         assert_eq!(said(&db, &copy), ["one", "re one"]);
         assert_eq!(db.usage(&user, 0).unwrap()[0].usage.input, 15);
 
-        db.go_back(&session, second, message).unwrap();
+        db.go_back(&session, chat, second, message).unwrap();
         assert_eq!(said(&db, &session), ["one", "re one"]);
-        assert_eq!(db.thread(&session, "own").unwrap(), None);
-        assert_eq!(db.last_text(&session).unwrap().as_deref(), Some("re one"));
+        assert_eq!(db.thread(chat, "own").unwrap(), None);
+        assert_eq!(db.last_text(chat).unwrap().as_deref(), Some("re one"));
         assert_eq!(db.turn_of(&session, message).unwrap(), None);
         // A new message gets only what still counts.
-        db.queue_turn(&session, ("own", "Own"), None, "four", &[], &[], None, Wish::default()).unwrap();
+        db.queue_turn(&session, None, ("own", "Own"), None, "four", &[], &[], None, Wish::default()).unwrap();
         let turn = db.start_next(&session).unwrap().unwrap();
         let missed = db.missed(&turn).unwrap();
         assert_eq!(missed.iter().filter(|entry| matches!(entry, Entry::User { .. } | Entry::Text { .. })).count(), 2);
+        db.end_turn(&session, turn.id, &Entry::Stopped).unwrap();
         // The old session can go without the new one.
         db.delete_session(&session).unwrap();
         assert_eq!(said(&db, &copy), ["one", "re one"]);

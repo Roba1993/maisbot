@@ -139,7 +139,6 @@ impl Picker {
             .max_w(scaled(640.))
             .gap_5()
             .items_start()
-            .child(div().text_lg().child(text("new_project")))
             .child(section("name").child(div().w(scaled(320.)).max_w_full().child(name)))
             .child(
                 section("files")

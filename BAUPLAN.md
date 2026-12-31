@@ -7,12 +7,12 @@ Mit **Vorschlag** markierte Punkte haben wir noch nicht besprochen.
 
 Maisbot ist ein eigenständiges Open-Source-Projekt. Es besteht aus einem Server, beliebig vielen Geräten und einer Oberfläche und setzt keine bestimmte Hardware voraus.
 
-Du öffnest Maisbot als App oder im Browser, legst aus einem Ordner ein Projekt an und startest darin eine oder mehrere Sessions mit Claude Code oder Codex. Jede Session arbeitet in ihrer eigenen VM. Du siehst die Änderungen, kommentierst einzelne Zeilen und übernimmst das Ergebnis per Klick in deinen Ordner. Der gesamte Verlauf liegt auf dem Server.
+Du öffnest Maisbot als App oder im Browser, legst aus einem Ordner ein Projekt an und legst darin eine oder mehrere VMs an, in denen Claude Code, Codex oder eigene Modelle in Chats arbeiten. Du siehst die Änderungen, kommentierst einzelne Zeilen und übernimmst das Ergebnis per Klick in deinen Ordner. Der gesamte Verlauf liegt auf dem Server.
 
 **Version 1 ist fertig, wenn das alles im Alltag klappt:**
 
-1. Zwei Sessions desselben Projekts laufen gleichzeitig, ohne sich zu stören.
-2. Eine Session, die in der App begonnen wurde, lässt sich im Browser weiterführen.
+1. Zwei VMs desselben Projekts laufen gleichzeitig, ohne sich zu stören.
+2. Ein Chat, der in der App begonnen wurde, lässt sich im Browser weiterführen.
 3. Nach einem Neustart von Hub, Gerät oder VM geht keine abgeschlossene Antwort und keine Änderung daraus verloren.
 4. Dein Ordner ändert sich nur, wenn du auf Übernehmen klickst.
 
@@ -38,7 +38,7 @@ Du öffnest Maisbot als App oder im Browser, legst aus einem Ordner ein Projekt 
                               │ ebenfalls über den Reverse Proxy
  Geräte   ┌───────────────────┴───────────────────┐
           │ Runner: startet, stoppt, begrenzt VMs │
-          │  VM Session A   VM Session B   ...    │
+          │  VM A           VM B           ...    │
           └───────────────────────────────────────┘
 ```
 
@@ -47,12 +47,12 @@ Du öffnest Maisbot als App oder im Browser, legst aus einem Ordner ein Projekt 
 | **Hub** | Anmeldung, Projekte, Verlauf, Warteschlange, Verteilung | Abo-Logins |
 | **Agents** | Führt den eigenen Agenten sowie Claude Code und Codex mit deinen Abos aus | Datenbank, andere Geräte |
 | **Runner** | VMs verwalten, Ordner einlesen, Änderungen zurückschreiben | Abo-Logins |
-| **VM** | Befehle und Dateien einer Session | Logins, deine Ordner, andere VMs |
+| **VM** | Befehle und Dateien ihrer Chats | Logins, deine Ordner, andere VMs |
 | **App** | Anzeige und Bedienung | Abo-Logins |
 
 Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen offenen Port.
 
-**Mehrere Geräte:** An einem Server hängen beliebig viele Runner. Eine neue Session bekommt das verbundene Gerät mit den wenigsten Sessions oder das, das du beim Anlegen wählst. Später lässt sie sich auf ein anderes Gerät verschieben: Chat und Dateien kommen mit, die alte VM wird gelöscht. Zurück bleiben Dateien aus `.gitignore` und laufende Programme. Projekte vom Typ „Nur Chat“ haben keine Dateien und keine VM und brauchen deshalb kein Gerät. Das gilt auch für Chats ohne Projekt.
+**Mehrere Geräte:** An einem Server hängen beliebig viele Runner. Eine neue VM bekommt das verbundene Gerät mit den wenigsten VMs oder das, das du beim Anlegen wählst. Später lässt sie sich auf ein anderes Gerät verschieben: Chats und Dateien kommen mit, die alte VM wird gelöscht. Zurück bleiben Dateien aus `.gitignore` und laufende Programme. Projekte vom Typ „Nur Chat“ haben keine Dateien und keine VM und brauchen deshalb kein Gerät. Das gilt auch für Chats ohne Projekt.
 
 **Mehrere Benutzer:** Projekte und Geräte gehören einem Benutzer. Rechte hängen an der Mitgliedschaft im Projekt und werden bei jeder Anfrage geprüft. Teilen von Projekten und Geräten baut später darauf auf.
 
@@ -63,7 +63,7 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen o
 ## 3. Wie eine Nachricht abläuft
 
 1. Du schickst eine Nachricht. Der Hub speichert sie und prüft, ob ein Platz für Agenten und VMs frei ist. Sonst wartet sie sichtbar in der Schlange.
-2. Der Runner startet die VM der Session oder weckt sie auf.
+2. Der Runner startet die VM oder weckt sie auf.
 3. Der Hub gibt die Nachricht an den Bereich "agents". Codex oder Claude denkt dort und schickt jeden Werkzeugaufruf über Brücke, Hub und Runner in genau diese VM.
 4. Text, Werkzeugaufrufe und Status laufen live in alle offenen Fenster.
 5. Nach jeder Antwort hält Maisbot den Stand der Dateien in der VM als Git-Stand fest, auch wenn die KI nichts committet hat.
@@ -72,8 +72,8 @@ Der Runner verbindet sich zum Hub, nie umgekehrt. So braucht kein Gerät einen o
 ### Anbindung der Agenten
 
 - **Gleiche Werkzeuge für alle:** Der eigene Agent, Claude Code und Codex bekommen dieselben Werkzeuge aus einer Hand, siehe Abschnitt 26.
-- **Codex:** ein dauerhafter `codex app-server` für alle Sessions, eigene Werkzeuge aus. Chats laufen über `thread/start` und `thread/resume`.
-- **Claude Code:** ein Prozess je aktiver Session, eigene Werkzeuge aus. Fortsetzen über `--resume`.
+- **Codex:** ein dauerhafter `codex app-server` für alle Chats, eigene Werkzeuge aus. Chats laufen über `thread/start` und `thread/resume`.
+- **Claude Code:** ein Prozess je aktivem Chat, eigene Werkzeuge aus. Fortsetzen über `--resume`.
 - **Projektregeln:** Maisbot liest `AGENTS.md` oder `CLAUDE.md` aus den Dateien des Projekts und gibt sie jeder KI als Text mit. Hooks und MCP-Server aus dem Repo werden in Version 1 **nicht** ausgeführt, weil sie sonst neben deinen Logins laufen würden.
 
 ## 4. Daten
@@ -89,7 +89,9 @@ Folgen: Ist ein Gerät aus oder eine VM gelöscht, bleibt der letzte abgeglichen
 | `logins` | Passkeys, Wiederherstellungscodes als Hash, angemeldete Browser |
 | `devices` | Besitzer, Gerät, Schlüssel, zuletzt gesehen, Grenzen für VMs, CPU und RAM |
 | `projects` | Besitzer, Herkunfts-Hub, Name, Quelle, erlaubte Geräte, VM-Abbild, Netzregeln |
-| `sessions` | Projekt, Gerät, KI, Modell, Branch, Status, Chat-Kennung beim Agenten |
+| `sessions` | Eine VM mit ihren Dateien, der Planer eines Projekts oder ein Chat ohne VM: Projekt, Gerät, Name, Archiv |
+| `chats` | Die Chats einer `session` mit Titel; `turns`, `events` und die Chat-Kennung beim Agenten gehören zu einem davon |
+| `tasks` | Aufgaben, jede mit ihrer VM und, sobald sie läuft, ihrem Chat |
 | `events` | Fortlaufender Verlauf: Nachrichten, Werkzeugaufrufe, Status, Fehler |
 | `states` | Nummer und Git-Kennung des Dateistands nach jeder Antwort |
 | `comments` | Datei, Seite, Zeile, Stand, Text, gesendet oder offen |
@@ -115,12 +117,16 @@ Maisbot committet in deinem echten Ordner nicht. Auf einen Git-Server pusht nur 
 
 ## 6. VMs
 
-- Eine VM je Session, gestartet aus einem Snapshot des Projektabbilds. Im Test dauerte das etwa 0,4 s.
+- Eine VM für alle Chats einer `session`, gestartet aus einem Snapshot des Projektabbilds. Im Test dauerte das etwa 0,4 s.
 - **Vorschlag, Standardwerte:** 2 CPUs und 2 GB RAM je VM, höchstens 4 laufende VMs je Gerät, 8 gleichzeitige Agenten auf dem Hub. Alles einstellbar.
 - Eine VM läuft weiter, bis der Runner endet oder eine andere ihren Platz braucht. Dann weicht die am längsten unbenutzte, in der weder ein Befehl noch ein Dienst oder Server läuft. Gibt es keine solche, wartet die neue Aufgabe und sagt das im Chat.
-- **Internet:** in den VMs offen, pro Projekt abschaltbar oder auf bestimmte Adressen begrenzbar. Das lokale Netz ist gesperrt und lässt sich pro Projekt freigeben. Das Gerät selbst und andere VMs sind immer gesperrt. Folge: Bösartiger Code in einem Projekt könnte dessen Dateien ins Internet schicken. Deine Logins und Ordner erreicht er nicht. Bevor später fremde Git-Issues Läufe starten, wird der Zugang für diese Läufe wieder enger.
+- **Internet:** in den VMs offen, pro Projekt und pro VM abschaltbar oder auf bestimmte Adressen begrenzbar. Das lokale Netz ist gesperrt und lässt sich ebenso freigeben. Ein Wechsel gilt auch für vorhandene VMs, siehe Abschnitt 25. Das Gerät selbst und andere VMs sind immer gesperrt. Folge: Bösartiger Code in einem Projekt könnte dessen Dateien ins Internet schicken. Deine Logins und Ordner erreicht er nicht. Bevor später fremde Git-Issues Läufe starten, wird der Zugang für diese Läufe wieder enger.
 - **Browser:** Jede VM hat einen eigenen Browser. Die KI bedient ihn über Werkzeuge, du siehst ihn in der Oberfläche und kannst selbst klicken und tippen.
 - **Port-Vorschau:** Ein Webserver in der VM ist über den Hub erreichbar. Maisbot findet den Port selbst; der Knopf zeigt, ob ein Webserver läuft. Sein Inhalt gilt als fremd und läuft deshalb unter einem anderen Ursprung als die Oberfläche, ohne Zugriff auf deren Anmeldung.
+- **Stoppen:** Der Nutzer kann eine VM jederzeit stoppen, auch mitten in der Arbeit der KI. Deren Dateistand wird vorher
+  gesichert. Die VM startet erst wieder, wenn sie gebraucht wird oder der Nutzer sie startet, und dann mit ihren Diensten. Auch ein Neustart des Geräts weckt sie nicht.
+- **Mehrere Chats:** Eine neue VM fängt bei null an. Am Hub von Maisbot gemessen dauert der erste Bau darin gut 2 Minuten, der
+  nächste in derselben VM 17 Sekunden. Deshalb teilen sich mehrere Chats eine VM, siehe Abschnitt 20.
 - microsandbox steckt hinter einer eigenen Schnittstelle und bleibt austauschbar.
 
 ## 7. Sicherheit
@@ -154,21 +160,20 @@ Passkeys hängen fest an der Adresse. Wähle sie deshalb vor der Einrichtung end
 
 ## 8. Oberfläche
 
-Links steht eine Seitenleiste mit Projekten, ihren Sessions und den Chats, zuletzt benutzte oben. Links vor jedem Namen hat der Status einen festen Platz: arbeitet, wartet, fragt, neu, Fehler. Rechts steht, wann dort zuletzt jemand geschrieben hat; unter der Maus kommt an dieser Stelle das Menü. Ganz unten in der Leiste stehen das Gerät, die Auslastung, Hell/Dunkel und die Einstellungen. Rechts daneben ist immer genau eine Ansicht offen, darüber Projekt und Titel und die Tabs. Jede Session hat eigene Tabs, weil jede ihre eigene VM hat, und merkt sich den offenen:
+Links steht eine Seitenleiste als Baum: Projekte, darin der Planer und die VMs, in jeder VM ihre geplanten Aufgaben und ihre Chats, zuletzt benutzte oben. Was gerade läuft, steht vor allem anderen; ab fünf Chats kommt „Alle N Chats“. Ein grüner Punkt heißt, dass die VM läuft, ein leerer, dass sie aus ist. Vor jedem Chat hat der Status einen festen Platz: arbeitet, geplant, fragt, neu, Fehler. Rechts steht sein Alter; unter der Maus kommen dort die Knöpfe. Zugeklappt spricht eine Zeile für alles darin. Das Wort „Session“ gibt es nur noch im Code. Ganz oben stehen das Logo und rechts davon die Einstellungen, ganz unten, wie viele VMs laufen oder was fehlt (zum Beispiel „Kein Gerät verbunden“); ein Klick darauf zeigt alle Geräte mit ihren VMs und deren Auslastung. Der Name eines Geräts steht nur dann bei einer VM, wenn es mehrere gibt. Rechts daneben ist immer genau eine Ansicht offen, darüber auf jeder Seite dieselbe Leiste: links die Tabs, rechts Projekt, VM und Chat. Auf dem Mac liegen die Knöpfe des Fensters in dieser Leiste, damit das ganze Fenster die Farben der App hat. Die Tabs füllen die Leiste in der Höhe, feine Linien trennen sie, und der offene hat die Farbe seiner Ansicht und geht ohne Linie in sie über. Die Tabs gehören zur VM und bleiben beim Wechsel zwischen ihren Chats:
 
 | Tab | Inhalt |
 |---|---|
-| **Chat** | Eigene Nachrichten rechts, die KI links. Text und Schritte erscheinen live. Schritte sind kurze Zeilen ohne Kästen: Änderungen an Dateien stehen immer einzeln da, mit der Zahl der Zeilen, alles andere zusammengefasst („3 Dateien gelesen, 1 Befehl"). Aufgeklappt zeigt ein Schritt Befehl, Änderung und Ausgabe. Kopieren und Vorlesen gibt es einmal am Ende der Antwort, mit Dauer und Tokens. Über dem Feld steht, was die Session insgesamt geändert hat. Stopp-Knopf; angefangener Text bleibt erhalten |
-| **Änderungen** | Diff: letzte Antwort, ganze Session oder zwei frei gewählte Stände, mit Zeilenkommentaren |
-| **Dateien** | Alle Dateien der Session zum Lesen |
+| **Chat** | Eigene Nachrichten rechts, die KI links. Text und Schritte erscheinen live. Schritte sind kurze Zeilen ohne Kästen: Änderungen an Dateien stehen immer einzeln da, mit der Zahl der Zeilen, alles andere zusammengefasst („3 Dateien gelesen, 1 Befehl"). Aufgeklappt zeigt ein Schritt Befehl, Änderung und Ausgabe. Kopieren und Vorlesen gibt es einmal am Ende der Antwort, mit Dauer und Tokens. Hat eine Antwort Dateien geändert, steht dort auch „3 Dateien geändert“; ein Klick zeigt genau diese Änderungen. Links auf einen Server in der VM (localhost) öffnen im Browser der VM. Stopp-Knopf; angefangener Text bleibt erhalten |
+| **Dateien** | Baum in den Farben von Git und offene Dateien als Tabs, in denen man gleich schreiben kann; ⌘S oder das Symbol speichert in die VM. Balken neben den Zeilen zeigen, was neu, geändert oder gelöscht ist; ein Klick neben eine Zeile zeigt, was dort stand, nimmt die Stelle zurück oder schickt einen Kommentar an die KI. Verglichen wird mit dem letzten Commit oder mit jedem anderen Commit und jeder Nachricht aus einer Zeitleiste, für alle Dateien zugleich. Hat die KI die Datei inzwischen geändert, wird nichts überschrieben, sondern gefragt. Im Menü: Übernehmen in den Ordner und Veröffentlichen |
 | **Browser** | Der Browser der VM zum Zusehen und Bedienen |
 | **Konsole** | Eine Shell in der VM |
 | **Dienste** | Was in der VM weiterläuft: Laufzeit, Port und Ausgabe, starten und stoppen |
 | **Leistung** | Was die VM verbraucht und erreicht |
 
-Das Aussehen folgt Zed und Claude Code: flache Flächen, sehr feine Linien, wenig Kästen, kleine Schrift. Der Text im Chat hat 15 Pixel, alles darum herum 13 oder 11. Chat und Eingabefeld sind gleich breit und stehen in der Mitte. Was man selten braucht, erscheint erst unter der Maus; auf Geräten ohne Maus ist es immer da. Es gibt eine helle und eine dunkle Fassung, wählbar oder nach dem System. Ein Test prüft in beiden die Lesbarkeit der wichtigsten Farben.
+Das Aussehen folgt Zed und Claude Code: flache Flächen, sehr feine Linien, wenig Kästen, kleine Schrift. Die Hauptfarbe für Knöpfe, Auswahl und Links ist das Grün der Blätter im Logo. Der Text im Chat hat 15 Pixel, alles darum herum 13 oder 11. Chat und Eingabefeld sind gleich breit und stehen in der Mitte. Was man selten braucht, erscheint erst unter der Maus; auf Geräten ohne Maus ist es immer da. Es gibt eine helle und eine dunkle Fassung, in den Einstellungen wählbar oder nach dem System. Ein Test prüft in beiden die Lesbarkeit der wichtigsten Farben.
 
-Einstellungen sind eine eigene Ansicht mit den Bereichen Allgemein, KIs, Werkzeuge und Zugang. Auf schmalen Bildschirmen wechseln sich Baum und Session ab. Aus Test 2 übernehmen wir:
+Einstellungen sind eine eigene Ansicht mit den Tabs Allgemein, KIs, Werkzeuge, Gedächtnis und Zugang. Auf schmalen Bildschirmen wechseln sich Baum und Inhalt ab. Aus Test 2 übernehmen wir:
 
 - Syntaxfarben im Browser nur bis zu einer Größengrenze, sonst hängt die Oberfläche.
 - Schmal immer einspaltig, Kommentar durch Antippen der Zeile.
@@ -280,13 +285,13 @@ Der Schutz kommt auf Wunsch zuletzt (entschieden am 28.12.2026). Bis Meilenstein
 **Stand 2026-12-29:** umgesetzt und mit beiden KIs geprüft.
 
 - Der Hub ist die Mitte: Er spricht mit MCP-Servern, führt Plugins aus und bietet beides allen KIs an. Diese kennen weder Adressen noch Schlüssel.
-- MCP-Server mit Befehl starten in der VM der Session, nicht auf dem Server. Damit bleibt fremder Code dort, wo er hingehört.
-- Vor Werkzeugen, die etwas ändern, fragt die KI im Chat: erlauben, für diese Session erlauben, ablehnen. Ob ein Werkzeug nur liest, sagt sein Server selbst. Wer dem nicht traut, stellt „Immer fragen“ ein.
+- MCP-Server mit Befehl starten in der VM, nicht auf dem Server. Damit bleibt fremder Code dort, wo er hingehört.
+- Vor Werkzeugen, die etwas ändern, fragt die KI im Chat: erlauben, hier immer erlauben, ablehnen. Ob ein Werkzeug nur liest, sagt sein Server selbst. Wer dem nicht traut, stellt „Immer fragen“ ein.
 - Plugins sind ExS-Skripte in einer WebAssembly-Umgebung, mit Grenzen für Zeit, Speicher und erreichbare Adressen. Sie bieten Werkzeuge an, reagieren auf das Ende einer Aufgabe oder laufen regelmäßig.
 - Maisbot ist selbst ein MCP-Server, für die eigenen KIs und mit einem eigenen Schlüssel für andere Programme.
 - Verlangt ein MCP-Server eine Anmeldung statt eines Schlüssels, läuft sie im Browser des Nutzers (OAuth mit PKCE). Der Hub behält und erneuert den Zugang. Er gilt nur für die Adresse, für die er geholt wurde.
 - Websuche ist eine feste Funktion, kein Plugin: Claude und Codex suchen bei ihrem Anbieter. Eigene Modelle haben keine Suche, deshalb sucht für sie Claude oder Codex in einer eigenen kleinen Aufgabe. Seiten liest der Server selbst und erreicht dabei nur öffentliche Adressen; Namen und Weiterleitungen werden geprüft.
-- Jedes Werkzeug hat einen Schalter: Standard, davon abweichend das Projekt, davon abweichend die Session. Ist das Internet eines Projekts eingeschränkt, bleibt die Websuche dort aus.
+- Jedes Werkzeug hat einen Schalter: Standard, davon abweichend das Projekt, davon abweichend die VM. Ist das Internet eines Projekts eingeschränkt, bleibt die Websuche dort aus.
 - Offen: Anmeldung bei MCP-Servern, die eine vorher angelegte Kennung verlangen, Plugins mit eigener Oberfläche, eine Sammlung fertiger Plugins.
 
 ## 14. Sprache
@@ -306,7 +311,8 @@ geblieben sind Modelle, Stimme und Bedienung: Nichts startet von selbst, erkannt
 Jeder Runner misst alle 5 Sekunden sein Gerät (`sysinfo`) und die laufenden VMs (Messwerte von microsandbox) und meldet
 beides dem Hub. Der hält 10 Minuten im Speicher, nichts davon kommt in die Datenbank. Oberflächen fragen nur nach neuen
 Messungen und nur, solange jemand sie sieht. Die Werte eines Geräts sieht nur sein Besitzer, die einer VM jeder, der
-ihre Session sehen darf.
+ihre Session sehen darf. Aus denselben Messungen weiß die Übersicht, welche VMs laufen; sie ist also höchstens einige Sekunden
+alt. Kommt eine Messung zu spät, weil das Gerät viel zu tun hat, gilt etwa eine Minute lang die letzte.
 
 ## 16. KIs verwalten
 
@@ -321,6 +327,7 @@ ihre Session sehen darf.
   OpenRouter haben eigene Felder. Der Wert in den Einstellungen ist nur noch eine Obergrenze. Sagt der Server nichts, gilt er
   allein, sonst 32.768. Unter 16.384 steht im Chat ein Hinweis.
 - Der Schlüssel gehört zur Adresse: Ändert sie sich, muss er neu eingegeben werden.
+- Je ein Konto für Claude und Codex; kein automatischer Wechsel zu einer anderen KI (entschieden am 31.12.2026).
 - Nur der Besitzer des Servers verwaltet KIs. Anmeldungen, Adressen und Schlüssel verlangen den Passkey erneut.
 - Offen: KIs je Nutzer, sobald es das Teilen gibt.
 
@@ -365,17 +372,20 @@ ihre Session sehen darf.
 
 **Stand 2026-12-29:** umgesetzt, in echten VMs und mit einem lokalen Modell (qwen3-vl:8b) ausprobiert.
 
-- Ein Klick auf ein Projekt öffnet seine Seite mit den Tabs Planer, Aufgaben und Sessions. Die Einstellungen liegen hinter
-  den drei Punkten in der Zeile des Projekts.
-- **Planer:** Jedes Projekt hat genau einen. Er ist eine Session ohne VM, liest die Dateien aus dem Git-Speicher des Hubs,
+- Ein Klick auf das Projekt öffnet seine Seite mit den Tabs VMs, Aufgaben, Skills, Werkzeuge, Gedächtnis und Einstellungen. Der
+  Planer ist nur ein Chat. Das Plus an einer VM legt einen Chat an; Aufgaben entstehen beim Planer oder im Tab Aufgaben.
+- **Planer:** Jedes Projekt hat genau einen. Er arbeitet ohne VM, liest die Dateien aus dem Git-Speicher des Hubs,
   schreibt die Aufgabenliste und prüft Ergebnisse. Code schreibt er nicht. Er sieht nur sein Projekt.
-- **Aufgaben:** Sie haben Titel und Text und folgen normalerweise aufeinander: Jede beginnt mit den Dateien der vorigen.
-  Unabhängige dürfen nebeneinander laufen. Starten kann sie nur der Nutzer, oder der Planer nach einer Rückfrage.
-  Jede läuft als eigene, sichtbare Session. Eigene Unteragenten der KIs braucht es dafür nicht.
-- Scheitert eine Aufgabe oder hält der Nutzer sie an, warten die folgenden. Läuft nichts mehr, bekommt der Planer eine
+- **Projekt, VM, Chats (2026-12-31):** Eine VM hat mehrere Chats mit denselben Dateien. Jeder beginnt für die KI von vorn, und jeder
+  lässt sich später fortsetzen. In einer VM arbeitet immer nur ein Chat, weil sich zwei die Dateien gegenseitig ändern würden;
+  Nachrichten in anderen Chats sind so lange geplant. Parallel geht es mit einer zweiten VM.
+- **Aufgaben** haben Titel, Text und eine VM. Der Planer schlägt sie vor, der Nutzer kann sie ändern. Üblich ist die zuletzt benutzte,
+  eine neue nur, wenn etwas klar getrennt ist. In derselben VM laufen sie nacheinander, in verschiedenen gleichzeitig, jede als
+  eigener Chat. Starten kann sie nur der Nutzer, oder der Planer nach einer Rückfrage. Eigene Unteragenten braucht es nicht.
+- Scheitert eine Aufgabe oder hält der Nutzer sie an, warten die folgenden derselben VM. Läuft nichts mehr, bekommt der Planer eine
   Nachricht und sieht nach, was entstanden ist. Hat der Nutzer angehalten oder nie mit ihm gesprochen, entfällt das.
 - **Standard-Chats** gehören zu keinem Projekt. Sie finden über `find_tools` die Werkzeuge von Maisbot und können so in allen
-  Projekten des Nutzers nachsehen, Sessions starten und Aufgaben anlegen. Vor jeder Änderung fragt Maisbot.
+  Projekten des Nutzers nachsehen, Chats starten und Aufgaben anlegen. Vor jeder Änderung fragt Maisbot.
 
 ## 21. Automatik
 
@@ -384,8 +394,10 @@ ihre Session sehen darf.
 - Eine Automatik besteht aus Auslöser, Auftrag und KI und gehört zu einem Projekt. Auslöser: Uhrzeit an gewählten Tagen
   (in der Zeitzone des Nutzers), alle paar Stunden, eine Aufgabe ist fertig, ein Dienst ist abgestürzt. Auslöser von außen
   (Webhooks, fremde GitHub-Issues) gibt es bewusst nicht.
-- Jeder Lauf ist eine neue Session mit den neuesten Dateien. Nach einem Absturz arbeitet die KI in der Session des Dienstes
-  und bekommt das Ende seiner Ausgabe. Ist der letzte Lauf noch beschäftigt, fällt einer aus.
+- Alle Automatiken stehen auf einer Seite in der Seitenleiste, nach Projekten geordnet; das Projekt wählt man in der Automatik, auch nachträglich.
+- Ein Lauf nach der Uhr bekommt eine neue VM mit den neuesten Dateien oder arbeitet immer in derselben VM, je nach Wahl. Dort ist
+  jeder Lauf ein neuer Chat und wartet, solange eine andere KI arbeitet. Wird diese VM gelöscht, schaltet sich die Automatik aus. Nach einer Aufgabe oder einem Absturz arbeitet die KI in
+  einem neuen Chat der betroffenen VM und bekommt das Ende seiner Ausgabe. Ist der letzte Lauf noch beschäftigt, fällt einer aus.
 - War der Hub zur Uhrzeit aus, holt er den Lauf einmal nach.
 - Der Hub sieht alle 20 Sekunden nach Diensten in laufenden VMs. Als Absturz zählt nur, was mindestens drei Sekunden lief
   und mit einem Fehler endete. Nach drei Abstürzen in einer Stunde schaltet sich die Automatik aus.
@@ -396,9 +408,12 @@ ihre Session sehen darf.
 
 - **Suche:** SQLite führt einen Index über Nachrichten und Antworten (FTS5 mit Dreiergruppen, findet also auch Wortteile).
   Schritte und Ausgaben von Werkzeugen sind nicht dabei. Auch KIs mit den Werkzeugen von Maisbot können suchen.
-- **Archiv:** Eine archivierte Session verschwindet aus Listen und aus der Übersicht für KIs, ihre VM stoppt. Die nächste
-  Nachricht holt sie zurück. Läufe einer Automatik, die keine Dateien geändert haben, wandern beim nächsten Lauf von selbst
-  dorthin.
+- **Stoppen, Archivieren, Löschen:** Stoppen schaltet die VM nur aus. Archivieren sichert den Stand der Dateien im Hub und löscht die
+  VM; Chats bleiben lesbar und durchsuchbar, und die nächste Nachricht holt alles in einer neuen VM zurück. Verloren gehen
+  installierte Programme, Kompiliertes, Datenbanken, Logins im Browser und Dateien aus `.gitignore`; das steht vor der Bestätigung
+  da. Löschen entfernt auch Chats und Dateien und warnt, wenn Änderungen nirgends übernommen sind.
+- Aufgeräumt wird nie von selbst. Nach 30 Tagen ohne Nachricht schlägt die Oberfläche das Archivieren nur vor. Ausnahme: Läufe
+  einer Automatik, die keine Dateien geändert haben, wandern beim nächsten Lauf ins Archiv.
 - **Benachrichtigungen** macht die Oberfläche selbst, solange sie offen ist. Fertige Aufgaben eines Plans melden sich nicht
   einzeln, dafür spricht der Planer. Meldungen aufs Handy bei geschlossener Seite fehlen noch.
 
@@ -407,12 +422,12 @@ ihre Session sehen darf.
 **Stand 2026-12-29:** umgesetzt und mit einem Git-Server auf diesem Mac geprüft, auch mit dem lokalen Qwen. Mit GitHub selbst
 und mit dem Passkey noch nicht ausprobiert.
 
-- **Nur der Hub pusht.** Er hat die Dateien jeder Session ohnehin als Git-Objekte. Aus dem Stand macht er einen Commit im
+- **Nur der Hub pusht.** Er hat die Dateien jeder VM ohnehin als Git-Objekte. Aus dem Stand macht er einen Commit im
   Namen des Nutzers. Commits der KI bleiben erhalten, die internen Zwischenstände von Maisbot gehen nie hinaus.
 - **Der Zugang** (ein Schlüssel je Nutzer und Server) liegt in der Datenbank des Hubs und geht nur an diesen Server, nie über
   eine Weiterleitung, nie in eine VM oder zu einer KI. Ohne HTTPS sind nur Adressen im eigenen Netz erlaubt.
 - **Vor jedem Push** zeigt Maisbot Adresse, Branch, Commits und Dateien. Gepusht wird genau dieser Commit. Für KIs gibt es
-  `maisbot publish`; die Frage kommt jedes Mal, auch nach „Für diese Session erlauben".
+  `maisbot publish`; die Frage kommt jedes Mal, auch nach „Hier immer erlauben".
 - **Nichts wird überschrieben:** kein `--force`. Liegen auf dem Branch fremde Commits oder fehlt die gemeinsame Historie,
   bricht Maisbot ab. Den Hauptbranch nimmt es nur, wenn ihn jemand ausdrücklich nennt oder das Repo noch leer ist.
 - **Pull Requests** gehen mit GitHub, Gitea und Forgejo. Bei anderen Servern zeigt Maisbot den Link, den der Server nennt.
@@ -430,7 +445,7 @@ und mit dem Passkey noch nicht ausprobiert.
 - Skripte eines Skills laufen nur in der VM, nie auf dem Server.
 - Auch der Planer kennt sie und kann sie in Aufgaben nennen. Die Seite des Projekts zeigt sie im Reiter „Skills".
 
-## 25. Bildschirm und große VMs
+## 25. Bildschirm und Größe der VMs
 
 **Stand 2026-12-29:** umgesetzt. Maisbot selbst ließ sich in einer großen VM bauen, starten und bedienen.
 
@@ -443,8 +458,12 @@ und mit dem Passkey noch nicht ausprobiert.
 - Denkt ein lokales Modell sehr lange, ohne zu antworten oder etwas zu tun (je nach Kontext 6.000 bis 16.000 Token), bricht der
   eigene Agent ab und fordert eine Entscheidung. Nach zwei Versuchen endet die Aufgabe mit einer klaren Meldung.
 - Die Pakete stecken in der neuen Grund-VM (etwa 250 MB mehr). VMs, die es schon gab, haben `screen` nicht und sagen das auch.
-- **Große VMs** stellt man im Projekt ein: bis zu 6 Prozessoren, 8 GB Arbeitsspeicher, 30 GB Platz. Eine vorhandene VM wechselt
-  mit der nächsten Aufgabe, wenn nichts in ihr läuft, und behält ihre Dateien. Der Platz wird dabei nie wieder kleiner.
+- **Größe (2026-12-31):** Prozessoren, Arbeitsspeicher und Platz stellt man mit Reglern ein, im Projekt als Vorgabe und in jeder VM
+  einzeln. „Automatisch“ überlässt es dem Gerät: die Hälfte der Prozessoren (höchstens 4), ein Achtel des Speichers (höchstens
+  8 GB) und 20 GB Platz. Mehr als das Gerät hat, bekommt keine VM. Ändern darf es nur, wem das Projekt gehört.
+- Eine vorhandene VM wechselt Größe und Netz mit der nächsten Aufgabe oder dem nächsten Start, wenn nichts in ihr läuft, und behält
+  ihre Dateien. Der Platz wird dabei nie wieder kleiner. microsandbox kann das Netz einer VM nicht ändern; deshalb übernimmt eine
+  neue VM die ganze Platte der alten aus einem Schnappschuss (etwa 1,5 Sekunden). Was eine VM hat, steht in ihren Labels.
 - Der Nutzer sieht den Bildschirm live und bedient ihn mit, siehe Abschnitt 27. Noch nicht dabei: Systempakete kann eine KI nicht nachinstallieren,
   weil sie in der VM kein Administrator ist.
 
@@ -466,13 +485,15 @@ Mit einem echten Abo von Claude oder Codex ist es noch nicht ausprobiert.
 
 **Stand 2026-12-30:** umgesetzt.
 
-- Fest sind nur Chat, Änderungen und Dateien. Browser, Bildschirm und Dienste erscheinen, sobald dort etwas läuft. Alles andere
+- Fest sind nur Chat und Dateien. Browser, Bildschirm und Dienste erscheinen, sobald dort etwas läuft. Alles andere
   holt das Plus hinter den Tabs, auch Konsole und Leistung.
 - Das × nimmt nur den Tab weg, das Programm läuft weiter. Startet es neu, kommt der Tab wieder. Die Auswahl gilt, bis die
   Oberfläche neu geladen wird.
 - **Bildschirm live:** `screen pipe` in der VM liest den Speicher von Xvfb und schickt nur bei Änderungen ein Bild, höchstens so
   schnell, wie das Gerät des Nutzers mitkommt. Maus, Tastatur und Kürzel wie Strg+S gehen zurück. Der Nutzer kann dort auch selbst
-  ein Programm starten und beenden.
+  ein Programm starten und beenden. Das Feld für den Befehl erscheint nur, solange keines läuft.
+- **Mehrere Zuschauer:** Bildschirm und Browser können mehrere Geräte zugleich sehen und bedienen. Die Seite im Browser hat die
+  Größe des Fensters, das sie zuletzt geöffnet oder geändert hat; die anderen zeigen sie eingepasst.
 - **Mehrere Browser:** bis zu drei je VM, jeder mit eigenen Logins, zum Beispiel für zwei Nutzer eines Chats. Die KI erreicht sie
   mit `browser 2 …`.
 - Was in der VM zu sehen ist, fragt die Oberfläche nur, während die KI arbeitet oder der Nutzer selbst in der VM ist.
@@ -483,9 +504,10 @@ Mit einem echten Abo von Claude oder Codex ist es noch nicht ausprobiert.
 
 - **Zurück:** Unter jeder eigenen Nachricht führt ein Knopf hierher zurück, mit den Dateien oder nur im Chat. Die alte Nachricht
   steht dann zum Ändern im Feld. Gelöscht wird nichts: Einträge bekommen die Marke `gone`, der Stand der Dateien davor bleibt als
-  Nummer unter Änderungen. Auch Branch und HEAD gehen zurück. Ignorierte Dateien und laufende Programme bleiben, wie sie sind.
+  Nummer in der Zeitleiste unter Dateien. Auch Branch und HEAD gehen zurück. Ignorierte Dateien und laufende Programme bleiben, wie sie sind.
 - Die KIs beginnen danach einen neuen eigenen Chat und bekommen den gekürzten Verlauf vom Hub, alle auf demselben Weg.
-- **Abzweigen:** eine neue Session mit dem Chat und den Dateien von dort. Verbrauch zählt dabei nicht doppelt.
+- **Zurück mit Dateien** gilt für die ganze VM, nimmt also auch zurück, was ihre anderen Chats seither geändert haben.
+- **Abzweigen:** eine neue VM mit dem Chat und den Dateien von dort. Verbrauch zählt dabei nicht doppelt.
 - **Rückfragen, Plan, Schritte:** drei Werkzeuge für alle KIs: `ask_user`, `propose_plan` und `steps`. Eine Frage beendet die
   Antwort, und die nächste Nachricht beantwortet sie. So wartet nichts, belegt nichts und übersteht jeden Neustart. Der eigene
   Agent hält nach einer Frage von selbst an, weil kleine Modelle sonst weitermachen.
@@ -509,7 +531,7 @@ Mit einem echten Abo von Claude oder Codex ist es noch nicht ausprobiert.
 - Notizen über den Benutzer kommen nicht in Projekte mit anderen Mitgliedern, denn die könnten sie sonst lesen.
 - Zurückspringen im Chat ändert das Gedächtnis nicht.
 - Zu sehen auf der Seite des Projekts und in den Einstellungen. Ausschalten lässt es sich wie ein Werkzeug: überall, für ein
-  Projekt oder für eine Session.
+  Projekt oder für eine VM.
 
 ## 30. Anhänge
 

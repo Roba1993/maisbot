@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, bail};
 use maisbot_protocol::{
     Access, AccessKind, CLAUDE, CODEX, Connector, Document, Effort, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, Network,
-    NewProject, PasskeyInfo, Picture, ProjectInfo, Record, Role, SessionInfo, Usage, UsageRow,
+    NewProject, PasskeyInfo, Picture, ProjectInfo, Record, Role, SessionInfo, Size, Usage, UsageRow, title_of,
 };
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 use tokio::sync::watch;
@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use crate::{
     ais::StoredAi,
     auth::{BROWSER_LIFE, Caller},
+    chats,
     connectors::Stored,
     services::Known,
 };
@@ -378,7 +379,26 @@ ALTER TABLE turns ADD COLUMN plan INTEGER NOT NULL DEFAULT 0;";
 /// Turns in which an AI only sums up its chat.
 const SUMMARIES: &str = "ALTER TABLE turns ADD COLUMN summarize INTEGER NOT NULL DEFAULT 0;";
 
-const UPDATES: [&str; 24] = [
+/// VMs that the user has stopped.
+const STOPPED: &str = "ALTER TABLE sessions ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;";
+
+/// Automations can work in a VM that is already there. Without it they wait for the user, who may want another one.
+const AUTOMATION_VMS: &str = "
+ALTER TABLE automations ADD COLUMN vm TEXT;
+ALTER TABLE automations ADD COLUMN chat INTEGER;
+CREATE TRIGGER automations_vm AFTER DELETE ON sessions BEGIN
+    UPDATE automations SET vm = NULL, enabled = 0, next = NULL WHERE vm = old.id;
+END;";
+
+/// Every VM can have its own size and network. Large ones were 6 processors, 8 GB of memory and 30 GB of disk.
+const SIZES: &str = r#"
+ALTER TABLE projects ADD COLUMN size TEXT NOT NULL DEFAULT '{}';
+UPDATE projects SET size = '{"cpus":6,"memory":8,"disk":30}' WHERE large;
+ALTER TABLE projects DROP COLUMN large;
+ALTER TABLE sessions ADD COLUMN size TEXT;
+ALTER TABLE sessions ADD COLUMN network TEXT;"#;
+
+const UPDATES: [&str; 28] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -403,6 +423,10 @@ const UPDATES: [&str; 24] = [
     crate::memory::TABLE,
     crate::documents::TABLE,
     SUMMARIES,
+    STOPPED,
+    chats::TABLE,
+    AUTOMATION_VMS,
+    SIZES,
 ];
 
 pub struct Db {
@@ -417,6 +441,7 @@ pub struct Db {
 pub struct TurnRow {
     pub id: i64,
     pub session: String,
+    pub chat: i64,
     /// Id of the AI.
     pub ai: String,
     pub model: Option<String>,
@@ -443,12 +468,13 @@ fn internet(open: bool, hosts: Option<String>) -> Internet {
 
 /// Ends all turns that match and returns them.
 fn end_turns(tx: &rusqlite::Connection, filter: &str, values: &[&dyn rusqlite::ToSql]) -> Result<Vec<TurnRow>> {
-    let sql = format!("UPDATE turns SET state = 'ended' WHERE {filter} RETURNING id, session, agent, model, prompt");
+    let sql = format!("UPDATE turns SET state = 'ended' WHERE {filter} RETURNING id, session, agent, model, prompt, chat");
     let mut statement = tx.prepare(&sql)?;
-    let rows = statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
+    let rows =
+        statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))?;
     rows.map(|row| {
-        let (id, session, ai, model, prompt) = row?;
-        Ok(TurnRow { id, session, ai, model, prompt, wish: Wish::default() })
+        let (id, session, ai, model, prompt, chat) = row?;
+        Ok(TurnRow { id, session, chat, ai, model, prompt, wish: Wish::default() })
     })
     .collect()
 }
@@ -516,15 +542,28 @@ fn change_project(tx: &Transaction, project: &str, name: &str, network: &Network
     Ok(())
 }
 
+/// Goes into the chat of the turn. What has no turn is about the session, so it stands where somebody wrote last.
 pub fn append(tx: &Transaction, session: &str, turn: Option<i64>, entry: &Entry) -> Result<i64> {
+    let sql = "SELECT chat FROM turns WHERE id = ?1";
+    let chat = match turn {
+        Some(turn) => tx.prepare_cached(sql)?.query_row([turn], |row| row.get(0))?,
+        None => chats::last(tx, session)?,
+    };
+    append_to(tx, session, chat, turn, entry)
+}
+
+pub fn append_to(tx: &Transaction, session: &str, chat: i64, turn: Option<i64>, entry: &Entry) -> Result<i64> {
     let entry = serde_json::to_string(entry)?;
-    tx.prepare_cached("INSERT INTO events (session, turn, at, entry) VALUES (?1, ?2, ?3, ?4)")?.execute(params![
-        session,
-        turn,
-        now(),
-        entry
-    ])?;
+    let sql = "INSERT INTO events (session, chat, turn, at, entry) VALUES (?1, ?2, ?3, ?4, ?5)";
+    tx.prepare_cached(sql)?.execute(params![session, chat, turn, now(), entry])?;
     Ok(tx.last_insert_rowid())
+}
+
+/// The other VM gets the same network and size.
+pub fn copy_vm(tx: &Transaction, from: &str, to: &str) -> Result<()> {
+    let sql = "UPDATE sessions SET (network, size) = (SELECT network, size FROM sessions WHERE id = ?1) WHERE id = ?2";
+    tx.execute(sql, [from, to])?;
+    Ok(())
 }
 
 pub fn new_id() -> String {
@@ -609,11 +648,12 @@ impl Db {
     }
 
     /// Stores the message and queues its turn. Returns the turn and the number of the message.
-    /// `ai` is the id and the name.
+    /// `ai` is the id and the name. Without a chat, it is the one that somebody wrote in last.
     #[allow(clippy::too_many_arguments)] // One message with all that belongs to it.
     pub fn queue_turn(
         &self,
         session: &str,
+        chat: Option<i64>,
         ai: (&str, &str),
         model: Option<&str>,
         prompt: &str,
@@ -624,6 +664,8 @@ impl Db {
     ) -> Result<(i64, i64)> {
         self.write(|tx| {
             tx.execute("UPDATE sessions SET archived = 0 WHERE id = ?1 AND archived", [session])?;
+            let chat = chat.map_or_else(|| chats::last(tx, session), Ok)?;
+            tx.execute("UPDATE chats SET title = ?2 WHERE id = ?1 AND title = ''", params![chat, title_of(prompt)])?;
             let effort = wish.effort.map(serde_json::to_value).transpose()?;
             let mut ids = Vec::new();
             for picture in pictures {
@@ -633,10 +675,11 @@ impl Db {
                 ids.push(id);
             }
             tx.execute(
-                "INSERT INTO turns (session, agent, model, prompt, state, effort, plan, summarize)
-                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7)",
+                "INSERT INTO turns (session, chat, agent, model, prompt, state, effort, plan, summarize)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8)",
                 params![
                     session,
+                    chat,
                     ai.0,
                     model,
                     prompt,
@@ -677,7 +720,7 @@ impl Db {
         self.write(|tx| {
             let row = tx
                 .query_row(
-                    "SELECT id, agent, model, prompt, state, effort, plan, summarize FROM turns WHERE session = ?1 AND state != 'ended'
+                    "SELECT id, agent, model, prompt, state, effort, plan, summarize, chat FROM turns WHERE session = ?1 AND state != 'ended'
                      ORDER BY state = 'running' DESC, id LIMIT 1",
                     [session],
                     |row| {
@@ -685,16 +728,16 @@ impl Db {
                         let effort: Option<String> = row.get(5)?;
                         let effort = effort.and_then(|effort| serde_json::from_value(effort.into()).ok());
                         let wish = Wish { effort, plan: row.get(6)?, summarize: row.get(7)? };
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, state, wish))
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, state, wish, row.get(8)?))
                     },
                 )
                 .optional()?;
-            let Some((id, ai, model, prompt, state, wish)) = row else { return Ok(None) };
+            let Some((id, ai, model, prompt, state, wish, chat)) = row else { return Ok(None) };
             if state == "running" {
                 return Ok(None);
             }
             tx.execute("UPDATE turns SET state = 'running' WHERE id = ?1", [id])?;
-            Ok(Some(TurnRow { id, session: session.into(), ai, model, prompt, wish }))
+            Ok(Some(TurnRow { id, session: session.into(), chat, ai, model, prompt, wish }))
         })
     }
 
@@ -708,10 +751,11 @@ impl Db {
         })
     }
 
-    /// Ends all turns of the session that have not started.
-    pub fn stop_waiting(&self, session: &str) -> Result<Vec<TurnRow>> {
+    /// Ends all turns of the chat, or of the whole session, that have not started.
+    pub fn stop_waiting(&self, session: &str, chat: Option<i64>) -> Result<Vec<TurnRow>> {
         self.write(|tx| {
-            let turns = end_turns(tx, "session = ?1 AND state = 'queued'", &[&session])?;
+            let filter = "session = ?1 AND state = 'queued' AND (?2 IS NULL OR chat = ?2)";
+            let turns = end_turns(tx, filter, &[&session, &chat])?;
             for turn in &turns {
                 append(tx, session, Some(turn.id), &Entry::Stopped)?;
             }
@@ -732,12 +776,14 @@ impl Db {
         })
     }
 
-    pub fn events(&self, session: &str, after: i64, limit: u32) -> Result<Vec<Record>> {
+    /// Of one chat, or of the whole session.
+    pub fn events(&self, session: &str, chat: Option<i64>, after: i64, limit: u32) -> Result<Vec<Record>> {
         self.read(|connection| {
-            let mut statement = connection.prepare_cached(
-                "SELECT seq, turn, at, entry FROM events WHERE session = ?1 AND seq > ?2 AND NOT gone ORDER BY seq LIMIT ?3",
-            )?;
-            let rows = statement.query_map(params![session, after, limit], |row| {
+            let one = if chat.is_some() { "chat = ?4" } else { "?4 IS NULL" };
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT seq, turn, at, entry FROM events WHERE session = ?1 AND seq > ?2 AND NOT gone AND {one} ORDER BY seq LIMIT ?3",
+            ))?;
+            let rows = statement.query_map(params![session, after, limit, chat], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, String>(3)?))
             })?;
             rows.map(|row| {
@@ -988,7 +1034,7 @@ impl Db {
     pub fn projects(&self, user: &str) -> Result<Vec<ProjectInfo>> {
         self.read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine, p.chats, nullif(p.git, ''), p.large
+                "SELECT p.id, p.name, m.role, f.device, f.path, p.internet, p.hosts, p.local, p.machine, p.chats, nullif(p.git, ''), p.size
                  FROM projects p JOIN members m ON m.project = p.id LEFT JOIN folders f ON f.project = p.id
                  WHERE m.user = ?1 ORDER BY p.created, p.id",
             )?;
@@ -1007,7 +1053,7 @@ impl Db {
                     machine: row.get(8)?,
                     chats: row.get(9)?,
                     git: row.get(10)?,
-                    large: row.get(11)?,
+                    size: serde_json::from_str(&row.get::<_, String>(11)?)?,
                     tools: Default::default(),
                 });
             }
@@ -1116,10 +1162,10 @@ impl Db {
         })
     }
 
-    pub fn change_project(&self, project: &str, name: &str, network: &Network, machine: bool, large: bool) -> Result<()> {
+    pub fn change_project(&self, project: &str, name: &str, network: &Network, machine: bool, size: Size) -> Result<()> {
         self.write(|tx| {
             change_project(tx, project, name, network, machine)?;
-            tx.execute("UPDATE projects SET large = ?2 WHERE id = ?1", params![project, large])?;
+            tx.execute("UPDATE projects SET size = ?2 WHERE id = ?1", params![project, serde_json::to_string(&size)?])?;
             Ok(())
         })
     }
@@ -1146,7 +1192,7 @@ impl Db {
                 [session],
             )?;
             crate::documents::delete(tx, session)?;
-            for table in ["applies", "live", "states", "events", "turns", "threads", "pictures"] {
+            for table in ["applies", "live", "states", "events", "turns", "pictures"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE session = ?1"), [session])?;
             }
             tx.execute("DELETE FROM sessions WHERE id = ?1", [session])?;
@@ -1369,20 +1415,21 @@ impl Db {
         })
     }
 
-    /// The last text that an agent wrote in the session.
-    pub fn last_text(&self, session: &str) -> Result<Option<String>> {
+    /// The last text that an agent wrote in the chat.
+    pub fn last_text(&self, chat: i64) -> Result<Option<String>> {
         self.read(|connection| {
-            let sql = "SELECT entry ->> 'text' FROM events WHERE session = ?1 AND NOT gone
+            let sql = "SELECT entry ->> 'text' FROM events WHERE chat = ?1 AND NOT gone
                  AND entry ->> 'type' = 'text' ORDER BY seq DESC LIMIT 1";
-            Ok(connection.query_row(sql, [session], |row| row.get(0)).optional()?)
+            Ok(connection.query_row(sql, [chat], |row| row.get(0)).optional()?)
         })
     }
 
-    /// The steps that an AI named last.
-    pub fn steps(&self, session: &str) -> Result<Option<Vec<String>>> {
+    /// The steps that an AI named last in the chat of the turn.
+    pub fn steps(&self, turn: i64) -> Result<Option<Vec<String>>> {
         self.read(|connection| {
-            let sql = "SELECT entry FROM events WHERE session = ?1 AND NOT gone AND entry ->> 'type' = 'steps' ORDER BY seq DESC LIMIT 1";
-            let entry: Option<String> = connection.query_row(sql, [session], |row| row.get(0)).optional()?;
+            let sql = "SELECT entry FROM events WHERE chat = (SELECT chat FROM turns WHERE id = ?1) AND NOT gone
+                 AND entry ->> 'type' = 'steps' ORDER BY seq DESC LIMIT 1";
+            let entry: Option<String> = connection.query_row(sql, [turn], |row| row.get(0)).optional()?;
             Ok(match entry.map(|entry| serde_json::from_str(&entry)).transpose()? {
                 Some(Entry::Steps { steps, .. }) => Some(steps),
                 _ => None,
@@ -1391,19 +1438,11 @@ impl Db {
     }
 
     /// Whether an AI has asked something and nobody has written since.
-    pub fn has_question(&self, session: &str) -> Result<bool> {
+    pub fn has_question(&self, chat: i64) -> Result<bool> {
         self.read(|connection| {
-            let sql = "SELECT coalesce((SELECT entry ->> 'type' FROM events WHERE session = ?1 AND NOT gone
+            let sql = "SELECT coalesce((SELECT entry ->> 'type' FROM events WHERE chat = ?1 AND NOT gone
                  AND entry ->> 'type' IN ('user', 'question') AND entry ->> 'by' IS NOT 'summary' ORDER BY seq DESC LIMIT 1) = 'question', 0)";
-            Ok(connection.query_row(sql, [session], |row| row.get(0))?)
-        })
-    }
-
-    /// Number of the state that the session had before its first turn. Nothing if it started without files.
-    pub fn first_snapshot(&self, session: &str) -> Result<Option<i64>> {
-        self.read(|connection| {
-            let sql = "SELECT number FROM states WHERE session = ?1 AND number = 1 AND turn IS NULL";
-            Ok(connection.query_row(sql, [session], |row| row.get(0)).optional()?)
+            Ok(connection.query_row(sql, [chat], |row| row.get(0))?)
         })
     }
 
@@ -1459,17 +1498,36 @@ impl Db {
     /// What VMs of the session reach.
     pub fn network(&self, session: &str) -> Result<Network> {
         self.read(|connection| {
-            let sql = "SELECT p.internet, p.hosts, p.local FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
-            let read = |row: &rusqlite::Row| Ok(Network { internet: internet(row.get(0)?, row.get(1)?), local: row.get(2)? });
-            Ok(connection.query_row(sql, [session], read)?)
+            let sql = "SELECT p.internet, p.hosts, p.local, s.network
+                FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
+            let read = |row: &rusqlite::Row| {
+                let network = Network { internet: internet(row.get(0)?, row.get(1)?), local: row.get(2)? };
+                Ok((network, row.get::<_, Option<String>>(3)?))
+            };
+            let (network, own) = connection.query_row(sql, [session], read)?;
+            Ok(own.map(|own| serde_json::from_str(&own)).transpose()?.unwrap_or(network))
         })
     }
 
-    /// Whether the session's VM is a large one.
-    pub fn is_large(&self, session: &str) -> Result<bool> {
+    /// The size of the session's VM.
+    pub fn size(&self, session: &str) -> Result<Size> {
         self.read(|connection| {
-            let sql = "SELECT p.large FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
-            Ok(connection.query_row(sql, [session], |row| row.get(0))?)
+            let sql = "SELECT coalesce(s.size, p.size) FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
+            Ok(serde_json::from_str(&connection.query_row(sql, [session], |row| row.get::<_, String>(0))?)?)
+        })
+    }
+
+    pub fn copy_vm(&self, from: &str, to: &str) -> Result<()> {
+        self.write(|tx| copy_vm(tx, from, to))
+    }
+
+    /// Without its own, the VM follows the project.
+    pub fn change_vm(&self, session: &str, network: Option<&Network>, size: Option<Size>) -> Result<()> {
+        let network = network.map(serde_json::to_string).transpose()?;
+        let size = size.map(|size| serde_json::to_string(&size)).transpose()?;
+        self.write(|tx| {
+            tx.execute("UPDATE sessions SET network = ?2, size = ?3 WHERE id = ?1", params![session, network, size])?;
+            Ok(())
         })
     }
 
@@ -1504,12 +1562,18 @@ impl Db {
                     coalesce((SELECT entry ->> 'type' FROM events WHERE session = s.id AND NOT gone
                         AND entry ->> 'type' IN ('user', 'question') ORDER BY seq DESC LIMIT 1) = 'question', 0),
                     coalesce((SELECT at FROM events WHERE session = s.id AND entry ->> 'type' = 'user'
-                        ORDER BY seq DESC LIMIT 1), s.created)
+                        ORDER BY seq DESC LIMIT 1), s.created),
+                    EXISTS (SELECT 1 FROM states WHERE session = s.id AND (turn IS NOT NULL OR number > 1) AND at > max(
+                        coalesce((SELECT max(at) FROM pushes WHERE session = s.id), 0),
+                        coalesce((SELECT max(at) FROM applies WHERE session = s.id AND NOT undone), 0))), s.network, s.size
                  FROM sessions s JOIN members m ON m.project = s.project
                  WHERE m.user = ?1 ORDER BY s.created, s.id",
             )?;
-            let rows = statement.query_map([user], |row| {
-                Ok(SessionInfo {
+            let mut rows = statement.query([user])?;
+            let mut all = Vec::new();
+            while let Some(row) = rows.next()? {
+                let (network, size): (Option<String>, Option<String>) = (row.get(16)?, row.get(17)?);
+                all.push(SessionInfo {
                     id: row.get(0)?,
                     project: row.get(1)?,
                     title: row.get(2)?,
@@ -1524,30 +1588,34 @@ impl Db {
                     planner: row.get(11)?,
                     archived: row.get(12)?,
                     asks: row.get(13)?,
+                    runs: false,
                     at: row.get(14)?,
+                    unpublished: row.get(15)?,
                     tools: Default::default(),
-                })
-            })?;
-            Ok(rows.collect::<Result<_, _>>()?)
+                    network: network.map(|network| serde_json::from_str(&network)).transpose()?,
+                    size: size.map(|size| serde_json::from_str(&size)).transpose()?,
+                });
+            }
+            Ok(all)
         })
     }
 
-    pub fn thread(&self, session: &str, ai: &str) -> Result<Option<String>> {
+    pub fn thread(&self, chat: i64, ai: &str) -> Result<Option<String>> {
         self.read(|connection| {
-            let mut statement = connection.prepare_cached("SELECT thread FROM threads WHERE session = ?1 AND agent = ?2")?;
-            Ok(statement.query_row([session, ai], |row| row.get(0)).optional()?)
+            let mut statement = connection.prepare_cached("SELECT thread FROM threads WHERE chat = ?1 AND agent = ?2")?;
+            Ok(statement.query_row(params![chat, ai], |row| row.get(0)).optional()?)
         })
     }
 
-    pub fn set_thread(&self, session: &str, ai: &str, thread: Option<&str>) -> Result<()> {
+    pub fn set_thread(&self, chat: i64, ai: &str, thread: Option<&str>) -> Result<()> {
         self.write(|tx| {
             match thread {
                 Some(thread) => tx.execute(
-                    "INSERT INTO threads (session, agent, thread) VALUES (?1, ?2, ?3)
+                    "INSERT INTO threads (chat, agent, thread) VALUES (?1, ?2, ?3)
                      ON CONFLICT DO UPDATE SET thread = excluded.thread",
-                    [session, ai, thread],
+                    params![chat, ai, thread],
                 )?,
-                None => tx.execute("DELETE FROM threads WHERE session = ?1 AND agent = ?2", [session, ai])?,
+                None => tx.execute("DELETE FROM threads WHERE chat = ?1 AND agent = ?2", params![chat, ai])?,
             };
             Ok(())
         })
@@ -1556,21 +1624,21 @@ impl Db {
     /// Remembers that the agent's own chat contains everything up to this turn.
     pub fn set_seen(&self, turn: &TurnRow) -> Result<()> {
         self.write(|tx| {
-            let values = params![turn.session, turn.ai, turn.id];
-            tx.execute("UPDATE threads SET seen = ?3 WHERE session = ?1 AND agent = ?2", values)?;
+            let values = params![turn.chat, turn.ai, turn.id];
+            tx.execute("UPDATE threads SET seen = ?3 WHERE chat = ?1 AND agent = ?2", values)?;
             Ok(())
         })
     }
 
-    /// What happened in the session before this turn that the agent's own chat does not contain.
+    /// What happened in the chat before this turn that the agent's own chat does not contain.
     pub fn missed(&self, turn: &TurnRow) -> Result<Vec<Entry>> {
         self.read(|connection| {
             let mut statement = connection.prepare_cached(
-                "SELECT entry FROM events WHERE session = ?1 AND turn < ?3 AND NOT gone
-                     AND turn > coalesce((SELECT seen FROM threads WHERE session = ?1 AND agent = ?2), 0)
+                "SELECT entry FROM events WHERE chat = ?1 AND turn < ?3 AND NOT gone
+                     AND turn > coalesce((SELECT seen FROM threads WHERE chat = ?1 AND agent = ?2), 0)
                  ORDER BY turn, seq",
             )?;
-            let rows = statement.query_map(params![turn.session, turn.ai, turn.id], |row| row.get::<_, String>(0))?;
+            let rows = statement.query_map(params![turn.chat, turn.ai, turn.id], |row| row.get::<_, String>(0))?;
             rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
         })
     }
@@ -1662,8 +1730,8 @@ impl Db {
     /// Sessions on this device whose services should run, the newest first.
     pub fn with_services(&self, device: &str) -> Result<Vec<String>> {
         self.read(|connection| {
-            let sql = "SELECT id FROM sessions WHERE device = ?1 AND NOT archived AND id IN (SELECT session FROM services WHERE wanted) \
-                       ORDER BY created DESC";
+            let sql = "SELECT id FROM sessions WHERE device = ?1 AND NOT archived AND NOT stopped \
+                       AND id IN (SELECT session FROM services WHERE wanted) ORDER BY created DESC";
             let mut statement = connection.prepare_cached(sql)?;
             Ok(statement.query_map([device], |row| row.get(0))?.collect::<Result<_, _>>()?)
         })
@@ -1708,12 +1776,12 @@ impl Db {
         })
     }
 
-    /// Gives the session to another device. The VM on the old one is to be removed.
-    pub fn move_session(&self, session: &str, device: &str) -> Result<()> {
+    /// Gives the session to another device, or to none for now. The VM on the old one is to be removed.
+    pub fn move_session(&self, session: &str, device: Option<&str>) -> Result<()> {
         self.write(|tx| {
             let sql = "INSERT OR IGNORE INTO removals SELECT id, device FROM sessions WHERE id = ?1 AND device IS NOT NULL";
             tx.execute(sql, [session])?;
-            tx.execute("UPDATE sessions SET device = ?2 WHERE id = ?1", [session, device])?;
+            tx.execute("UPDATE sessions SET device = ?2 WHERE id = ?1", params![session, device])?;
             Ok(())
         })
     }
@@ -1726,7 +1794,8 @@ impl Db {
             for device in devices {
                 let allowed: bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM devices d JOIN members m ON m.user = d.owner JOIN sessions s ON s.project = m.project
-                     WHERE d.id = ?1 AND s.id = ?2 AND m.role != 'viewer')",
+                     WHERE d.id = ?1 AND s.id = ?2 AND m.role != 'viewer'
+                     AND NOT EXISTS (SELECT 1 FROM removals WHERE session = s.id AND device = d.id))",
                     [device.as_str(), session],
                     |row| row.get(0),
                 )?;
@@ -1784,18 +1853,32 @@ mod tests {
             (Internet::All, false),
         ] {
             let network = Network { internet, local };
-            db.change_project(&project, "a", &network, local, local).unwrap();
-            assert_eq!((known().large, db.is_large(&session).unwrap()), (local, local));
+            let size = Size { cpus: local.then_some(3), ..Default::default() };
+            db.change_project(&project, "a", &network, local, size).unwrap();
+            assert_eq!((known().size, db.size(&session).unwrap()), (size, size));
             assert_eq!((known().network, known().machine), (network.clone(), local));
             assert_eq!((db.network(&session).unwrap(), db.has_machine(&session).unwrap()), (network, local));
         }
+        // What the VM has of its own counts more, and only for itself.
+        let other = db.create_session(&project, "o", None, None).unwrap();
+        let (network, size) = (Network { internet: Internet::None, local: true }, Size { disk: Some(50), ..Default::default() });
+        db.change_vm(&session, Some(&network), Some(size)).unwrap();
+        assert_eq!((db.network(&session).unwrap(), db.size(&session).unwrap()), (network.clone(), size));
+        assert_eq!((db.network(&other).unwrap(), db.size(&other).unwrap()), Default::default());
+        let info = db.sessions(&user).unwrap().into_iter().find(|info| info.id == session).unwrap();
+        assert_eq!((info.network, info.size), (Some(network), Some(size)));
+        db.copy_vm(&session, &other).unwrap();
+        assert_eq!((db.network(&other).unwrap(), db.size(&other).unwrap()), (db.network(&session).unwrap(), size));
+        db.change_vm(&session, None, None).unwrap();
+        assert_eq!((db.network(&session).unwrap(), db.size(&session).unwrap()), Default::default());
     }
 
     #[test]
     fn turns_run_one_after_the_other() {
         let (db, ..) = fill(Db::memory(), &["a"]);
-        let (first, _) = db.queue_turn("a", ("claude", "Claude"), None, "one", &[], &[], None, Wish::default()).unwrap();
-        let (second, _) = db.queue_turn("a", ("codex", "Codex"), Some("m"), "two", &[], &[], None, Wish::default()).unwrap();
+        let (first, _) = db.queue_turn("a", None, ("claude", "Claude"), None, "one", &[], &[], None, Wish::default()).unwrap();
+        let (second, _) =
+            db.queue_turn("a", None, ("codex", "Codex"), Some("m"), "two", &[], &[], None, Wish::default()).unwrap();
         assert_eq!(db.start_next("a").unwrap().unwrap().id, first);
         assert!(db.start_next("a").unwrap().is_none());
         db.end_turn("a", first, &Entry::Done { usage: Usage::default(), context: None }).unwrap();
@@ -1808,14 +1891,14 @@ mod tests {
         let (db, ..) = fill(Db::memory(), &["a", "b"]);
         // Runs a turn and returns the messages and answers that its AI missed.
         let run = |ai: &str, prompt: &str, answers: bool| {
-            db.queue_turn("a", (ai, ai), None, prompt, &[], &[], None, Wish::default()).unwrap();
+            db.queue_turn("a", None, (ai, ai), None, prompt, &[], &[], None, Wish::default()).unwrap();
             let turn = db.start_next("a").unwrap().unwrap();
             let missed = db.missed(&turn).unwrap().into_iter().filter_map(|entry| match entry {
                 Entry::User { text, .. } | Entry::Text { text } => Some(text),
                 _ => None,
             });
             let missed = missed.collect::<Vec<_>>().join(" ");
-            db.set_thread("a", ai, Some(ai)).unwrap();
+            db.set_thread(turn.chat, ai, Some(ai)).unwrap();
             if answers {
                 db.append("a", Some(turn.id), &Entry::Text { text: prompt.to_uppercase() }).unwrap();
                 db.set_seen(&turn).unwrap();
@@ -1831,7 +1914,7 @@ mod tests {
         assert_eq!(run("codex", "five", true), "");
         assert_eq!(run("claude", "six", true), "three four FOUR five FIVE");
         // Its own chat is lost.
-        db.set_thread("a", "claude", None).unwrap();
+        db.set_thread(db.last_chat("a").unwrap(), "claude", None).unwrap();
         assert!(run("claude", "seven", true).starts_with("one ONE two"));
     }
 
@@ -1842,16 +1925,16 @@ mod tests {
         let answer = Entry::Text { text: "done with ünicode".into() };
         let (turn, seq) = {
             let (db, ..) = fill(Db::open(&folder).unwrap(), &["a"]);
-            let ids = db.queue_turn("a", ("claude", "Claude"), None, "one", &[], &[], None, Wish::default()).unwrap();
+            let ids = db.queue_turn("a", None, ("claude", "Claude"), None, "one", &[], &[], None, Wish::default()).unwrap();
             db.start_next("a").unwrap();
             db.append("a", Some(ids.0), &answer).unwrap();
-            db.queue_turn("a", ("claude", "Claude"), None, "two", &[], &[], None, Wish::default()).unwrap();
+            db.queue_turn("a", None, ("claude", "Claude"), None, "two", &[], &[], None, Wish::default()).unwrap();
             ids
         };
         let db = Db::open(&folder).unwrap();
         let (cut, waiting) = db.recover().unwrap();
         assert_eq!((cut.len(), waiting), (1, vec!["a".to_owned()]));
-        let entries: Vec<_> = db.events("a", seq, 10).unwrap().into_iter().map(|r| r.entry).collect();
+        let entries: Vec<_> = db.events("a", None, seq, 10).unwrap().into_iter().map(|r| r.entry).collect();
         assert_eq!(
             entries,
             [
@@ -1863,17 +1946,17 @@ mod tests {
         assert_eq!(db.start_next("a").unwrap().unwrap().prompt, "two");
         // A late end of the old turn changes nothing.
         db.end_turn("a", turn, &Entry::Stopped).unwrap();
-        assert_eq!(db.events("a", 0, 10).unwrap().len(), 4);
+        assert_eq!(db.events("a", None, 0, 10).unwrap().len(), 4);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
     fn stopping_ends_waiting_turns_only() {
         let (db, user, _) = fill(Db::memory(), &["a"]);
-        db.queue_turn("a", ("claude", "Claude"), None, "one", &[], &[], None, Wish::default()).unwrap();
+        db.queue_turn("a", None, ("claude", "Claude"), None, "one", &[], &[], None, Wish::default()).unwrap();
         db.start_next("a").unwrap();
-        db.queue_turn("a", ("claude", "Claude"), None, "two", &[], &[], None, Wish::default()).unwrap();
-        assert_eq!(db.stop_waiting("a").unwrap().len(), 1);
+        db.queue_turn("a", None, ("claude", "Claude"), None, "two", &[], &[], None, Wish::default()).unwrap();
+        assert_eq!(db.stop_waiting("a", None).unwrap().len(), 1);
         let info = &db.sessions(&user).unwrap()[0];
         assert_eq!((info.waiting, info.working, info.turns), (0, true, 2));
     }
@@ -1917,7 +2000,7 @@ mod tests {
         db.see_device("d", &user, "alpha").unwrap();
         let project = db.create_project(&user, &NewProject::named("p"), None).unwrap();
         let session = db.create_session(&project, "s", Some("d"), None).unwrap();
-        let (turn, _) = db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[], &[], None, Wish::default()).unwrap();
+        let (turn, _) = db.queue_turn(&session, None, ("codex", "Codex"), None, "hi", &[], &[], None, Wish::default()).unwrap();
         db.start_next(&session).unwrap();
         db.add_snapshot(&session, Some(turn), &Snapshot::default(), 1, maisbot_api::Total::default()).unwrap();
         db.end_turn(&session, turn, &Entry::Done { usage: Usage { input: 5, output: 2 }, context: None }).unwrap();
@@ -1937,7 +2020,7 @@ mod tests {
         let (db, user, _) = fill(Db::memory(), &["a"]);
         for device in ["d", "e", "f"] {
             db.see_device(device, &user, device).unwrap();
-            db.move_session("a", device).unwrap();
+            db.move_session("a", Some(device)).unwrap();
         }
         assert_eq!(db.device_of("a").unwrap().unwrap().0, "f");
         db.delete_session("a").unwrap();
@@ -1985,6 +2068,9 @@ mod tests {
         let web = Known { name: "Web".into(), folder: "/".into(), command: "serve".into(), wanted: true };
         db.set_service("a", &web).unwrap();
         assert_eq!((db.with_services("d").unwrap(), db.services("a").unwrap()), (vec!["a".to_owned()], vec![web]));
+        db.set_stopped("a", true).unwrap();
+        assert!(db.with_services("d").unwrap().is_empty() && db.services("a").unwrap()[0].wanted);
+        db.set_stopped("a", false).unwrap();
         db.end_service("a", "Web", false).unwrap();
         assert!(db.with_services("d").unwrap().is_empty() && !db.services("a").unwrap()[0].wanted);
         db.end_service("a", "Web", true).unwrap();

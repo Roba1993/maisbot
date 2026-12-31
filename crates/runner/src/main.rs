@@ -19,8 +19,8 @@ use futures_util::{SinkExt, StreamExt};
 use load::{Meter, Rates};
 use maisbot_pair::{Login, pair, socket_url};
 use maisbot_protocol::{
-    AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, Network, PairRequest, ToRunner, VERSION, VmError, decode,
-    encode,
+    AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, Network, PairRequest, Size, ToRunner, VERSION, VmError,
+    decode, encode,
 };
 use maisbot_vm::{Limits, Microsandbox, PREFIX, VmRuntime};
 use serde_bytes::ByteBuf;
@@ -45,11 +45,15 @@ const ANSWER: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(2);
 const PING: Duration = Duration::from_secs(20);
 const MEASURE: Duration = Duration::from_secs(5);
+/// After so many failed measurements in a row the VMs count as stopped.
+const LATE: u32 = 12;
 
 struct Runner {
     vms: Box<dyn VmRuntime>,
     folders: Folders,
     max_vms: usize,
+    /// Its processors, and its memory in GB.
+    has: (u32, u32),
     /// Last use and open commands per session, to find a VM that can make room.
     usage: Mutex<HashMap<String, (Instant, usize)>>,
     /// Serializes VM changes, so the limit holds.
@@ -77,7 +81,7 @@ impl Drop for InUse {
 
 impl Runner {
     /// Returns whether the VM is new.
-    async fn ensure(&self, session: &str, network: &Network, large: bool) -> Result<bool, VmError> {
+    async fn ensure(&self, session: &str, network: &Network, size: Size) -> Result<bool, VmError> {
         let other = |error: anyhow::Error| VmError::Other(format!("{error:#}"));
         let _guard = self.changes.lock().await;
         let mut running = self.vms.running().await.map_err(other)?;
@@ -107,17 +111,17 @@ impl Runner {
                 return Err(VmError::Full);
             }
         }
-        // Another size needs a new start. That waits until nothing runs in the VM.
+        // Another size or network needs a new start. That waits until nothing runs in the VM.
         let unused = !matches!(self.usage.lock().unwrap().get(session), Some((_, 1..)));
         if unused
             && running.iter().any(|vm| vm == session)
-            && !self.vms.has_size(session, large).await.map_err(other)?
+            && !self.vms.fits(session, network, size).await.map_err(other)?
             && !self.runs_something(session).await
         {
-            tracing::info!(session, large, "starting the VM again with another size");
+            tracing::info!(session, "starting the VM again with another size or network");
             self.vms.stop(session).await.map_err(other)?;
         }
-        let new = self.vms.ensure(session, network, large).await.map_err(other)?;
+        let new = self.vms.ensure(session, network, size).await.map_err(other)?;
         self.usage.lock().unwrap().entry(session.into()).or_insert((Instant::now(), 0)).0 = Instant::now();
         Ok(new)
     }
@@ -159,19 +163,27 @@ async fn report_load(runner: Arc<Runner>, home: PathBuf, to: mpsc::Sender<FromRu
         Ok(meter) => meter,
         Err(error) => return tracing::warn!("cannot measure this device: {error:#}"),
     };
-    let (mut rates, mut failed) = (Rates::default(), false);
+    let (mut rates, mut known, mut failed) = (Rates::default(), Vec::new(), 0);
     sleep(Duration::from_secs(1)).await;
     let mut tick = interval(MEASURE);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         let mut vms = match timeout(MEASURE, runner.vms.load()).await.map_err(anyhow::Error::from).flatten() {
-            Ok(vms) => vms,
+            Ok(vms) => {
+                (known, failed) = (vms.clone(), 0);
+                vms
+            }
             Err(error) => {
-                if !std::mem::replace(&mut failed, true) {
+                failed += 1;
+                if failed == 1 {
                     tracing::warn!("cannot measure the VMs: {error:#}");
                 }
-                Vec::new()
+                // A busy device answers late. That does not mean that its VMs have stopped.
+                if failed > LATE {
+                    known.clear();
+                }
+                known.clone()
             }
         };
         let mut device = tokio::task::block_in_place(|| meter.measure());
@@ -312,6 +324,8 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device) -> Result<(
             id: device.id.clone(),
             name: device.name.clone(),
             max_vms: runner.max_vms as u32,
+            cpus: runner.has.0,
+            memory: runner.has.1,
         })
         .into(),
     ))
@@ -363,10 +377,10 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device) -> Result<(
                             }
                         });
                     }
-                    ToRunner::EnsureVm { request, session, network, large } => {
+                    ToRunner::EnsureVm { request, session, network, size } => {
                         let (runner, to) = (runner.clone(), to.clone());
                         tokio::spawn(async move {
-                            let result = runner.ensure(&session, &network, large).await;
+                            let result = runner.ensure(&session, &network, size).await;
                             to.send(FromRunner::VmReady { request, result }).await.ok();
                         });
                     }
@@ -486,12 +500,12 @@ async fn main() -> Result<()> {
     }
     let login = Login::load(&data.join("hub.json")).context("not connected yet; run: maisbot-runner connect <address>")?;
     let device = Device::load(&data)?;
-    let limits = Limits { cpus: setting("VM_CPUS", "2").parse()?, memory: setting("VM_MEMORY", "2G"), disk: None };
-    let most = std::thread::available_parallelism().map_or(2, |all| all.get().min(6));
-    let large = Limits {
-        cpus: setting("LARGE_VM_CPUS", &most.to_string()).parse()?,
-        memory: setting("LARGE_VM_MEMORY", "8G"),
-        disk: Some(setting("LARGE_VM_DISK", "30G")),
+    let (cpus, memory) = load::device();
+    // Several VMs run beside each other and beside the user's own programs. What they do not use costs nothing on the disk.
+    let usual = Limits {
+        cpus: setting("VM_CPUS", &(cpus / 2).clamp(1, 4).to_string()).parse()?,
+        memory: setting("VM_MEMORY", &format!("{}G", (memory / 8).clamp(1, 8))),
+        disk: setting("VM_DISK", "20G"),
     };
     let prefix = setting("VM_PREFIX", PREFIX);
     let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
@@ -499,9 +513,10 @@ async fn main() -> Result<()> {
         bail!("MAISBOT_VM_PREFIX has only small letters, digits and -, begins with a letter and ends with -");
     }
     let runner = Arc::new(Runner {
-        vms: Box::new(Microsandbox { limits, large, prefix, current: Default::default() }),
+        vms: Box::new(Microsandbox { usual, most: (cpus, memory), prefix, current: Default::default() }),
         folders,
         max_vms: setting("MAX_VMS", "4").parse()?,
+        has: (cpus, memory),
         usage: Default::default(),
         changes: Default::default(),
     });

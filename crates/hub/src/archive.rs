@@ -1,9 +1,18 @@
-//! Puts sessions out of sight without losing anything, and finds what was said in all of them.
-use anyhow::{Result, bail};
-use maisbot_protocol::{Hit, Role};
-use rusqlite::params;
+//! Stops sessions, puts them out of sight without losing anything, and finds what was said in all of them.
+use std::{sync::Arc, time::Duration};
 
-use crate::{ApiError, Hub, auth::Caller, bad_request, db::Db};
+use anyhow::Result;
+use axum::http::StatusCode;
+use maisbot_protocol::{Entry, Hit, Role};
+use rusqlite::params;
+use tokio::time::{sleep, timeout};
+
+use crate::{ApiError, Hub, auth::Caller, bad_request, db::Db, plugins, turns};
+
+/// How long the end of a turn may take, with the storing of its files.
+const WORK_ENDS: Duration = Duration::from_secs(60);
+/// Its files may have to come from the hub.
+const VM_STARTS: Duration = Duration::from_secs(300);
 
 const HITS: usize = 60;
 /// Characters around the first word that was found.
@@ -17,6 +26,11 @@ impl Db {
         self.write(|tx| {
             Ok(tx.execute("UPDATE sessions SET archived = ?2 WHERE id = ?1", params![session, archived]).map(drop)?)
         })
+    }
+
+    /// Whether the user has stopped the VM. Then its services do not bring it back.
+    pub fn set_stopped(&self, session: &str, stopped: bool) -> Result<()> {
+        self.write(|tx| Ok(tx.execute("UPDATE sessions SET stopped = ?2 WHERE id = ?1", params![session, stopped]).map(drop)?))
     }
 
     /// Whether the session has more files than it began with.
@@ -40,10 +54,16 @@ impl Db {
         let short = serde_json::to_string(&short)?;
         self.read(|connection| {
             // Titles count too; they have no number of a message.
-            let titles = "SELECT s.id, 0 AS seq, s.created AS at, s.title, 1 FROM sessions s WHERE NOT s.planner
-                 AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE instr(lower(s.title), value) = 0)";
+            let titles = "SELECT t.session AS id, t.chat, 0 AS seq, t.at, t.title, 1 FROM (
+                    SELECT id AS session, NULL AS chat, created AS at, title FROM sessions WHERE NOT planner
+                    UNION ALL SELECT c.session, c.id, c.created, c.title FROM chats c JOIN sessions s ON s.id = c.session
+                    WHERE c.title != s.title
+                        -- Most titles come from the first message, which is found anyway.
+                        AND NOT EXISTS (SELECT 1 FROM events WHERE chat = c.id AND entry ->> 'type' = 'user'
+                            AND instr(replace(entry ->> 'text', char(10), ' '), rtrim(c.title, '…')) > 0)
+                 ) t WHERE NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE instr(lower(t.title), value) = 0)";
             let texts = format!(
-                "SELECT search.session, search.rowid, e.at, search.text, search.mine FROM search JOIN events e ON e.seq = search.rowid
+                "SELECT search.session, e.chat, search.rowid, e.at, search.text, search.mine FROM search JOIN events e ON e.seq = search.rowid
                  WHERE {found} AND NOT EXISTS (SELECT 1 FROM json_each(?6) WHERE instr(lower(search.text), value) = 0)"
             );
             let sql = format!(
@@ -54,9 +74,16 @@ impl Db {
             let mut statement = connection.prepare_cached(&sql)?;
             let all = serde_json::to_string(&words)?;
             let rows = statement.query_map(params![user, session, project, wanted, all, short], |row| {
-                let text: String = row.get(3)?;
+                let text: String = row.get(4)?;
                 let excerpt = excerpt(&text, &words[0]);
-                Ok(Hit { session: row.get(0)?, seq: row.get(1)?, at: row.get(2)?, text: excerpt, mine: row.get(4)? })
+                Ok(Hit {
+                    session: row.get(0)?,
+                    chat: row.get(1)?,
+                    seq: row.get(2)?,
+                    at: row.get(3)?,
+                    text: excerpt,
+                    mine: row.get(5)?,
+                })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
         })
@@ -79,8 +106,8 @@ fn excerpt(text: &str, word: &str) -> String {
 }
 
 impl Hub {
-    /// Its VM and services stop; a new message brings the session back.
-    pub async fn archive(&self, who: &Caller, session: &str, archived: bool) -> Result<(), ApiError> {
+    /// Its VM is deleted, chats and files stay in the hub. A new message brings the session back with a new VM.
+    pub async fn archive(self: &Arc<Self>, who: &Caller, session: &str, archived: bool) -> Result<(), ApiError> {
         self.may_session(who, session, Role::Editor)?;
         if !archived {
             return Ok(self.db.set_archived(session, false)?);
@@ -88,18 +115,81 @@ impl Hub {
         if self.db.is_planner(session)? {
             return Err(bad_request("the planner belongs to its project"));
         }
-        self.put_away(session).await.map_err(|error| bad_request(&format!("{error:#}")))
+        self.put_away(session).await
     }
 
-    pub async fn put_away(&self, session: &str) -> Result<()> {
+    pub async fn put_away(self: &Arc<Self>, session: &str) -> Result<(), ApiError> {
         if self.db.is_busy(session)? {
-            bail!("an AI is still working in this session");
+            return Err(bad_request("an AI is still working in this VM"));
+        }
+        let _pause = self.pause(session)?;
+        if self.db.has_machine(session)? {
+            // Without its device the files are those that the hub had last. More is not to be had from there.
+            self.bring_files(session).await?;
+            self.drop_vm(session, None).await?;
         }
         self.db.set_archived(session, true)?;
-        if let Some(link) = self.running_machine(session)? {
-            let ready = link.ready(session);
-            *ready.lock().await = false;
+        Ok(self.db.set_stopped(session, false)?)
+    }
+
+    /// Ends what the AI does and what waits, in one chat or in the whole session.
+    pub fn stop_work(self: &Arc<Self>, session: &str, chat: Option<i64>) -> Result<()> {
+        for turn in self.db.stop_waiting(session, chat)? {
+            plugins::task_ended(self, &turn, &Entry::Stopped);
+        }
+        turns::stop(self, session, chat);
+        Ok(())
+    }
+
+    /// The VM keeps its files. It starts again with the next message, or when the user opens something in it.
+    pub async fn stop_session(self: &Arc<Self>, who: &Caller, session: &str) -> Result<(), ApiError> {
+        self.may_session(who, session, Role::Editor)?;
+        self.stop_work(session, None)?;
+        // The files of the last turn are stored first. Then no new one may begin before the VM has stopped.
+        let ended = async {
+            loop {
+                match self.pause(session) {
+                    Ok(pause) => return pause,
+                    Err(_) => sleep(Duration::from_millis(100)).await,
+                }
+            }
+        };
+        let busy = |_| ApiError(StatusCode::CONFLICT, "the AI does not end its work; try again".into());
+        let _pause = timeout(WORK_ENDS, ended).await.map_err(busy)?;
+        self.db.set_stopped(session, true)?;
+        Ok(self.stop_machine(session).await?)
+    }
+
+    /// Starts the VM for the user, without work for an AI. One from the archive comes back.
+    pub async fn start_session(&self, who: &Caller, session: &str) -> Result<(), ApiError> {
+        self.may_session(who, session, Role::Editor)?;
+        if self.missing_device(session)?.is_some() {
+            return Err(bad_request("the device of this VM is not connected"));
+        }
+        self.db.set_archived(session, false)?;
+        let start = async {
+            let link = self.device(session).await?;
+            self.wake(&link, session, true).await
+        };
+        let late = |_| ApiError(StatusCode::GATEWAY_TIMEOUT, "the device does not answer".into());
+        match timeout(VM_STARTS, start).await.map_err(late)?? {
+            true => Ok(()),
+            false => Err(bad_request("all places for VMs on the device are taken; stop another VM first")),
+        }
+    }
+
+    async fn stop_machine(&self, session: &str) -> Result<()> {
+        let Some((device, _)) = self.db.device_of(session)? else { return Ok(()) };
+        let Some(link) = self.runners.borrow().get(&device).cloned() else { return Ok(()) };
+        let ready = link.ready(session);
+        // Locked while the VM starts.
+        let mut ready = ready.lock().await;
+        // After a restart of the hub it may run although nobody has used it yet.
+        let runs = link.loads.lock().unwrap().forget(session);
+        if std::mem::take(&mut *ready) || runs {
             link.stop_vm(session).await?;
+            // Tells the interfaces.
+            self.runners.send_modify(|_| {});
         }
         Ok(())
     }
@@ -119,8 +209,18 @@ mod tests {
         let (one, two) =
             (db.create_session(&project, "Übersicht bauen", None, None), db.create_session(&project, "b", None, None));
         let (one, two) = (one.unwrap(), two.unwrap());
-        db.queue_turn(&one, ("codex", "Codex"), None, "Bitte die Farbe \"Blau\" ändern", &[], &[], None, Default::default())
-            .unwrap();
+        db.queue_turn(
+            &one,
+            None,
+            ("codex", "Codex"),
+            None,
+            "Bitte die Farbe \"Blau\" ändern",
+            &[],
+            &[],
+            None,
+            Default::default(),
+        )
+        .unwrap();
         db.append(&two, None, &Entry::Text { text: "Die FARBE ist jetzt rot, ok".into() }).unwrap();
         db.append(&two, None, &Entry::Note { text: "farbe in a note".into() }).unwrap();
         let find = |text: &str, session: Option<&str>| {
@@ -149,7 +249,7 @@ mod tests {
         let archived = || db.sessions(&user).unwrap().iter().any(|info| info.archived);
         db.set_archived(&session, true).unwrap();
         assert!(archived());
-        db.queue_turn(&session, ("codex", "Codex"), None, "hi", &[], &[], None, Default::default()).unwrap();
+        db.queue_turn(&session, None, ("codex", "Codex"), None, "hi", &[], &[], None, Default::default()).unwrap();
         assert!(!archived());
     }
 

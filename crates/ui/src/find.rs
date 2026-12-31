@@ -2,14 +2,12 @@
 use std::{collections::HashMap, time::Duration};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _,
-    button::Button,
-    h_flex,
+    ActiveTheme as _, h_flex,
     input::{Input, InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use maisbot_api::{Call, Hit, Overview, SessionInfo};
+use maisbot_api::{Call, ChatInfo, Hit, Overview, SessionInfo};
 
 use crate::{
     access::ago,
@@ -26,8 +24,6 @@ const PAUSE: Duration = Duration::from_millis(200);
 
 pub struct FindView {
     text: Entity<InputState>,
-    /// Only in the open session.
-    here: bool,
     /// What was asked last, and what came.
     asked: String,
     hits: Option<Vec<Hit>>,
@@ -46,11 +42,11 @@ impl FindView {
                 });
             }
         });
-        Self { text, here: false, asked: String::new(), hits: None, _typing: typing, _pause: Task::ready(()) }
+        Self { text, asked: String::new(), hits: None, _typing: typing, _pause: Task::ready(()) }
     }
 }
 
-/// What a session has to tell since the last look.
+/// What a chat has to tell since the last look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum News {
     Asks,
@@ -58,13 +54,13 @@ enum News {
     Failed,
 }
 
-fn news(old: &SessionInfo, new: &SessionInfo) -> Option<News> {
-    let busy = |info: &SessionInfo| info.working || info.waiting > 0;
+fn news(old: &ChatInfo, new: &ChatInfo) -> Option<News> {
+    let busy = |info: &ChatInfo| info.working || info.waiting > 0;
     if new.asks && !old.asks {
         return Some(News::Asks);
     }
     // Not whether it was at work, because a short answer may begin and end between two messages of the hub.
-    let ended = |info: &SessionInfo| info.turns - info.waiting - i64::from(info.working);
+    let ended = |info: &ChatInfo| info.turns - info.waiting - i64::from(info.working);
     (ended(new) > ended(old) && !busy(new)).then_some(if new.failed { News::Failed } else { News::Done })
 }
 
@@ -74,7 +70,6 @@ pub fn bind(cx: &mut App) {
 
 impl Maisbot {
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.find.here = false;
         self.open_panel(Kind::Find, window, cx);
         self.find.text.update(cx, |state, cx| state.focus(window, cx));
         // What stands there may be old.
@@ -83,12 +78,11 @@ impl Maisbot {
 
     fn search(&mut self, cx: &mut Context<Self>) {
         let text = self.find.text.read(cx).value().trim().to_owned();
-        let session = self.current().filter(|_| self.find.here).map(|info| info.id.clone());
         self.find.asked = text.clone();
         if text.is_empty() {
             self.find.hits = None;
         } else {
-            self.call(Call::Search { text: text.clone(), session }, Pending::Search { text });
+            self.call(Call::Search { text: text.clone(), session: None }, Pending::Search { text });
         }
         cx.notify();
     }
@@ -102,22 +96,17 @@ impl Maisbot {
 
     pub fn render_find(&self, page: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         let text = |key| self.language.get(key);
-        let here = self.current().map(|info| {
-            let label = format!("{}: {}", text("only_here"), self.title_of(info));
-            let button = Button::new("find-here").small().selected(self.find.here).label(label);
-            button.on_click(cx.listener(|this, _, _, cx| {
-                this.find.here = !this.find.here;
-                this.search(cx);
-            }))
-        });
         let (border, hover, muted) = (cx.theme().border, cx.theme().accent, cx.theme().muted_foreground);
         let hits = self.find.hits.iter().flatten().enumerate().filter_map(|(ix, hit)| {
             let info = self.overview().sessions.iter().find(|info| info.id == hit.session)?;
             let project = self.projects().iter().find(|project| project.id == info.project && !project.chats);
+            let chat = self.overview().chats.iter().find(|chat| Some(chat.id) == hit.chat);
+            let chat = chat.filter(|chat| project.is_some() && !chat.title.is_empty() && chat.title != info.title);
             let place = match project {
                 Some(project) if !info.planner => format!("{} › {}", project.name, info.title),
                 _ => self.title_of(info),
             };
+            let place = chat.map_or_else(|| place.clone(), |chat| format!("{place} › {}", chat.title));
             let archived = if info.archived { format!(" · {}", text("archive")) } else { String::new() };
             let head = h_flex()
                 .w_full()
@@ -129,11 +118,14 @@ impl Maisbot {
                 let who = if hit.mine { format!("{}: ", text("you")) } else { String::new() };
                 div().text_sm().text_color(muted).line_clamp(3).child(format!("{who}{}", hit.text))
             });
-            let (session, seq) = (hit.session.clone(), hit.seq);
+            let (session, chat, seq) = (hit.session.clone(), hit.chat, hit.seq);
             let row = v_flex().id(("hit", ix)).w_full().p_3().gap_1().border_1().border_color(border).rounded_md();
             Some(row.cursor_pointer().hover(|row| row.bg(hover)).child(head).children(line).on_click(cx.listener(
                 move |this, _, window, cx| {
-                    this.open(session.clone(), window, cx);
+                    match chat {
+                        Some(chat) => this.open_chat(session.clone(), chat, window, cx),
+                        None => this.open(session.clone(), window, cx),
+                    }
                     this.show_chat(cx);
                     if let Some(chat) = this.chat.as_mut().filter(|_| seq > 0) {
                         chat.reveal(seq);
@@ -151,7 +143,6 @@ impl Maisbot {
                 .gap_2()
                 .items_start()
                 .child(Input::new(&self.find.text).aria_label(text("find")))
-                .children(here)
                 .children(hint)
                 .children(nothing)
                 .children(hits),
@@ -164,30 +155,31 @@ impl Maisbot {
         project.map_or_else(|| info.title.clone(), |project| project.name.clone())
     }
 
-    /// Compares what the hub tells with what was known, and marks sessions with something new.
+    /// Compares what the hub tells with what was known, and marks chats with something new.
     pub fn look_for_news(&mut self, overview: &Overview, window: &Window) {
         let seen = self.chat.as_ref().filter(|_| window.is_window_active() && self.panel.is_none());
-        let seen = seen.map(|chat| chat.session.clone());
-        let old: HashMap<_, _> = self.overview().sessions.iter().map(|info| (&info.id, info)).collect();
+        let seen = seen.map(|chat| chat.id);
+        let old: HashMap<_, _> = self.overview().chats.iter().map(|info| (&info.id, info)).collect();
         let mut fresh = Vec::new();
-        for info in overview.sessions.iter().filter(|info| Some(&info.id) != seen.as_ref()) {
+        for info in overview.chats.iter().filter(|info| Some(info.id) != seen) {
             let Some(news) = old.get(&info.id).and_then(|old| news(old, info)) else { continue };
             // The planner speaks for its tasks when they are done.
-            let task = overview.tasks.iter().any(|task| task.session.as_ref() == Some(&info.id));
+            let task = overview.tasks.iter().any(|task| task.chat == Some(info.id));
             if news != News::Done || !task {
-                fresh.push((info.clone(), news));
+                let session = overview.sessions.iter().find(|session| session.id == info.session);
+                fresh.extend(session.map(|session| (info.id, self.title_of(session), news)));
             }
         }
-        for (info, news) in fresh {
+        for (chat, title, news) in fresh {
             if !self.settings.quiet {
                 let key = match news {
                     News::Asks => "news_asks",
                     News::Done => "news_done",
                     News::Failed => "news_failed",
                 };
-                platform::notify(self.title_of(&info), self.language.get(key).to_string());
+                platform::notify(title, self.language.get(key).to_string());
             }
-            self.unseen.insert(info.id);
+            self.unseen.insert(chat);
         }
     }
 
@@ -204,12 +196,10 @@ impl Maisbot {
 
 #[cfg(test)]
 mod tests {
-    use super::{News, SessionInfo, news};
+    use super::{ChatInfo, News, news};
 
-    fn info(change: impl Fn(&mut SessionInfo)) -> SessionInfo {
-        let json = r#"{"id":"a","project":"p","title":"t","device":null,"device_id":null,"waiting":0,"working":false,
-            "asks":false,"turns":1,"failed":false,"saved":null,"applied":false}"#;
-        let mut info = serde_json::from_str(json).unwrap();
+    fn info(change: impl Fn(&mut ChatInfo)) -> ChatInfo {
+        let mut info = ChatInfo { turns: 1, ..Default::default() };
         change(&mut info);
         info
     }

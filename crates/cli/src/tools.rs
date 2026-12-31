@@ -39,8 +39,9 @@ fn switch(hub: &Hub, args: &mut Vec<String>, name: &str) -> Result<()> {
 pub fn list_for(hub: &Hub, session: &str) -> Result<()> {
     let (session, overview) = (hub.session_info(session)?, hub.overview()?);
     let project = overview.projects.iter().find(|project| project.id == session.project).context("the project is gone")?;
-    for tool in overview.tools.iter().filter(|tool| tool.id == WEB || tool.fits(project)) {
-        let state = if tool.is_on(project, Some(&session.tools)) { "on" } else { "off" };
+    let network = session.network.as_ref();
+    for tool in overview.tools.iter().filter(|tool| tool.id == WEB || tool.fits(project, network)) {
+        let state = if tool.is_on(project, network, Some(&session.tools)) { "on" } else { "off" };
         let own = if session.tools.contains_key(&tool.id) {
             "  (chosen for the session)"
         } else if project.tools.contains_key(&tool.id) {
@@ -52,7 +53,7 @@ pub fn list_for(hub: &Hub, session: &str) -> Result<()> {
             "{:3} {}{}",
             state,
             plain(&tool.name),
-            if tool.fits(project) { own } else { "  (the project restricts the internet)" }
+            if tool.fits(project, network) { own } else { "  (the internet is restricted)" }
         );
     }
     Ok(())

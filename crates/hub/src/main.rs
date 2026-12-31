@@ -5,12 +5,14 @@ mod auth;
 mod automations;
 mod back;
 mod backup;
+mod chats;
 mod client;
 mod command;
 mod connectors;
 mod db;
 mod delete;
 mod documents;
+mod editing;
 mod files;
 mod folder;
 mod git;
@@ -63,7 +65,7 @@ use futures_util::{SinkExt, StreamExt, stream};
 use maisbot_protocol::{
     AccessKind, Account, Agent, AgentEvent, AiLogin, Call, Created, Entry, ExecInput, ExecOutput, ExecRequest, ExecSpec,
     FromBridge, FromRunner, Limit, Local, LocalHello, MESSAGE_LIMIT, Model, Network, NewProject, NewSession, ProjectInfo, Reply,
-    Role, SessionInfo, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
+    Role, SessionInfo, Size, ToBridge, ToRunner, TurnRequest, TurnStarted, VERSION, decode, encode,
 };
 use serde::Deserialize;
 use tokio::{
@@ -105,10 +107,10 @@ struct Hub {
     runners: watch::Sender<HashMap<String, Arc<Link>>>,
     bridge: watch::Sender<Option<mpsc::UnboundedSender<ToBridge>>>,
     state: Mutex<HubState>,
-    /// What the AIs are writing right now, by session.
-    drafts: watch::Sender<HashMap<String, Draft>>,
-    /// Sessions whose chat an AI sums up at the moment.
-    summing: watch::Sender<HashSet<String>>,
+    /// What the AIs are writing right now, by chat.
+    drafts: watch::Sender<HashMap<i64, Draft>>,
+    /// Chats that an AI sums up at the moment.
+    summing: watch::Sender<HashSet<i64>>,
     plugins: plugins::Plugins,
     models: Arc<voice::Models>,
     logins: oauth::Logins,
@@ -182,6 +184,14 @@ fn check_network(network: &Network) -> Result<(), ApiError> {
     Err(bad_request("write 1 to 50 names such as example.com or *.example.com, no numeric addresses"))
 }
 
+fn check_size(size: &Size) -> Result<(), ApiError> {
+    if size.is_valid() {
+        Ok(())
+    } else {
+        Err(bad_request("a VM has 1 to 64 processors, 1 to 256 GB of memory and 4 to 1000 GB of disk"))
+    }
+}
+
 fn check_model(model: &str) -> Result<(), ApiError> {
     let ok = model.len() <= 200
         && model.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -239,18 +249,19 @@ impl Hub {
     /// Waits for the session's device. A new session gets one of the connected devices.
     async fn device(&self, session: &str) -> Result<Arc<Link>> {
         if !self.db.has_machine(session)? {
-            bail!("the sessions of this project are only chats, without files and VMs");
+            bail!("the chats of this project have no files and VMs");
         }
-        let mut runners = self.runners.subscribe();
+        let (mut runners, mut data) = (self.runners.subscribe(), self.db.changed.subscribe());
         loop {
+            data.borrow_and_update();
             if let Some((id, _)) = self.db.device_of(session)? {
                 let runners = runners.wait_for(|all| all.contains_key(&id)).await?;
                 return Ok(runners[&id].clone());
             }
             let connected: Vec<String> = runners.wait_for(|all| !all.is_empty()).await?.keys().cloned().collect();
             if !self.db.assign_device(session, &connected)? {
-                // None of them may be used for this project; wait for another one.
-                runners.changed().await?;
+                // None of them may be used for this project, or an old VM is not gone yet; wait for a change.
+                tokio::select! { changed = runners.changed() => changed?, changed = data.changed() => changed? }
             }
         }
     }
@@ -260,40 +271,55 @@ impl Hub {
         let mut told = false;
         loop {
             let link = self.device(session).await?;
-            let ready = link.ready(session);
-            let mut ready = ready.lock().await;
-            if *ready && !wake {
-                return Ok(link.clone());
-            }
-            match link.ensure_vm(session, self.db.network(session)?, self.db.is_large(session)?).await {
-                Ok(None) => {
-                    drop(ready);
+            match self.wake(&link, session, wake).await {
+                Ok(true) => return Ok(link),
+                Ok(false) => {
                     if !std::mem::replace(&mut told, true) {
                         let reason = format!("all {} VMs of the device {} are in use", link.max_vms, link.name);
                         self.db.append(session, None, &Entry::Waiting { reason })?;
                     }
                     tokio::time::sleep(VM_FULL).await;
                 }
-                Ok(Some(started)) => {
-                    if let Some(live) = self.db.live(session)?
-                        && self.files.restore(&link, &self.place(session)?, &live).await?
-                        // A session that never ran just gets its first files.
-                        && self.db.last_snapshot(session)?.is_some()
-                    {
-                        let text = "the VM was new; its files were restored from the hub".into();
-                        self.db.append(session, None, &Entry::Note { text })?;
-                    }
-                    if started || !*ready {
-                        services::wake(&link, session, self.db.services(session)?);
-                    }
-                    *ready = true;
-                    return Ok(link.clone());
-                }
                 // The device went away meanwhile; wait for it again.
                 Err(_) if link.is_closed() => tokio::time::sleep(Duration::from_millis(200)).await,
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Makes the VM of the session run with its files. `check` also looks at one that has run before. False if the device has
+    /// no place for it right now.
+    async fn wake(&self, link: &Arc<Link>, session: &str, check: bool) -> Result<bool> {
+        let ready = link.ready(session);
+        let mut ready = ready.lock().await;
+        if *ready && !check {
+            return Ok(true);
+        }
+        let Some(started) = link.ensure_vm(session, self.db.network(session)?, self.db.size(session)?).await? else {
+            return Ok(false);
+        };
+        if let Some(live) = self.db.live(session)?
+            && self.files.restore(link, &self.place(session)?, &live).await?
+            // A session that never ran just gets its first files.
+            && self.db.last_snapshot(session)?.is_some()
+        {
+            let text = "the VM was new; its files were restored from the hub".into();
+            self.db.append(session, None, &Entry::Note { text })?;
+        }
+        if started {
+            self.db.set_stopped(session, false)?;
+            link.loads.lock().unwrap().started(session);
+        }
+        if started || !*ready {
+            services::wake(link, session, self.db.services(session)?);
+        }
+        *ready = true;
+        drop(ready);
+        if started {
+            // Tells the interfaces.
+            self.runners.send_modify(|_| {});
+        }
+        Ok(true)
     }
 
     /// For requests that should fail rather than wait for a device.
@@ -435,7 +461,7 @@ async fn runner_socket(
 async fn serve_runner(hub: Arc<Hub>, who: Caller, socket: WebSocket) -> Result<()> {
     let (mut sink, mut source) = socket.split();
     let hello = timeout(Duration::from_secs(10), source.next()).await?.context("closed before hello")??;
-    let FromRunner::Hello { version, id, name, max_vms } = decode(&hello.into_data())? else { bail!("no hello") };
+    let FromRunner::Hello { version, id, name, max_vms, cpus, memory } = decode(&hello.into_data())? else { bail!("no hello") };
     if version != VERSION {
         let reason = format!("hub speaks protocol {VERSION}, runner {version}; update both to the same version");
         sink.send(Message::Binary(encode(&ToRunner::Refused(reason.clone())).into())).await?;
@@ -448,7 +474,7 @@ async fn serve_runner(hub: Arc<Hub>, who: Caller, socket: WebSocket) -> Result<(
     hub.db.see_device(&id, &who.user, &name)?;
     sink.send(Message::Binary(encode(&ToRunner::Welcome).into())).await?;
     let (to, mut outgoing) = mpsc::channel(64);
-    let link = Link::new(id, name, max_vms, to);
+    let link = Link::new(id, name, max_vms, (cpus, memory), to);
     tracing::info!(device = link.name, "runner connected");
     // A device that connects again replaces its old, dead connection.
     hub.runners.send_modify(|all| {
@@ -487,7 +513,12 @@ async fn serve_runner(hub: Arc<Hub>, who: Caller, socket: WebSocket) -> Result<(
             match message.context("connection closed")?? {
                 Message::Binary(data) => match decode(&data)? {
                     FromRunner::VmRemoved { session } => hub.db.removed(&link.id, &session)?,
-                    message => link.receive(message),
+                    message => {
+                        if link.receive(message) {
+                            // Tells the interfaces.
+                            hub.runners.send_modify(|_| {});
+                        }
+                    }
                 },
                 Message::Close(_) => bail!("connection closed"),
                 _ => {}
@@ -669,10 +700,10 @@ async fn stop(
     UrlPath(session): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
     hub.may_session(&who, &session, Role::Editor)?;
-    for turn in hub.db.stop_waiting(&session)? {
+    for turn in hub.db.stop_waiting(&session, None)? {
         plugins::task_ended(&hub, &turn, &Entry::Stopped);
     }
-    turns::stop(&hub, &session);
+    turns::stop(&hub, &session, None);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -713,7 +744,7 @@ async fn events(
                     return Some((Ok::<_, Infallible>(line), (after, latest, page)));
                 }
                 latest.borrow_and_update();
-                match hub.db.events(&session, after, 200) {
+                match hub.db.events(&session, None, after, 200) {
                     Ok(records) => page = records.into(),
                     Err(error) => {
                         tracing::error!("history: {error:#}");
@@ -1023,15 +1054,15 @@ mod tests {
         let project = hub.db.create_project(&hub.db.first_user().unwrap(), &NewProject::named("p"), None).unwrap();
         let id = hub.db.create_session(&project, "a", None, None).unwrap();
         let a = id.as_str();
-        hub.db.queue_turn(a, ("claude", "Claude"), None, "x", &[], &[], None, Default::default()).unwrap();
+        hub.db.queue_turn(a, None, ("claude", "Claude"), None, "x", &[], &[], None, Default::default()).unwrap();
         turns::start(&hub, a).unwrap();
         // No device is connected, so the turn waits visibly.
-        let entries = async || hub.db.events(a, 0, 10).unwrap().into_iter().map(|r| r.entry).collect::<Vec<_>>();
+        let entries = async || hub.db.events(a, None, 0, 10).unwrap().into_iter().map(|r| r.entry).collect::<Vec<_>>();
         while entries().await.len() < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(matches!(entries().await[1], Entry::Waiting { .. }));
-        turns::stop(&hub, a);
+        turns::stop(&hub, a, None);
         while entries().await.last() != Some(&Entry::Stopped) || !hub.state.lock().unwrap().working.is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1056,7 +1087,7 @@ mod tests {
         let project = hub.db.create_project(&hub.db.first_user().unwrap(), &NewProject::named("p"), None).unwrap();
         let session = hub.db.create_session(&project, "s", None, None).unwrap();
         for (id, call) in [
-            Call::Follow { session: session.clone(), after: 0 },
+            Call::Follow { session: session.clone(), chat: hub.db.last_chat(&session).unwrap(), after: 0 },
             Call::Send(TurnRequest {
                 session: session.clone(),
                 ai: "codex".into(),
@@ -1064,7 +1095,7 @@ mod tests {
                 prompt: "hi".into(),
                 ..Default::default()
             }),
-            Call::Stop { session: "unknown".into() },
+            Call::Stop { session: "unknown".into(), chat: None },
         ]
         .into_iter()
         .enumerate()

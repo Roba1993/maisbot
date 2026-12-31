@@ -56,7 +56,16 @@ fn fit(view: Bounds<Pixels>, picture: Size<f32>) -> (Bounds<Pixels>, f32) {
 fn decode(jpeg: &[u8]) -> Option<(RenderImage, Size<f32>)> {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA).set_max_width(8192).set_max_height(8192);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
-    let pixels = decoder.decode().ok()?;
+    decoder.decode_headers().ok()?;
+    // What has only shades of gray comes without colors, which the decoder does not add.
+    let gray = decoder.input_colorspace() == Some(ColorSpace::Luma);
+    if gray {
+        decoder.set_options(options.jpeg_set_out_colorspace(ColorSpace::Luma));
+    }
+    let mut pixels = decoder.decode().ok()?;
+    if gray {
+        pixels = pixels.into_iter().flat_map(|light| [light, light, light, 255]).collect();
+    }
     let (width, height) = decoder.dimensions()?;
     let buffer = image::RgbaImage::from_raw(width as u32, height as u32, pixels)?;
     Some((RenderImage::new(vec![image::Frame::new(buffer)]), size(width as f32, height as f32)))
@@ -100,11 +109,9 @@ impl Browser {
         })
         .detach();
         let command = cx.new(|cx| InputState::new(window, cx));
-        cx.subscribe_in(&command, window, |this, input, event: &InputEvent, window, cx| {
-            let command = input.read(cx).value().trim().to_owned();
-            if matches!(event, InputEvent::PressEnter { .. }) && !command.is_empty() {
-                this.browse(BrowserInput::Open { url: command });
-                this.browser.focus(window, cx);
+        cx.subscribe_in(&command, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.run_on_screen(window, cx);
             }
         })
         .detach();
@@ -150,8 +157,12 @@ impl Browser {
         (self.asks, self.idle) = (false, false);
     }
 
-    pub fn show(&mut self, jpeg: &[u8], window: &mut Window) {
-        let Some((picture, size)) = decode(jpeg) else { return };
+    pub fn show(&mut self, jpeg: &[u8], language: Language, window: &mut Window) {
+        let Some((picture, size)) = decode(jpeg) else {
+            self.closed = Some(language.get("picture_broken"));
+            return;
+        };
+        self.closed = None;
         // Every picture has its own texture, which would otherwise stay in memory.
         if let Some((old, _)) = self.picture.replace((Arc::new(picture), size)) {
             window.drop_image(old).ok();
@@ -174,10 +185,10 @@ impl Browser {
         }
     }
 
-    /// Where the picture is drawn. A page has the size of the view, the screen one of its own, so it is made to fit.
+    /// Where the picture is drawn. The screen has a size of its own, and a page the one of whoever looked at it last, perhaps
+    /// in another window. So it is made to fit.
     fn shown(&self) -> (Bounds<Pixels>, f32) {
-        let Some((_, picture)) = self.picture.as_ref().filter(|_| self.live == Live::Screen) else { return (self.bounds, 1.) };
-        fit(self.bounds, *picture)
+        self.picture.as_ref().map_or((self.bounds, 1.), |(_, picture)| fit(self.bounds, *picture))
     }
 
     /// The point of the page under a point of the window.
@@ -193,11 +204,14 @@ impl Browser {
         };
         let bar = h_flex().w_full().p_2().gap_1().border_b_1().border_color(cx.theme().border);
         let is_screen = self.live == Live::Screen;
-        let bar = if is_screen {
+        let bar = if is_screen && self.idle {
             let label = language.get("run_on_screen");
-            let end = Button::new("screen-stop").small().label(language.get("end_program")).disabled(self.picture.is_none());
+            let start = Button::new("screen-start").small().label(language.get("start"));
             bar.child(div().flex_1().min_w_0().child(Input::new(&self.command).small().aria_label(label)))
-                .child(end.on_click(cx.listener(|this, _, _, _| this.browse(BrowserInput::Stop))))
+                .child(start.on_click(cx.listener(|this, _, window, cx| this.run_on_screen(window, cx))))
+        } else if is_screen {
+            let end = Button::new("screen-stop").small().label(language.get("end_program")).disabled(self.picture.is_none());
+            bar.justify_end().child(end.on_click(cx.listener(|this, _, _, _| this.browse(BrowserInput::Stop))))
         } else {
             bar.child(button("browser-back", "‹", BrowserInput::Back, cx))
                 .child(button("browser-forward", "›", BrowserInput::Forward, cx))
@@ -215,9 +229,7 @@ impl Browser {
             move |bounds, (), window, cx| {
                 Typing::listen(&typing, bounds, window, cx);
                 if let Some((picture, size)) = picture {
-                    let page = Bounds::new(bounds.origin, gpui_kit::size(px(size.width), px(size.height)));
-                    let shown = if is_screen { fit(bounds, size).0 } else { page };
-                    window.paint_image(bounds, shown, Corners::default(), picture, 0, false).ok();
+                    window.paint_image(bounds, fit(bounds, size).0, Corners::default(), picture, 0, false).ok();
                 }
             },
         );
@@ -339,9 +351,35 @@ impl Browser {
     }
 }
 
+impl Maisbot {
+    /// Starts the program whose command stands in the field.
+    fn run_on_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let command = self.browser.command.read(cx).value().trim().to_owned();
+        if !command.is_empty() {
+            self.browse(BrowserInput::Open { url: command });
+            self.browser.focus(window, cx);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::{Bounds, point, px, size};
+
+    /// 8 x 8 points of one light gray, as ImageMagick writes them.
+    const GRAY: &str = "\
+        /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC\
+        0oMCUoKSj/wAALCAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AfH//2Q==";
+
+    #[test]
+    fn pictures_without_colors_can_be_shown() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let (picture, shape) = super::decode(&STANDARD.decode(GRAY).unwrap()).unwrap();
+        assert_eq!(shape, size(8., 8.));
+        let points = picture.as_bytes(0).unwrap();
+        assert_eq!((points.len(), points[0] == points[2], points[3]), (8 * 8 * 4, true, 255));
+        assert!(super::decode(b"no picture").is_none());
+    }
 
     #[test]
     fn the_screen_fits_into_the_view() {

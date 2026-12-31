@@ -11,7 +11,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use maisbot_api::{Document, Entry, Fill, Memory, Permission, Record, Total};
+use maisbot_api::{Document, Entry, Fill, Memory, Permission, Record};
 
 use crate::{
     app::Maisbot,
@@ -76,6 +76,8 @@ enum Item {
         /// Everything about its tokens.
         tokens: SharedString,
         bad: bool,
+        /// The new state of the files and how many are different.
+        saved: Option<(i64, usize)>,
     },
     /// The key of a text and what follows it.
     Line {
@@ -128,6 +130,7 @@ fn tool_name(name: &str) -> Option<&'static str> {
 }
 
 pub struct Chat {
+    pub id: i64,
     pub session: String,
     /// Number of the last entry that is shown.
     pub last: i64,
@@ -146,10 +149,8 @@ pub struct Chat {
     fills: HashMap<SharedString, Fill>,
     /// The steps of the AI and the number of the current one.
     steps: Option<(Vec<SharedString>, usize)>,
-    /// What the session has changed since its start.
-    pub total: Option<Total>,
-    /// Number of a new state of the files that the next end names.
-    saved: Option<i64>,
+    /// A new state of the files for the next end: its number and how many files are different.
+    saved: Option<(i64, usize)>,
     /// When the last turn began and ended.
     times: (i64, i64),
     /// The user went back with this entry, and the history is on its way again. What comes before that is old.
@@ -185,6 +186,14 @@ fn render_code(id: (&'static str, usize), text: &SharedString, change: bool, bad
         };
         div().text_color(color).child(SharedString::from(line.to_owned()))
     }))
+}
+
+/// A text of an AI, whose links to servers in the VM open there.
+pub fn linked(text: &Entity<TextViewState>, maisbot: &WeakEntity<Maisbot>) -> TextView {
+    let maisbot = maisbot.clone();
+    TextView::new(text).selectable(true).on_link_click(move |url, _, window, cx| {
+        _ = maisbot.update(cx, |this, cx| this.follow_link(url, window, cx));
+    })
 }
 
 /// Added and removed lines in their colors.
@@ -283,9 +292,10 @@ fn render_step(
 }
 
 impl Chat {
-    pub fn new(session: String) -> Self {
+    pub fn new(session: String, id: i64) -> Self {
         let list = ListState::new(0, ListAlignment::Bottom, px(400.));
         Self {
+            id,
             session,
             last: 0,
             items: Vec::new(),
@@ -297,18 +307,17 @@ impl Chat {
             named: Default::default(),
             fills: HashMap::new(),
             steps: None,
-            total: None,
             saved: None,
             times: (0, 0),
             again: None,
         }
     }
 
-    /// An empty one for the same session if the user went back before something that is shown.
+    /// An empty one for the same chat if the user went back before something that is shown.
     pub fn after(&self, record: &Record) -> Option<Self> {
         let Entry::Back { to } = record.entry else { return None };
         let shown = self.items.iter().any(|item| matches!(item, Item::User { seq, .. } if *seq == to));
-        shown.then(|| Self { again: Some(record.seq), ..Self::new(self.session.clone()) })
+        shown.then(|| Self { again: Some(record.seq), ..Self::new(self.session.clone(), self.id) })
     }
 
     /// Text, pictures and documents of a message.
@@ -379,6 +388,10 @@ impl Chat {
             self.items.remove(ix);
             self.list.splice(ix..ix + 1, 0);
         }
+    }
+
+    pub fn has_talk(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, Item::User { .. }))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -530,15 +543,13 @@ impl Chat {
                 return self.answer(Some(&id), if allowed { Answer::Allowed } else { Answer::Refused });
             }
             Entry::Waiting { reason } => line("waiting", reason, false),
-            Entry::Saved { number, total, .. } => {
-                self.total = total.or(self.total);
+            Entry::Saved { number, files, .. } => {
                 // It is stored right after the turn.
-                let state = format!(" · {} {number}", language.get("state"));
-                if let Some(Item::End { about, .. }) = self.items.last_mut() {
-                    *about = format!("{about}{state}").into();
+                if let Some(Item::End { saved, .. }) = self.items.last_mut() {
+                    *saved = Some((number, files));
                     return self.redraw(self.items.len() - 1);
                 }
-                self.saved = Some(number);
+                self.saved = Some((number, files));
                 return;
             }
             Entry::Note { text } => line("", text, false),
@@ -547,9 +558,7 @@ impl Chat {
                     self.fills.insert(self.ai.clone(), fill);
                 }
                 // A copied one has no usage.
-                let about = (usage.output > 0).then(|| format!("{took} · {} Tokens", short(usage.output)));
-                let state = self.saved.take().map(|number| format!("{} {number}", language.get("state")));
-                let about = about.into_iter().chain(state).collect::<Vec<_>>().join(" · ");
+                let about = if usage.output > 0 { format!("{took} · {} Tokens", short(usage.output)) } else { String::new() };
                 return self.end(about, format!("{} → {} Tokens", short(usage.input), short(usage.output)), false);
             }
             Entry::Failed { error } => return self.end(format!("{}: {error}", language.get("failed")), String::new(), true),
@@ -603,8 +612,9 @@ impl Chat {
             Item::Text { seq, source, .. } if *seq > 0 => Some((*seq, source.clone())),
             _ => None,
         });
-        if answer.is_some() || !about.is_empty() {
-            self.push(Item::End { answer, about: about.into(), tokens: tokens.into(), bad });
+        let saved = self.saved.take();
+        if answer.is_some() || !about.is_empty() || saved.is_some() {
+            self.push(Item::End { answer, about: about.into(), tokens: tokens.into(), bad, saved });
         }
     }
 
@@ -673,7 +683,7 @@ impl Chat {
                                     .gap_2()
                                     .rounded(scaled(10.))
                                     .bg(theme.muted)
-                                    .when(!source.is_empty(), |message| message.child(TextView::new(text).selectable(true)))
+                                    .when(!source.is_empty(), |message| message.child(linked(text, &maisbot)))
                                     .when(!documents.is_empty(), |message| {
                                         message.child(documents::buttons(ix, &session, documents, language, &maisbot))
                                     })
@@ -692,10 +702,8 @@ impl Chat {
                             ),
                     )
                     .into_any_element(),
-                Item::Text { text, .. } => {
-                    row.child(div().w_full().child(TextView::new(text).selectable(true))).into_any_element()
-                }
-                Item::End { answer, about, tokens, bad } => {
+                Item::Text { text, .. } => row.child(div().w_full().child(linked(text, &maisbot))).into_any_element(),
+                Item::End { answer, about, tokens, bad, saved } => {
                     let buttons = answer.clone().map(|(seq, source)| {
                         let (maisbot, copied) = (maisbot.clone(), source.clone());
                         let state = reading.filter(|(entry, _)| *entry == seq);
@@ -717,7 +725,18 @@ impl Chat {
                         about.when(*bad, |line| line.text_sm().text_color(theme.danger)).when(!tokens.is_empty(), |line| {
                             line.tooltip(move |window, cx| Tooltip::new(tokens.clone()).build(window, cx))
                         });
-                    row.pb_2().child(h_flex().w_full().gap_2().children(buttons).child(about)).into_any_element()
+                    let changed = saved.filter(|(_, files)| *files > 0 && ways.files).map(|(number, files)| {
+                        let maisbot = maisbot.clone();
+                        let button = Button::new(("changed", ix)).xsmall().outline().icon(Icon::new(IconName::FileDiff));
+                        let button = button.label(language.count("n_changed", files));
+                        let button = button.tooltip(format!("{} {number}", language.get("state")));
+                        let button = button.on_click(move |_, window, cx| {
+                            _ = maisbot.update(cx, |this, cx| this.show_state(number, window, cx));
+                        });
+                        div().flex_none().child(button)
+                    });
+                    let line = h_flex().w_full().gap_2().flex_wrap().children(buttons).children(changed).child(about);
+                    row.pb_2().child(line).into_any_element()
                 }
                 Item::Tools { steps, open } => {
                     let quiet = steps.iter().filter(|step| !step.changes()).count();
