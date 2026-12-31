@@ -451,6 +451,7 @@
   "push": "Push now",
   "push_to_main": "This goes straight to the main branch.",
   "pushed_to": "Pushed to the branch",
+  "quoted": "“{}”",
   "read_aloud": "Read aloud",
   "read_only": "Only to look at",
   "read_stop": "Stop reading",

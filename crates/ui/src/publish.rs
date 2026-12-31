@@ -57,7 +57,7 @@ impl Publish {
             let (text, hint) = (text.to_owned(), hint.to_owned());
             cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(text))
         };
-        let address = field(address, "https://github.com/name/projekt");
+        let address = field(address, "https://github.com/name/project");
         let (key, name, email, branch, message) = (field("", ""), field("", ""), field("", ""), field("", ""), field("", ""));
         key.update(cx, |state, cx| state.set_masked(true, window, cx));
         let about = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8));

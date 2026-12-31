@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn the_head_is_not_shown_twice() {
-        assert_eq!(body("---\nname: a\n---\n\n# Titel\n---\nx"), "# Titel\n---\nx");
-        assert_eq!(body("# Titel"), "# Titel");
+        assert_eq!(body("---\nname: a\n---\n\n# Title\n---\nx"), "# Title\n---\nx");
+        assert_eq!(body("# Title"), "# Title");
     }
 }

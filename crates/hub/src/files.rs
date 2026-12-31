@@ -611,15 +611,15 @@ mod tests {
             String::from_utf8(finish(files.git(&place, args), input).await.unwrap()).unwrap().trim().to_owned()
         };
         run(&["init", "-q", "--bare"], b"").await;
-        let text = run(&["hash-object", "-w", "--stdin"], "größer\n".as_bytes()).await;
+        let text = run(&["hash-object", "-w", "--stdin"], "café\n".as_bytes()).await;
         let binary = run(&["hash-object", "-w", "--stdin"], b"a\0b").await;
         let tree = run(&["mktree"], format!("100644 blob {text}\t--a b.txt\n100644 blob {binary}\tb\n").as_bytes()).await;
         assert_eq!(files.list(&place, &tree).await.unwrap(), ["--a b.txt", "b"]);
-        assert_eq!(files.read(&place, &tree, "--a b.txt", 100).await.unwrap().as_deref(), Some("größer\n"));
+        assert_eq!(files.read(&place, &tree, "--a b.txt", 100).await.unwrap().as_deref(), Some("café\n"));
         for (path, limit) in [("--a b.txt", 3), ("b", 100), ("missing", 100), ("../x", 100)] {
             assert_eq!(files.read(&place, &tree, path, limit).await.unwrap(), None, "{path}");
         }
-        assert!(String::from_utf8(files.diff(&place, "", &tree).await.unwrap()).unwrap().contains("+größer"));
+        assert!(String::from_utf8(files.diff(&place, "", &tree).await.unwrap()).unwrap().contains("+café"));
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

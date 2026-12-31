@@ -2,10 +2,7 @@
 //! has the colors of the app. Elsewhere the system draws the frame.
 use gpui_kit::{prelude::*, *};
 
-use crate::{
-    app::{BAR, Maisbot},
-    look::scaled,
-};
+use crate::app::Maisbot;
 
 const OWN: bool = cfg!(target_os = "macos");
 /// Room for the three buttons of the window.
@@ -30,6 +27,7 @@ pub fn options() -> WindowOptions {
 /// Puts the buttons of the window into the middle of the bar, which grows with the text.
 #[cfg(target_os = "macos")]
 pub fn place_buttons(size: Pixels, window: &Window) {
+    use crate::{app::BAR, look::scaled};
     /// Height of one of them.
     const BUTTON: f32 = 14.;
     let height = scaled(BAR).to_pixels(size);

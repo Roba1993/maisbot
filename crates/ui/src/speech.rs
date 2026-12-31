@@ -362,9 +362,9 @@ mod tests {
 
     #[test]
     fn said_text_follows_written_text() {
-        assert_eq!(joined("", "Hallo."), "Hallo.");
-        assert_eq!(joined("Bitte", "prüfe das."), "Bitte prüfe das.");
-        assert_eq!(joined("Bitte\n", "prüfe das."), "Bitte\nprüfe das.");
-        assert_eq!(joined("Bitte", ""), "Bitte");
+        assert_eq!(joined("", "Hello."), "Hello.");
+        assert_eq!(joined("Please", "check this."), "Please check this.");
+        assert_eq!(joined("Please\n", "check this."), "Please\ncheck this.");
+        assert_eq!(joined("Please", ""), "Please");
     }
 }

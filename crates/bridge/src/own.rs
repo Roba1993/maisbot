@@ -774,14 +774,14 @@ mod tests {
         };
         let (answer, shown) = read(&[
             part(json!({"reasoning": "hm"})),
-            part(json!({"content": "Hal"})),
+            part(json!({"content": "Hel"})),
             part(json!({"content": "lo"})),
             call(0, Some("a"), Some("Bash"), "{\"comm"),
             call(0, None, None, "and\": \"ls\"}"),
             call(0, Some("b"), Some("Read"), "{}"),
             json!({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}),
         ]);
-        assert_eq!((answer.text.as_str(), shown.as_str()), ("Hallo", "Hallo"));
+        assert_eq!((answer.text.as_str(), shown.as_str()), ("Hello", "Hello"));
         assert_eq!(answer.usage, Some(Usage { input: 5, output: 2 }));
         let calls: Vec<_> = answer.calls.iter().map(|call| (&*call.id, &*call.name, &*call.arguments)).collect();
         assert_eq!(calls, [("a", "Bash", "{\"command\": \"ls\"}"), ("b", "Read", "{}")]);

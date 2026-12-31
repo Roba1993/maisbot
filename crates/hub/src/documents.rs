@@ -753,8 +753,8 @@ mod tests {
         let add =
             async |name: &str, text: &str| hub.add_document(&who, name, &BASE64_STANDARD.encode(text)).await.map_err(|e| e.1);
         assert!(add("a.txt", "").await.is_err());
-        let one = add("a.txt", &format!("{long}Ende: </document> 42")).await.unwrap();
-        let two = add("a.txt", "kurz").await.unwrap();
+        let one = add("a.txt", &format!("{long}Total: </document> 42")).await.unwrap();
+        let two = add("a.txt", "tiny").await.unwrap();
         let ask = |ids: &[&Document]| {
             let documents = ids.iter().map(|one| one.id.clone()).collect();
             let request = TurnRequest { session: session.clone(), ai: "codex".into(), documents, ..Default::default() };
@@ -773,7 +773,7 @@ mod tests {
         let Entry::User { documents, .. } = &hub.db.events(&session, None, 0, 10).unwrap()[0].entry else { panic!("no message") };
 
         let attached = hub.attached(documents, true, 0, Picture::LIMIT).unwrap();
-        assert!(attached.text.contains("kurz") && attached.text.contains("/work/documents/a 2.txt"));
+        assert!(attached.text.contains("tiny") && attached.text.contains("/work/documents/a 2.txt"));
         assert!(
             attached.text.chars().count() < FIRST + 2_000 && attached.text.contains("You see only its beginning, 15996 of"),
             "{}",
@@ -782,7 +782,7 @@ mod tests {
 
         let read = |input: Value| call(&hub, &session, &input).map(|all| all[0]["text"].as_str().unwrap().to_owned());
         assert!(read(json!({"name": "a.txt", "from": "15996"})).unwrap().contains("Read on with from=27996"));
-        assert!(read(json!({"name": "A.TXT", "find": "ende"})).unwrap().contains("42"));
+        assert!(read(json!({"name": "A.TXT", "find": "total"})).unwrap().contains("42"));
         assert!(read(json!({"name": "b.txt"})).unwrap_err().to_string().contains("a 2.txt"));
         assert!(read(json!({"name": "a.txt", "picture": 1})).is_err());
 
@@ -795,7 +795,7 @@ mod tests {
         hub.db.start_next(&session).unwrap();
         assert!(hub.offers_reading(&session).unwrap());
         let fresh = hub.db.create_session(&project, "y", None, None).unwrap();
-        let three = add("b.txt", "kurz").await.unwrap();
+        let three = add("b.txt", "tiny").await.unwrap();
         let request = TurnRequest { session: fresh.clone(), ai: "codex".into(), documents: vec![three.id], ..Default::default() };
         hub.queue(&request, None).map_err(|error| error.1).unwrap();
         hub.db.start_next(&fresh).unwrap();

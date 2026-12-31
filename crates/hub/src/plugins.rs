@@ -630,8 +630,8 @@ fn on_time() -> Any | Error { ret maisbot::log("time"); }
         ] {
             Plugins::default().load(&stored("u", source)).await.unwrap();
         }
-        let readme = include_str!("../../../README.md").split("```exs\n").nth(1).unwrap().split("```").next().unwrap();
-        Plugins::default().load(&stored("u", readme)).await.unwrap();
+        let example = include_str!("../../../docs/tools.md").split("```exs\n").nth(1).unwrap().split("```").next().unwrap();
+        Plugins::default().load(&stored("u", example)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

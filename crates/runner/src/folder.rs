@@ -1134,7 +1134,7 @@ mod tests {
         lab.git(&["commit", "-qm", "first"]);
         lab.git(&["tag", "v1"]);
         lab.write("a.txt", "zwei\r\n");
-        lab.write("größe.txt", "neu");
+        lab.write("café.txt", "new");
         lab.write("ignored", "x");
         lab.write(".env", "x");
         lab.write(".env.example", "x");
@@ -1164,7 +1164,7 @@ mod tests {
         run(git(&hub.0, None, &["index-pack", "--stdin", "--strict"]), &pack).unwrap();
         run(git(&hub.0, None, &["rev-list", "--objects", &state.commit]), b"").unwrap();
         assert_eq!(show("a.txt"), b"zwei\r\n");
-        assert_eq!(show("größe.txt"), b"neu");
+        assert_eq!(show("café.txt"), b"new");
 
         // Unchanged: the same commit and nothing new to send.
         let tree = line(run(git(&hub.0, None, &["rev-parse", &format!("{}^{{tree}}", state.commit)]), b"").unwrap());

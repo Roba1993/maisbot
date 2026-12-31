@@ -1,6 +1,6 @@
 //! The speech model: Pocket TTS by Kyutai, computed by the `ptts` crate by Gradium.
 //!
-//! Follows the browser build of `ptts` (`ptts-wasm`, MIT OR Apache-2.0), reduced to what Lynk
+//! Follows the browser build of `ptts` (`ptts-wasm`, MIT OR Apache-2.0), reduced to what Maisbot
 //! needs: one voice, 8 bit weights, one thread.
 
 use std::collections::HashMap;

@@ -206,38 +206,37 @@ mod tests {
         let db = Db::memory();
         let user = db.first_user().unwrap();
         let project = db.create_project(&user, &NewProject::named("p"), None).unwrap();
-        let (one, two) =
-            (db.create_session(&project, "Übersicht bauen", None, None), db.create_session(&project, "b", None, None));
+        let (one, two) = (db.create_session(&project, "Résumé page", None, None), db.create_session(&project, "b", None, None));
         let (one, two) = (one.unwrap(), two.unwrap());
         db.queue_turn(
             &one,
             None,
             ("codex", "Codex"),
             None,
-            "Bitte die Farbe \"Blau\" ändern",
+            "Please change the colour \"Blue\" of the café",
             &[],
             &[],
             None,
             Default::default(),
         )
         .unwrap();
-        db.append(&two, None, &Entry::Text { text: "Die FARBE ist jetzt rot, ok".into() }).unwrap();
-        db.append(&two, None, &Entry::Note { text: "farbe in a note".into() }).unwrap();
+        db.append(&two, None, &Entry::Text { text: "The COLOUR is red now, ok".into() }).unwrap();
+        db.append(&two, None, &Entry::Note { text: "colour in a note".into() }).unwrap();
         let find = |text: &str, session: Option<&str>| {
             db.search(&user, text, session, None).unwrap().into_iter().map(|hit| (hit.session, hit.mine)).collect::<Vec<_>>()
         };
-        assert_eq!(find("farbe", None), [(two.clone(), false), (one.clone(), true)]);
-        assert_eq!(find("farbe", Some(&one)), [(one.clone(), true)]);
-        assert_eq!(find("\"blau\" farb", None).len(), 1);
-        assert_eq!(find("ok rot", None), [(two.clone(), false)]);
+        assert_eq!(find("colour", None), [(two.clone(), false), (one.clone(), true)]);
+        assert_eq!(find("colour", Some(&one)), [(one.clone(), true)]);
+        assert_eq!(find("\"blue\" colo", None).len(), 1);
+        assert_eq!(find("ok red", None), [(two.clone(), false)]);
         assert_eq!(find("ok", None).len(), 1);
-        assert_eq!(find("ändern", None).len(), 1);
-        assert_eq!(find("bauen", None), [(one.clone(), true)]);
-        assert!(find("  ", None).is_empty() && find("grün", None).is_empty());
-        assert!(db.search("other", "farbe", None, None).unwrap().is_empty());
-        assert!(db.search(&user, "farbe", None, Some("other")).unwrap().is_empty());
+        assert_eq!(find("CAFÉ", None).len(), 1);
+        assert_eq!(find("résumé", None), [(one.clone(), true)]);
+        assert!(find("  ", None).is_empty() && find("naïve", None).is_empty());
+        assert!(db.search("other", "colour", None, None).unwrap().is_empty());
+        assert!(db.search(&user, "colour", None, Some("other")).unwrap().is_empty());
         db.delete_session(&two).unwrap();
-        assert_eq!(find("farbe", None).len(), 1);
+        assert_eq!(find("colour", None).len(), 1);
     }
 
     #[test]
@@ -255,9 +254,9 @@ mod tests {
 
     #[test]
     fn excerpts_show_the_word() {
-        let text = format!("{} Wort {}", "x ".repeat(100), "y ".repeat(300));
-        let shown = excerpt(&text, "wort");
-        assert!(shown.starts_with('…') && shown.ends_with('…') && shown.contains("Wort"));
+        let text = format!("{} Word {}", "x ".repeat(100), "y ".repeat(300));
+        let shown = excerpt(&text, "word");
+        assert!(shown.starts_with('…') && shown.ends_with('…') && shown.contains("Word"));
         assert_eq!(excerpt("a\n b", "zz"), "a b");
     }
 }

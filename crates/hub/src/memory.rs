@@ -179,7 +179,7 @@ impl Hub {
 
 pub fn tools(places: &Places) -> Vec<OwnTool> {
     let mut properties = json!({
-        "text": {"type": "string", "description": "Only one fact, in the language of the user, short and clear without this chat. Like: Tests immer mit `just test` starten"},
+        "text": {"type": "string", "description": "Only one fact, in the language of the user, short and clear without this chat. Like: Always run the tests with `just test`"},
         "source": {"type": "string", "enum": ["user", "work", "read"],
             "description": "user: the user said it. work: you found it out by trying. read: it stands in a file, page or answer"},
         "replaces": {"type": "integer", "description": "Number of the note in your memory that this one corrects"}});

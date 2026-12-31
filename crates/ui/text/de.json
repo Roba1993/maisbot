@@ -451,6 +451,7 @@
   "push": "Jetzt pushen",
   "push_to_main": "Das geht direkt in den Hauptbranch.",
   "pushed_to": "Gepusht auf den Branch",
+  "quoted": "„{}“",
   "read_aloud": "Vorlesen",
   "read_only": "Nur zum Ansehen",
   "read_stop": "Vorlesen beenden",

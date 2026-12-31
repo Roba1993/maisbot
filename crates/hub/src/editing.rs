@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn only_files_of_the_project_can_be_written() {
-        for good in ["a", "src/a b.rs", ".gitignore", "a/.github/x", "-x", "größe.md"] {
+        for good in ["a", "src/a b.rs", ".gitignore", "a/.github/x", "-x", "café.md"] {
             assert!(check_path(good).is_ok(), "{good}");
         }
         for bad in ["", "/etc/passwd", "../a", "a/../../b", "a//b", "a/", "./a", ".git/config", "a/.GIT/hooks/x", "a\nb"] {

@@ -166,7 +166,7 @@ impl Maisbot {
                     return row.child(self.render_memory_form(cx));
                 }
                 let mut about = vec![text(if note.ai { "memory_ai" } else { "memory_you" })];
-                about.extend(note.from.as_ref().filter(|_| note.ai).map(|title| format!("„{title}“").into()));
+                about.extend(note.from.as_ref().filter(|_| note.ai).map(|title| text("quoted").replace("{}", title).into()));
                 about.push(ago(note.at, self.language));
                 let id = note.id;
                 let buttons =
