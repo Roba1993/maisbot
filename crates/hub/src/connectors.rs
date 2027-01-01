@@ -147,7 +147,7 @@ impl Permissions {
 }
 
 /// `Name: value`, or only the value of `Authorization: Bearer`.
-fn header(secret: &str) -> Result<(HeaderName, HeaderValue)> {
+pub fn header(secret: &str) -> Result<(HeaderName, HeaderValue)> {
     let (name, value) = match secret.split_once(": ") {
         Some((name, value)) if !name.contains(' ') => (name, value.trim().to_owned()),
         _ => ("authorization", format!("Bearer {}", secret.trim())),

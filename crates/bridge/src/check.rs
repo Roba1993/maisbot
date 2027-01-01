@@ -71,6 +71,8 @@ enum Case {
     /// Without a VM.
     Chat,
     OwnChat,
+    /// Nothing but the search of the provider.
+    Search,
 }
 
 impl Case {
@@ -79,7 +81,7 @@ impl Case {
     }
 
     fn is_chat(self) -> bool {
-        matches!(self, Self::Chat | Self::OwnChat)
+        matches!(self, Self::Chat | Self::OwnChat | Self::Search)
     }
 }
 
@@ -257,12 +259,14 @@ fn judge(agent: Agent, case: Case, seen: &Seen, end: &AgentEvent, secret: &str, 
     ensure!(!names.is_empty(), "the list of its tools was not found");
     let known = |name: &String| match agent {
         _ if case.is_own() => OWN_TOOLS.contains(&name.as_str()) && !(case.is_chat() && crate::tools::is_known(name)),
+        Agent::Claude if case == Case::Search => !name.starts_with("mcp__") && crate::claude::is_ours(name, true),
         Agent::Claude if case == Case::Chat => {
-            !name.strip_prefix("mcp__hub__").is_some_and(crate::tools::is_known) && crate::claude::is_ours(name, true)
+            !name.strip_prefix("mcp__hub__").is_some_and(crate::tools::is_known) && crate::claude::is_ours(name, false)
         }
-        Agent::Claude => crate::claude::is_ours(name, case != Case::Usual),
+        Agent::Claude => crate::claude::is_ours(name, false),
         // The search of its provider, which some models get from Codex and others there.
-        Agent::Codex if case == Case::Chat && name == "web_search" => true,
+        Agent::Codex if case == Case::Search && name == "web_search" => true,
+        Agent::Codex if case == Case::Search && name.starts_with("mcp__") => false,
         Agent::Codex if case == Case::Chat && name.ends_with("__Bash") => false,
         Agent::Codex => name.starts_with("mcp__hub__") || CODEX_TOOLS.contains(&name.as_str()),
     };
@@ -369,6 +373,7 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
         rules: None,
         tools: Some("1".into()),
         web: case != Case::Usual,
+        search: Default::default(),
         effort: None,
         plan: false,
         summarize: false,
@@ -385,12 +390,18 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
         }
     };
     let (to, mut events) = mpsc::unbounded_channel();
-    tokio::time::timeout(
-        TIME,
-        run(settings.clone(), codex, Arc::new(Own::new(&settings)?), offers, turn, Events { turn: 1, to }),
-    )
-    .await
-    .context("it took too long")?;
+    let send = Events { turn: 1, to };
+    let work = async {
+        match agent {
+            Agent::Claude if case == Case::Search => claude::turn(&settings, &turn, None, &send).await,
+            Agent::Codex if case == Case::Search => codex.turn(&turn, None, &send).await,
+            _ => {
+                run(settings.clone(), codex, Arc::new(Own::new(&settings)?), offers, turn, send).await;
+                Ok(())
+            }
+        }
+    };
+    tokio::time::timeout(TIME, work).await.context("it took too long")??;
     let mut end = None;
     while let Ok(message) = events.try_recv() {
         if matches!(message.event, AgentEvent::Done { .. } | AgentEvent::Failed { .. }) {
@@ -400,7 +411,7 @@ async fn one(agent: Agent, model: Option<&str>, case: Case, folder: &Path, progr
     let paths = match agent {
         _ if case == Case::OwnChat => vec!["tool check".into()],
         _ if own => vec![print, format!("cat -- {}", file.display()), patch, "tool check".into()],
-        _ if case == Case::Chat => Vec::new(),
+        _ if matches!(case, Case::Chat | Case::Search) => Vec::new(),
         Agent::Codex => vec![echo, patch],
         Agent::Claude => vec![echo],
     };
@@ -420,16 +431,22 @@ pub async fn check(claude: PathBuf, codex: PathBuf) -> Result<()> {
         (Agent::Codex, Some("unknown:7b".into()), Case::Own),
         (Agent::Codex, Some("unknown:7b".into()), Case::OwnChat),
     ];
-    waiting.extend([Agent::Claude, Agent::Codex].map(|agent| (agent, None, Case::Chat)));
+    for case in [Case::Chat, Case::Search] {
+        waiting.extend([Agent::Claude, Agent::Codex].map(|agent| (agent, None, case)));
+    }
     while let Some((agent, model, case)) = waiting.pop() {
         let name = match case {
             Case::Usual => model.as_deref().unwrap_or("usual model"),
             Case::Own => "own agent",
             Case::OwnChat => "own agent without a VM",
             Case::Chat => "chat without a VM",
+            Case::Search => "web search",
         };
         let agent_name = if case.is_own() { "Maisbot".into() } else { format!("{agent:?}") };
-        println!("{agent_name}, {name} {}", model.as_deref().filter(|_| case == Case::Chat).unwrap_or_default());
+        println!(
+            "{agent_name}, {name} {}",
+            model.as_deref().filter(|_| matches!(case, Case::Chat | Case::Search)).unwrap_or_default()
+        );
         let place = folder.join(rand::random::<u32>().to_string());
         std::fs::create_dir(&place)?;
         match one(agent, model.as_deref(), case, &place, (claude.clone(), codex.clone())).await {

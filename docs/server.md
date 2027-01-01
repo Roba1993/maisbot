@@ -91,6 +91,19 @@ The same logins without the interface: `docker compose exec maisbot maisbot-logi
 
 The volume `data` holds the history, the logins of the AIs and the keys of tools and model servers. Treat copies of it as secret.
 
+## Web search
+
+`compose.yaml` also starts [SearXNG](https://docs.searxng.org), which asks several search engines at once. Only Maisbot reaches
+it. The download has about 100 MB, and it needs about 110 MB of memory. Its settings are in `settings.yml` in the volume `searxng`, and your changes there stay. The
+search engines see the address of your server and sometimes refuse it for a while, above all in data centers.
+
+Wikipedia, Wikidata and OpenStreetMap want to know whom to contact about a program that asks them, so SearXNG leaves them out at
+first; pages of Wikipedia still come through the other search engines. To add them, set `SEARXNG_CONTACT_URL` for the service
+`searxng`, such as `https://example.com/contact`.
+
+If you still use an older `compose.yaml`, copy the service `searxng`, its volume and `MAISBOT_SEARXNG` from the new one. You can
+also use any other installation, or Claude or Codex: under *Tools* you choose [who searches](usage.md#web-search).
+
 ## Settings
 
 All of them are in `compose.yaml` under `environment`.
@@ -101,6 +114,7 @@ All of them are in `compose.yaml` under `environment`.
 | `MAISBOT_WEB_URL` | Second address, for web pages from the VMs | none; on `localhost` `web.localhost` |
 | `MAISBOT_BEHIND_PROXY` | 1: take the addresses of visitors from the proxy | 0 |
 | `MAISBOT_MAX_AGENTS` | Agents that may work at the same time; more tasks wait | 8 |
+| `MAISBOT_SEARXNG` | SearXNG that searches as long as nobody chooses another search | none; in `compose.yaml` the service `searxng` |
 | `MAISBOT_VOICE_URL` | Folder with the voice models; `""` turns the voice off | `https://blob.exolynk.com/voice` |
 
 ## Backup

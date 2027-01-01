@@ -457,6 +457,7 @@ impl Maisbot {
                 .gap_3()
                 .child(self.hint(text("connectors_hint"), cx))
                 .child(web)
+                .children(self.render_search(cx))
                 .children(rows)
                 .child(h_flex().gap_2().flex_wrap().children(buttons)),
         )

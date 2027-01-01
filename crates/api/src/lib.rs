@@ -1040,6 +1040,27 @@ pub struct ToolInfo {
 /// Searching the web and reading pages. It is always there and has no connector.
 pub const WEB: &str = "web";
 
+/// Who searches the web. It is the same for all AIs of the hub.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchWith {
+    /// An installation of SearXNG, which the hub asks itself.
+    #[default]
+    Searxng,
+    /// The search of a provider, used by its agent in a small task of its own.
+    Claude,
+    Codex,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearch {
+    pub with: SearchWith,
+    /// Of SearXNG. It stays while somebody else searches.
+    pub address: Option<String>,
+    /// Whether there is a key for SearXNG.
+    pub secret: bool,
+}
+
 /// What AIs keep for later sessions. It is switched like a tool.
 pub const MEMORY: &str = "memory";
 
@@ -1197,6 +1218,9 @@ pub struct Overview {
     pub ais: Vec<Ai>,
     /// Whether the user may change the AIs.
     pub manages_ais: bool,
+    /// Only for who may change it.
+    #[serde(default)]
+    pub search: Option<WebSearch>,
     pub limits: Vec<Limit>,
     /// What agents may use besides the VM, `WEB` first.
     #[serde(default)]
@@ -1261,7 +1285,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 37;
+pub const API_VERSION: u32 = 38;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1660,6 +1684,16 @@ pub enum Call {
         ai: Ai,
         secret: Option<String>,
     },
+    /// `secret` replaces the stored key; an empty text removes it.
+    SaveSearch {
+        search: WebSearch,
+        secret: Option<String>,
+    },
+    /// Searches with SearXNG for a try. Like `SaveSearch`, but nothing is stored. Answered by `Reply::Searched`.
+    TestSearch {
+        search: WebSearch,
+        secret: Option<String>,
+    },
     /// Starts a login at the provider of an AI; `Ai::login` shows how it goes on.
     LogInAi {
         id: String,
@@ -1845,6 +1879,8 @@ pub enum Reply {
     Connectors(Vec<Connector>),
     Link(String),
     Models(Vec<String>),
+    /// How many pages were found.
+    Searched(usize),
     Tools(Vec<ToolInfo>),
     Server(ServerCheck),
     ServerLog(Vec<ServerRun>),

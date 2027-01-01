@@ -128,6 +128,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::AwaitLogin { .. }
                                 | Call::AwaitProof
                                 | Call::FindModels { .. }
+                                | Call::TestSearch { .. }
                                 | Call::MoveSession { .. }
                                 | Call::GoBack { .. }
                                 | Call::Fork { .. }
@@ -522,6 +523,11 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             Reply::Nothing
         }
         Call::FindModels { ai, secret } => Reply::Models(hub.find_models(who, &ai, secret).await?),
+        Call::SaveSearch { search, secret } => {
+            hub.save_search(who, search, secret)?;
+            Reply::Nothing
+        }
+        Call::TestSearch { search, secret } => Reply::Searched(hub.test_search(who, &search, secret).await?),
         Call::LogInAi { id, way } => {
             hub.log_in_ai(who, &id, way)?;
             Reply::Nothing
@@ -603,6 +609,7 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
         max_agents: hub.max_agents,
         ais: hub.ais(manages_ais)?,
         manages_ais,
+        search: if manages_ais { Some(hub.search_view()?) } else { None },
         limits: hub.reports.borrow().limits.clone(),
         tasks: hub.db.all_tasks(&who.user)?,
         automations: hub.db.all_automations(&who.user)?,

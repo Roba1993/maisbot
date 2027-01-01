@@ -20,12 +20,12 @@ fn is_no_login(text: &str) -> bool {
     text.len() < 200 && text.contains("Please run /login")
 }
 
-/// Claude Code's own search. It runs at the provider.
+/// Claude Code's own search. It runs at the provider, and only turns that do nothing but search have it.
 const SEARCH: &str = "WebSearch";
 
 /// Whether a tool comes from the bridge or works at the provider. Everything else would work on the server.
-pub fn is_ours(tool: &str, web: bool) -> bool {
-    tool.starts_with("mcp__hub__") || (web && tool == SEARCH)
+pub fn is_ours(tool: &str, searches: bool) -> bool {
+    tool.starts_with("mcp__hub__") || (searches && tool == SEARCH)
 }
 
 /// Events that one line of Claude's output stands for.
@@ -164,7 +164,8 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
             // Claude fills the key in from its environment, so it is not visible in the process list.
             json!({"type": "http", "url": address, "headers": {"Authorization": "Bearer ${MAISBOT_OFFERS_KEY}"}});
     }
-    let (tools, allowed) = if turn.web { (SEARCH, "mcp__hub,WebSearch") } else { ("", "mcp__hub") };
+    let searches = turn.web && offered.is_none();
+    let (tools, allowed) = if searches { (SEARCH, "mcp__hub,WebSearch") } else { ("", "mcp__hub") };
     let mut command = command(settings);
     command
         .args(["-p", "--tools", tools, "--allowedTools", allowed, "--setting-sources", "", "--strict-mcp-config"])
@@ -222,7 +223,7 @@ pub async fn turn(settings: &Settings, turn: &Turn, offered: Option<(&str, &str)
         };
         if message["subtype"] == "init" {
             let tools = message["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
-            if let Some(foreign) = tools.iter().filter_map(Value::as_str).find(|tool| !is_ours(tool, turn.web)) {
+            if let Some(foreign) = tools.iter().filter_map(Value::as_str).find(|tool| !is_ours(tool, searches)) {
                 // Dropping the process ends it before it can use the tool.
                 bail!("this version of Claude Code could work on the server itself with its tool {foreign}; Maisbot stopped it");
             }

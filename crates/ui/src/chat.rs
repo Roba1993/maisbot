@@ -123,8 +123,8 @@ fn tool_name(name: &str) -> Option<&'static str> {
         "Read" => "step_read",
         "Edit" => "step_edit",
         "Write" => "step_write",
-        "WebSearch" | "web_search" => "step_search",
-        "WebFetch" => "step_page",
+        "WebSearch" | "web_search" | "search_web" => "step_search",
+        "WebFetch" | "read_page" => "step_page",
         _ => return None,
     })
 }

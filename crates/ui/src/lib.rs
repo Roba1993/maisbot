@@ -25,6 +25,7 @@ mod pictures;
 mod platform;
 mod publish;
 mod screen;
+mod search;
 mod servers;
 mod services;
 mod size;

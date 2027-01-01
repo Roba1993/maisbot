@@ -21,6 +21,8 @@ services:
       MAISBOT_MAX_AGENTS: 8
       # Folder with the voice models. "" turns the voice off.
       MAISBOT_VOICE_URL: https://blob.exolynk.com/voice
+      # Searches the web for the AIs; see the second service. Under Tools you can choose another one.
+      MAISBOT_SEARXNG: http://searxng:8080
     # For model servers on the same computer.
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -37,5 +39,32 @@ services:
         max-size: 10m
         max-file: "3"
 
+  # A search of your own, which only Maisbot reaches. If you do not want it, remove it together with MAISBOT_SEARXNG.
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: maisbot-searxng
+    restart: unless-stopped
+    # Settings of your own stay. Without them it gets some that also let programs search, not only browsers.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        file=/etc/searxng/settings.yml
+        if [ ! -f "$$file" ]; then
+          key=$$(head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9')
+          printf 'use_default_settings: true\nsearch:\n  formats: [html, json]\nserver:\n  limiter: false\n  secret_key: "%s"\n' "$$key" > "$$file"
+        fi
+        exec /usr/local/searxng/entrypoint.sh
+    volumes:
+      - searxng:/etc/searxng
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
 volumes:
   data:
+  searxng:

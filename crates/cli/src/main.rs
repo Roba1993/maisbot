@@ -101,6 +101,9 @@ maisbot tool login <tool>                           log in at an MCP server
 maisbot tool on|off|usual <tool>|web [--project P|--session S]
                                                   switch it everywhere, or only there; usual: no difference there
 maisbot tool test|log|source|delete <tool>
+maisbot tool search [searxng [<address>]|claude|codex] [--key|--no-key]
+                                                  who searches the web for all AIs; the key is a token, name:password
+                                                  or a header as Name: value
 
 Access
 maisbot access                                      who is logged in, passkeys and last events

@@ -39,6 +39,7 @@ use crate::{
     platform::{self, Connection, Event, Settings},
     publish::{Publish, Step},
     screen::{Screen, key_input},
+    search::SearchView,
     servers::Web,
     services::{self, ServicesView},
     skills::SkillsView,
@@ -175,6 +176,7 @@ pub enum Pending {
     },
     /// With the call, to send it again after the passkey was used.
     Ais(ais::Wanted, Box<Call>),
+    WebSearch(Box<Call>),
     Load,
     Nothing,
 }
@@ -201,6 +203,7 @@ pub struct Maisbot {
     pub access: AccessView,
     pub connectors: ConnectorsView,
     pub ais: AisView,
+    pub search: SearchView,
     pub send: Option<UnboundedSender<String>>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -286,6 +289,7 @@ impl Maisbot {
         let hub = cx.new(|cx| InputState::new(window, cx).default_value(settings.hub.clone()));
         let access = AccessView::new(window, cx);
         let ais = AisView::new(window, cx);
+        let search = SearchView::new(window, cx);
         let message = cx.new(|cx| {
             let state = TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true);
             state.placeholder(language.get("message_hint"))
@@ -322,6 +326,7 @@ impl Maisbot {
             state: State::LoggedOut(None),
             access,
             connectors: ConnectorsView::default(),
+            search,
             ais,
             files: Files::default(),
             other_files: HashMap::new(),
@@ -669,6 +674,7 @@ impl Maisbot {
                 (Some(Pending::Automation), Ok(_)) => self.automations.close(),
                 (Some(Pending::Memory), Ok(_)) => self.memory.close(),
                 (Some(Pending::Services(wanted)), result) => self.services_answer(wanted, result, window, cx),
+                (Some(Pending::WebSearch(call)), result) => self.search_answer(*call, result, window, cx),
                 (Some(Pending::Ais(wanted, call)), result) => self.ais_answer(wanted, *call, result, window, cx),
                 (Some(Pending::Panel), Ok(_)) => self.panel = None,
                 (Some(Pending::Saved), Ok(_)) => {
@@ -1090,6 +1096,7 @@ impl Maisbot {
         }
         if kind == Kind::Connectors {
             self.open_connectors();
+            self.fill_search(window, cx);
         }
         let mut panel = Panel::new(kind, &name, &self.overview, window, cx);
         if let Kind::Session(id) = &panel.kind {

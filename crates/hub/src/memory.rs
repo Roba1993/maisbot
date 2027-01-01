@@ -139,7 +139,7 @@ impl Db {
     fn has_read_others(&self, session: &str) -> Result<bool> {
         self.read(|connection| {
             let sql = "SELECT EXISTS (SELECT 1 FROM events WHERE session = ?1 AND NOT gone AND entry ->> 'type' = 'tool' AND (
-                entry ->> 'name' IN ('WebSearch', 'web_search', 'WebFetch', 'run_tool') OR instr(entry ->> 'name', '__')
+                entry ->> 'name' IN ('WebSearch', 'web_search', 'WebFetch', 'search_web', 'read_page', 'run_tool') OR instr(entry ->> 'name', '__')
                 OR instr(entry ->> 'detail', '://') OR instr(entry ->> 'detail', 'maisbot ')
                 OR instr(entry ->> 'more', '://') OR instr(entry ->> 'more', 'maisbot ')))
                 OR EXISTS (SELECT 1 FROM documents WHERE session = ?1)";
@@ -305,7 +305,7 @@ mod tests {
         let session = hub.db.create_session(&hub.db.chats(&who.user).unwrap(), "x", None, None).unwrap();
         let asks = |source: &str| question(&hub, &session, REMEMBER, &json!({"text": "a", "source": source})).unwrap().is_some();
         assert!(asks("read") && asks("?") && !asks("user") && !asks("work"));
-        let page = Entry::Tool { name: "WebFetch".into(), detail: String::new(), id: String::new(), more: String::new() };
+        let page = Entry::Tool { name: "search_web".into(), detail: String::new(), id: String::new(), more: String::new() };
         hub.db.append(&session, None, &page).unwrap();
         assert!(asks("user"));
     }

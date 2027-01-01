@@ -317,6 +317,7 @@ impl Maisbot {
     pub fn drop_proof(&mut self) {
         (self.access.proof, self.access.busy) = (None, false);
         self.ais_idle();
+        self.search.busy = false;
         if let Some(panel) = &mut self.panel {
             panel.busy = false;
         }

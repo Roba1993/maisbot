@@ -15,14 +15,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use maisbot_protocol::{Local, LocalHello, ToolResult, ToolSpec, Turn};
+use maisbot_protocol::{Local, LocalHello, SearchWith, ToolResult, ToolSpec, Turn};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, UnixStream};
 
 use crate::{
     Settings,
     tools::{self, Vm},
-    web::Web,
+    web::{SEARCH, Web},
 };
 
 /// Files are written through this.
@@ -51,8 +51,7 @@ struct Running {
     web: bool,
     /// Whether files may not change yet.
     plan: bool,
-    /// Whether the agent cannot search itself.
-    search: bool,
+    search: SearchWith,
 }
 
 /// Lets a chat use the tools as long as its turn runs.
@@ -87,7 +86,7 @@ impl Offers {
             hub: turn.tools.is_some(),
             web: turn.web,
             plan: turn.plan,
-            search: turn.server.is_some(),
+            search: turn.search,
         };
         if !running.machine && !running.hub && !running.web {
             return None;
@@ -125,7 +124,7 @@ async fn list(socket: &Path, turn: Running) -> Result<Vec<Value>> {
     let token = turn.token;
     let tools: Vec<ToolSpec> = if turn.hub { request(socket, LocalHello::Tools { token }).await? } else { Vec::new() };
     let machine = if turn.machine { tools::tools() } else { Vec::new() };
-    let web = if turn.web { Web::tools(turn.search) } else { Vec::new() };
+    let web = if turn.web { Web::tools() } else { Vec::new() };
     let tool = |tool: ToolSpec| {
         let schema: Value = serde_json::from_str(&tool.schema).unwrap_or(json!({"type": "object"}));
         json!({"name": tool.name, "description": tool.description, "inputSchema": schema})
@@ -145,6 +144,12 @@ async fn call(offers: &Offers, turn: Running, name: &str, arguments: &Value) -> 
         if let Some(command) = tools::as_command(name, arguments) {
             return Ok((tools::call(&vm, "Bash", &command).await?, false));
         }
+    }
+    // The hub knows the address and the key.
+    if turn.web && turn.search == SearchWith::Searxng && name == SEARCH {
+        let query = arguments["query"].as_str().context("query is missing")?.to_owned();
+        let result: ToolResult = request(&offers.socket, LocalHello::Search { token: turn.token, query }).await?;
+        return Ok((serde_json::from_str(&result.content)?, result.failed));
     }
     if turn.web
         && let Some(result) = offers.web.call(name, arguments, turn.search).await

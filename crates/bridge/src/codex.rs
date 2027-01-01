@@ -404,8 +404,8 @@ impl Codex {
                 "tool_timeout_sec": TOOL_TIMEOUT.as_secs(), "default_tools_approval_mode": "approve"});
             start["config"]["mcp_servers"] = json!({"hub": hub});
         }
-        if turn.web {
-            // It runs at the provider.
+        if turn.web && offered.is_none() {
+            // A turn that does nothing but search. It runs at the provider.
             start["config"]["web_search"] = json!("live");
         }
         if let Some(model) = &turn.model {

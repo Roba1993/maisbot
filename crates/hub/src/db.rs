@@ -410,7 +410,7 @@ CREATE TABLE server_runs (
 ) STRICT;
 CREATE INDEX server_runs_connector ON server_runs (connector, id);";
 
-const UPDATES: [&str; 29] = [
+const UPDATES: [&str; 30] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -440,6 +440,7 @@ const UPDATES: [&str; 29] = [
     AUTOMATION_VMS,
     SIZES,
     SERVER_RUNS,
+    crate::search::TABLE,
 ];
 
 pub struct Db {

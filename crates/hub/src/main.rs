@@ -29,6 +29,7 @@ mod plugins;
 mod preview;
 mod room;
 mod runner_link;
+mod search;
 mod servers;
 mod services;
 mod skills;
@@ -116,6 +117,8 @@ struct Hub {
     plugins: plugins::Plugins,
     models: Arc<voice::Models>,
     logins: oauth::Logins,
+    /// Address of the SearXNG that came with the hub.
+    searxng: Option<String>,
 }
 
 #[derive(Default)]
@@ -206,7 +209,14 @@ fn random_code() -> String {
 }
 
 impl Hub {
-    fn new(auth: Auth, db: Db, files: Files, models: voice::Models, max_agents: usize) -> Result<Arc<Self>> {
+    fn new(
+        auth: Auth,
+        db: Db,
+        files: Files,
+        models: voice::Models,
+        searxng: Option<String>,
+        max_agents: usize,
+    ) -> Result<Arc<Self>> {
         db.first_user()?;
         let (runners, bridge) = (Default::default(), watch::Sender::new(None));
         Ok(Arc::new(Self {
@@ -224,6 +234,7 @@ impl Hub {
             plugins: Default::default(),
             models: Arc::new(models),
             logins: Default::default(),
+            searxng,
         }))
     }
 
@@ -679,6 +690,14 @@ async fn serve_local(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
             let result = tokio::select! { result = call => result, _ = rx.next::<()>() => return Ok(()) };
             tx.send(&result).await
         }
+        LocalHello::Search { token, query } => {
+            let Some((session, mut alive)) = hub.granted(&token, |grant| (grant.session.clone(), grant.alive.subscribe())) else {
+                return tx.send(&connectors::failure("this turn is over")).await;
+            };
+            let search = hub.search_for(&session, &query);
+            let result = tokio::select! { result = search => result, _ = rx.next::<()>() => return Ok(()), _ = alive.changed() => return Ok(()) };
+            tx.send(&result).await
+        }
     }
 }
 
@@ -930,6 +949,7 @@ async fn main() -> Result<()> {
         Db::open(&data)?,
         Files::new(&data.join("files"))?,
         voice::Models::new(data.join("voice"), env::var("MAISBOT_VOICE_URL").ok()),
+        search::from_env()?,
         max_agents,
     )?;
     let (cut, waiting) = hub.db.recover()?;
@@ -988,6 +1008,7 @@ mod tests {
             Db::memory(),
             Files::new(&folder.join("files")).unwrap(),
             voice::Models::new(folder.join("voice"), Some(String::new())),
+            None,
             8,
         )
         .unwrap();

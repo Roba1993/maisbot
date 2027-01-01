@@ -1,7 +1,8 @@
 //! Tools for the agents: MCP servers, plugins and the hub itself.
 use anyhow::{Context, Result, bail};
 use maisbot_protocol::{
-    AskWhen, Call, Connector, ConnectorTarget, Overview, Reply, Scope, Server, ServerCheck, ServerSecrets, ServerState, Sudo, WEB,
+    AskWhen, Call, Connector, ConnectorTarget, Overview, Reply, Scope, SearchWith, Server, ServerCheck, ServerSecrets,
+    ServerState, Sudo, WEB, WebSearch,
 };
 
 use crate::{
@@ -61,10 +62,56 @@ pub fn list_for(hub: &Hub, session: &str) -> Result<()> {
     Ok(())
 }
 
+fn searcher(search: &WebSearch) -> String {
+    match search.with {
+        SearchWith::Searxng => {
+            let address = search.address.as_deref().map_or("no address yet".into(), plain);
+            format!("with SearXNG, {address}{}", if search.secret { ", with key" } else { "" })
+        }
+        SearchWith::Claude => "with Claude".into(),
+        SearchWith::Codex => "with Codex".into(),
+    }
+}
+
+/// Shows or chooses who searches the web for all AIs.
+fn search(hub: &Hub, args: &mut Vec<String>) -> Result<bool> {
+    let secret = match (flag(args, "--no-key"), flag(args, "--key")) {
+        (true, _) => Some(String::new()),
+        (_, true) => Some(secret("Key for SearXNG: ")?),
+        _ => None,
+    };
+    let mut search = hub.overview()?.search.context("only the owner of the server may change this")?;
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (with, address) = match words[1..] {
+        [] => {
+            println!("{}", searcher(&search));
+            return Ok(true);
+        }
+        ["searxng"] => (SearchWith::Searxng, None),
+        ["searxng", address] => (SearchWith::Searxng, Some(address.to_owned())),
+        ["claude"] => (SearchWith::Claude, None),
+        ["codex"] => (SearchWith::Codex, None),
+        _ => return Ok(false),
+    };
+    search.with = with;
+    search.address = address.or(search.address);
+    if with == SearchWith::Searxng {
+        // Nothing is stored before it works.
+        let test = Call::TestSearch { search: search.clone(), secret: secret.clone() };
+        let Reply::Searched(count) = live::call(hub, test)? else { return unexpected() };
+        println!("connected, {count} {} found", if count == 1 { "page" } else { "pages" });
+    }
+    hub.call(&Call::SaveSearch { search, secret })?;
+    Ok(true)
+}
+
 pub fn list(hub: &Hub) -> Result<()> {
-    let Overview { projects, tools, .. } = hub.overview()?;
+    let Overview { projects, tools, search, .. } = hub.overview()?;
     let web = tools.iter().find(|tool| tool.id == WEB).is_some_and(|tool| tool.on);
     println!("web: searches the web and reads pages{}", if web { "" } else { "  (off)" });
+    if let Some(search) = search {
+        println!("  {}", searcher(&search));
+    }
     for tool in all(hub)? {
         let target = match &tool.target {
             ConnectorTarget::Http(address) => format!("http {address}"),
@@ -266,6 +313,9 @@ pub fn run(hub: &Hub, mut args: Vec<String>) -> Result<bool> {
         println!("{id}");
         // Servers in the VM only start with a task.
         return if in_vm { Ok(true) } else { test(hub, id, yes).map(|()| true) };
+    }
+    if word == "search" {
+        return search(hub, &mut args);
     }
     if word == "change" {
         let Some(name) = args.get(1).cloned() else { return Ok(false) };

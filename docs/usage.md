@@ -149,7 +149,19 @@ Origin and licenses: [crates/voice/NOTICE.md](../crates/voice/NOTICE.md).
 
 ## Web search
 
-All agents search the web and read public pages, also in chats without a VM. Claude and Codex search at their providers.
-Models on your own server have no search, so Claude or Codex does it for them, with a small task of its own that counts
-towards their limits; the words of the search then go to that provider, and one of the two has to be logged in. The
-server fetches the pages itself, but nothing from its own network. In a project whose internet is restricted this is off.
+All AIs search the web and read public pages, also in chats without a VM, and all in the same way. The owner of the server
+chooses under *Tools* who searches:
+
+- **SearXNG**, an open search that you run yourself. It comes with the server, but any other installation works too: enter the
+  address at which you open it, also with a path such as `https://example.com/searxng`. If there is a login in front of it, the
+  key is `name:password`, a token, or another header as `Name: value`. SearXNG should allow `json` under `search`, `formats` in
+  its settings. Otherwise Maisbot reads its usual page, and then cannot tell why search engines gave no answer. Its limiter has
+  to be off, or `pass_ip` has to name the Maisbot server. Most public installations refuse programs.
+- **Claude** or **Codex**, which search at their providers. They do it for the other AIs too, with a small task of its own that
+  counts towards their limits.
+
+The words of a search only go to the one that you chose. If it fails, the AI and you see why; nobody else steps in. As long as
+nobody has chosen, it is the SearXNG of the server, otherwise Claude or Codex, whichever is logged in at the first message, and
+that stays.
+
+The server fetches the pages itself, but nothing from its own network. In a project whose internet is restricted this is off.

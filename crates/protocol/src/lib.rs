@@ -226,6 +226,9 @@ pub struct Turn {
     /// Whether the agent may search the web and read pages, both without a VM.
     #[serde(default)]
     pub web: bool,
+    /// Who searches, if it may.
+    #[serde(default)]
+    pub search: SearchWith,
     pub effort: Option<Effort>,
     /// The agent only makes a plan, so it may not change files.
     pub plan: bool,
@@ -366,6 +369,11 @@ pub enum LocalHello {
         name: String,
         /// JSON object.
         arguments: String,
+    },
+    /// Searches the web with SearXNG. Answered by a `ToolResult`.
+    Search {
+        token: String,
+        query: String,
     },
 }
 
