@@ -65,3 +65,10 @@ texts from the internet could lead an agent to change something there. Each VM c
 setting instead. A VM that runs changes with the next task or start, once nothing runs in it any more; its files stay.
 The agent itself still reaches its model. A site that shares its servers with others can be used to get around such a list, so
 it lowers the risk but does not remove it.
+
+## Idle load
+
+microsandbox measures each VM once a second and goes through its whole memory for that. On a Mac this alone keeps a tenth of a
+processor busy for a VM that does nothing. Maisbot therefore makes its VMs with a pause of 10 seconds. VMs from before
+get it with their next start and keep their files. If you have set `metrics_sample_interval_ms` in the settings of microsandbox
+yourself, your value counts.

@@ -17,8 +17,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use maisbot_api::{
-    API_VERSION, Account, Ai, CONSOLE, Call, ChatInfo, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace, LOGIN_NEEDED,
-    Login, Overview, Permission, ProjectInfo, Reply, Role, ScreenInput, ServerMessage, SessionInfo, TurnRequest,
+    API_VERSION, Account, Ai, CONSOLE, Call, ChatInfo, ClientMessage, DeviceLoad, FRAME, FolderPlace, LOGIN_NEEDED, Login,
+    Overview, Permission, ProjectInfo, Reply, Role, ScreenInput, ServerMessage, SessionInfo, TurnRequest,
 };
 
 use crate::{
@@ -130,7 +130,7 @@ pub enum Pending {
     /// Opens in the view of the interface.
     Web {
         session: String,
-        number: u32,
+        number: u8,
         path: String,
     },
     Folders,
@@ -213,7 +213,8 @@ pub struct Maisbot {
     pub other_files: HashMap<String, Files>,
     pub screen: Screen,
     pub web: Web,
-    pub console: Console,
+    /// Of the open session, by the numbers of their tabs.
+    pub consoles: BTreeMap<u8, Console>,
     pub services: ServicesView,
     pub tasks: TasksView,
     pub find: FindView,
@@ -326,7 +327,7 @@ impl Maisbot {
             other_files: HashMap::new(),
             screen: Screen::new(window, cx),
             web: Web::default(),
-            console: Console::new(cx),
+            consoles: BTreeMap::new(),
             services: ServicesView::new(window, cx),
             tasks: TasksView::new(window, cx),
             find: FindView::new(window, cx),
@@ -439,7 +440,7 @@ impl Maisbot {
                 let lost = this.update_in(cx, |this, window, cx| {
                     this.send = None;
                     this.screen.clear(window);
-                    this.console.open = false;
+                    this.consoles.values_mut().for_each(|console| console.open = false);
                     this.pending.clear();
                     this.pictures.papers.lose();
                     (this.creating, this.opening) = (false, None);
@@ -470,7 +471,10 @@ impl Maisbot {
     fn receive_binary(&mut self, data: &[u8], window: &mut Window, cx: &mut Context<Self>) {
         match data.split_first() {
             Some((&FRAME, jpeg)) if self.screen.open => self.screen.show(jpeg, self.language, window),
-            Some((&CONSOLE, output)) if self.console.open => self.console.print(output),
+            Some((&CONSOLE, [number, output @ ..])) => match self.consoles.get_mut(number).filter(|console| console.open) {
+                Some(console) => console.print(output),
+                None => return,
+            },
             _ => return,
         }
         cx.notify();
@@ -573,9 +577,10 @@ impl Maisbot {
                 self.screen.clear(window);
                 self.screen.closed = Some(reason.into());
             }
-            ServerMessage::ConsoleClosed { reason } => {
-                self.console.open = false;
-                self.console.closed = Some(reason.into());
+            ServerMessage::ConsoleClosed { number, reason } => {
+                if let Some(console) = self.consoles.get_mut(&number) {
+                    (console.open, console.closed) = (false, Some(reason.into()));
+                }
             }
             ServerMessage::Answer { id, result } => match (self.pending.remove(&id), result) {
                 (Some(Pending::Start { message }), Ok(Reply::Created(id))) => self.open_new(id, Then::Ask(message), window, cx),
@@ -1345,32 +1350,6 @@ impl Maisbot {
         cx.notify();
     }
 
-    pub fn reopen_console(&mut self) {
-        let Some(session) = self.chat.as_ref().map(|chat| chat.session.clone()).filter(|_| self.may_edit()) else { return };
-        if !self.console.open && self.send.is_some() {
-            self.console.clear();
-            self.console.open = true;
-            let (columns, rows) = self.console.size();
-            self.tell(Call::OpenConsole { session, columns, rows });
-        }
-    }
-
-    pub fn console_size(&mut self, columns: u16, rows: u16, cx: &mut Context<Self>) {
-        if let Some(input) = self.console.resized(columns, rows) {
-            if self.console.open {
-                self.tell(Call::Console(input));
-            }
-            cx.notify();
-        }
-    }
-
-    pub fn type_in_console(&mut self, text: String) {
-        if self.console.open {
-            self.console.scroll_down();
-            self.tell(Call::Console(ConsoleInput::Text(text)));
-        }
-    }
-
     /// Starts what the open tab needs. Pictures of the screen only come while somebody looks.
     pub fn show_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab();
@@ -1385,8 +1364,7 @@ impl Maisbot {
         }
         self.look_at_web(window, cx);
         if tab == View::Console {
-            self.reopen_console();
-            self.console.focus(window, cx);
+            self.reopen_console(window, cx);
         }
         // Without the pause until the next regular question.
         self.ask_load();
@@ -1397,9 +1375,8 @@ impl Maisbot {
     fn close_views(&mut self, window: &mut Window) {
         self.screen.clear(window);
         self.web.clear();
-        self.console.clear();
+        self.end_consoles();
         self.tell(Call::CloseScreen);
-        self.tell(Call::CloseConsole);
     }
 
     pub fn shows_services(&self) -> bool {
@@ -1596,8 +1573,8 @@ impl Maisbot {
             View::Chat => self.render_chat(narrow, cx).into_any_element(),
             View::Files => self.render_files(narrow, cx),
             View::Screen => self.screen.render(self.language, cx),
-            View::Web(number) => self.render_web(number, cx),
-            View::Console => self.console.render(self.language, window, cx),
+            View::Web => self.render_web(cx),
+            View::Console => self.render_consoles(window, cx),
             View::Services => self.render_services(cx).into_any_element(),
             View::Machine => self.render_machine(cx).into_any_element(),
         };

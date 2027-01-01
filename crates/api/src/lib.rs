@@ -1147,7 +1147,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 34;
+pub const API_VERSION: u32 = 35;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1199,14 +1199,20 @@ pub enum Call {
     },
     Screen(ScreenInput),
     CloseScreen,
-    /// Starts a shell in the session's VM; see `CONSOLE`. Replaces the one before.
+    /// Starts a shell in the session's VM; see `CONSOLE`. Replaces the one with the same number, which is below `MAX_CONSOLES`.
     OpenConsole {
         session: String,
+        number: u8,
         columns: u16,
         rows: u16,
     },
-    Console(ConsoleInput),
-    CloseConsole,
+    Console {
+        number: u8,
+        input: ConsoleInput,
+    },
+    CloseConsole {
+        number: u8,
+    },
     ChangeProject {
         project: String,
         name: String,
@@ -1609,8 +1615,10 @@ pub struct FolderPlan {
 
 /// First byte of a binary message: the rest is a picture of the screen as JPEG.
 pub const FRAME: u8 = 0;
-/// First byte of a binary message: the rest is output of the console.
+/// First byte of a binary message: after the number of the console comes its output.
 pub const CONSOLE: u8 = 1;
+/// How many consoles one connection can have at the same time.
+pub const MAX_CONSOLES: u8 = 16;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InVm {
@@ -1776,6 +1784,7 @@ pub enum ServerMessage {
         reason: String,
     },
     ConsoleClosed {
+        number: u8,
         reason: String,
     },
 }

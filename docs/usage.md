@@ -48,7 +48,9 @@ use up your AI. It also does so when its VM is deleted.
 
 A VM always has the tabs for chat and files. Its web pages, screen and services get a tab as
 soon as something runs there. The plus behind the tabs adds the others, for example the console or the performance.
-Closing a tab does not end what runs in it.
+Closing a tab does not end what runs in it, except for the shells of the console.
+
+Browser and console have a second line of tabs, like the open files. Its plus opens one more web page or shell.
 
 Files is an editor: open files are tabs, and Cmd+S or Ctrl+S saves into the VM. If the AI has changed the file meanwhile, you
 are asked which version to keep. The tree and the bars beside the lines show what is new, changed or deleted since the last
@@ -66,7 +68,7 @@ The Browser tab shows the web pages that servers in the VM offer. Maisbot finds 
 you choose one. Your own browser or the app draws the page, and everything it loads goes through the Maisbot server, so this
 also works when you reach nothing but Maisbot. *Open outside* shows the page in a browser window of its own.
 
-The plus opens more browser tabs, as many as you like, and so do links that want a new window. Type `localhost:3000` for a
+The plus in the line below opens more browser tabs, and so do links that want a new window. Type `localhost:3000` for a
 server in the VM or any address on the internet. Pages from the internet come straight from there; the interface in a browser
 opens them beside Maisbot, because many sites forbid to be shown inside another page. Each VM keeps its tabs until you close Maisbot.
 

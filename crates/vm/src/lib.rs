@@ -1,6 +1,9 @@
 //! Exchangeable VM runtime. Only this crate knows microsandbox.
 use std::{
     collections::{HashMap, HashSet},
+    env,
+    io::Write as _,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Mutex,
 };
@@ -51,8 +54,8 @@ pub struct Microsandbox {
     pub measured: Mutex<Measured>,
 }
 
-/// By VM: how long its processors have worked and how long it ran, both in seconds.
-pub type Measured = HashMap<String, (f64, f64)>;
+/// By VM: how long its processors have worked and how long it ran, both in seconds, and the load at that time.
+pub type Measured = HashMap<String, (f64, f64, f64)>;
 
 const IMAGE: &str = "debian:13-slim";
 /// Change the number whenever base.sh changes.
@@ -124,17 +127,21 @@ struct Metrics {
     uptime_secs: f64,
 }
 
-/// The load of the processors is the one since the measurement before, and 0 for the first one.
+/// The load of the processors is the one since the measurement before, and 0 for the first one. msb measures less often than
+/// it is asked, so the same numbers can come again.
 fn parse_metrics(prefix: &str, json: &str, measured: &mut Measured) -> Result<Vec<(String, Load)>> {
     let all: Vec<Metrics> = serde_json::from_str(json).context("unreadable measurements of msb")?;
     let before = std::mem::take(measured);
     let load = |vm: Metrics| {
         let name = vm.name.strip_prefix(prefix)?.to_owned();
         let (worked, ran) = (vm.vcpu_time_ns as f64 / 1e9, vm.uptime_secs);
-        measured.insert(name.clone(), (worked, ran));
-        // A restarted VM counts from zero again.
-        let last = before.get(&name).filter(|(w, r)| worked >= *w && ran > *r);
-        let cpu = last.map_or(0., |(w, r)| (worked - w) / (ran - r) / f64::from(vm.cpus.max(1)));
+        let cpu = match before.get(&name) {
+            Some((_, r, cpu)) if ran == *r => *cpu,
+            Some((w, r, _)) if worked >= *w && ran > *r => (worked - w) / (ran - r) / f64::from(vm.cpus.max(1)),
+            // A restarted VM counts from zero again.
+            _ => 0.,
+        };
+        measured.insert(name.clone(), (worked, ran, cpu));
         let disk = vm.upper_used_bytes.unwrap_or_default();
         let load = Load {
             cpu: (cpu * 100.).round().clamp(0., 100.) as u8,
@@ -161,13 +168,64 @@ fn valid(prefix: &str, name: &str) -> Result<String> {
 }
 
 async fn msb(args: &[&str]) -> Result<String> {
-    let out =
-        Command::new("msb").args(args).stdin(Stdio::null()).kill_on_drop(true).output().await.context("msb is not installed")?;
+    run(Command::new("msb").args(args), args[0]).await
+}
+
+async fn run(command: &mut Command, name: &str) -> Result<String> {
+    let out = command.stdin(Stdio::null()).kill_on_drop(true).output().await.context("msb is not installed")?;
     if !out.status.success() {
         let error = String::from_utf8_lossy(&out.stderr);
-        bail!("msb {}: {}", args[0], error.trim());
+        bail!("msb {name}: {}", error.trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// How often msb measures a VM, in milliseconds. Each time it goes through the whole memory of the VM. Once a second, as it
+/// usually does, that alone takes a tenth of a processor for a VM that does nothing.
+const PAUSE: u32 = 10_000;
+
+/// The settings of the user for msb.
+fn settings() -> Result<PathBuf> {
+    let given = |name| env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    if let Some(file) = given("MSB_CONFIG_PATH") {
+        return Ok(file);
+    }
+    let home = given("MSB_HOME").or_else(|| Some(env::home_dir()?.join(".microsandbox")));
+    Ok(home.context("this user has no home folder")?.join("config.json"))
+}
+
+/// The same settings with our pause, unless the user has chosen one.
+fn with_pause(settings: &str) -> Result<String> {
+    let mut all: serde_json::Value = serde_json::from_str(settings).context("the settings of msb are not valid")?;
+    let defaults = all.as_object_mut().context("the settings of msb are not valid")?;
+    let defaults = defaults.entry("sandbox_defaults").or_insert_with(|| serde_json::json!({}));
+    if let Some(defaults) = defaults.as_object_mut() {
+        defaults.entry("metrics_sample_interval_ms").or_insert(PAUSE.into());
+    }
+    Ok(all.to_string())
+}
+
+/// Writes our settings beside those of the user, because paths in them count from their folder. msb has no option for the
+/// pause, and VMs that do not belong to Maisbot shall stay as they are.
+fn own_settings(settings: &Path) -> Result<PathBuf> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let own = settings.with_file_name("maisbot.json");
+    let text = match std::fs::read_to_string(settings) {
+        Ok(text) => with_pause(&text)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => with_pause("{}")?,
+        Err(error) => return Err(error).context("cannot read the settings of msb"),
+    };
+    if std::fs::read_to_string(&own).is_ok_and(|known| known == text) {
+        return Ok(own);
+    }
+    // There can be passwords in it.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&own).and_then(|mut file| file.write_all(text.as_bytes())).context("cannot write the settings for msb")?;
+    Ok(own)
 }
 
 /// Reads `NAME ... STATUS` tables of `msb ls`.
@@ -186,6 +244,8 @@ fn parse_list(table: &str) -> Vec<(String, bool)> {
 /// Labels of the VMs. They say what a VM was made and started with.
 const NETWORK: &str = "maisbot.network";
 const SIZE: &str = "maisbot.size";
+/// The pause between measurements. A VM keeps the one that it was made with.
+const MEASURED: &str = "maisbot.measured";
 
 /// A short text that is the same for the same words (FNV-1a).
 fn mark(words: &[String]) -> String {
@@ -223,15 +283,17 @@ impl Microsandbox {
         let cpus = limits.cpus.to_string();
         // The long name would fill half of every prompt.
         let mut args = vec!["create", "--name", vm, "--hostname", "vm", "--cpus", &cpus, "--memory", &limits.memory];
-        args.extend(["--from-snapshot", from, "--label", &net, "--label", &size]);
+        let measured = format!("{MEASURED}={PAUSE}");
+        args.extend(["--from-snapshot", from, "--label", &net, "--label", &size, "--label", &measured]);
         args.extend(network.iter().map(String::as_str));
         if disk {
             args.extend(["--root-disk", &limits.disk]);
         }
-        msb(&args).await.map(drop)
+        let own = tokio::task::block_in_place(|| own_settings(&settings()?))?;
+        run(Command::new("msb").env("MSB_CONFIG_PATH", own).args(&args), args[0]).await.map(drop)
     }
 
-    /// Gives a stopped VM another network. msb cannot do that, so a new VM takes over the whole disk of the old one.
+    /// Gives a stopped VM another network or pause. msb cannot do that, so a new VM takes over the whole disk of the old one.
     /// From the first step on there is always the VM or its snapshot.
     async fn renew(&self, vm: &str, network: &[String], limits: &Limits, there: bool) -> Result<()> {
         let kept = kept(vm);
@@ -315,8 +377,13 @@ impl VmRuntime for Microsandbox {
         let started = state != Some(true);
         if started {
             let there = state.is_some();
-            let known = if there { label(&msb(&["inspect", "--format", "json", &vm]).await?, NETWORK)? } else { None };
-            if there && known.as_ref() == Some(&mark(&network)) {
+            let same = if there {
+                let json = msb(&["inspect", "--format", "json", &vm]).await?;
+                label(&json, NETWORK)? == Some(mark(&network)) && label(&json, MEASURED)? == Some(PAUSE.to_string())
+            } else {
+                false
+            };
+            if same {
                 self.resize(&vm, &limits).await?;
                 msb(&["start", &vm]).await?;
             } else if there || has_snapshot(&kept(&vm)).await? {
@@ -430,8 +497,21 @@ mod tests {
         let found = read(1_000_000_000, 9.5);
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].0.as_str(), found[0].1.cpu, found[0].1.disk_total, found[0].1.uptime), ("a", 0, 7, 9));
-        // 4.9 of 10 possible seconds, then nothing, then a new start.
-        assert_eq!([read(5_900_000_000, 14.5), read(5_900_000_000, 19.5), read(100, 1.)].map(|all| all[0].1.cpu), [49, 0, 0]);
+        // 4.9 of 10 possible seconds, the same once more, then nothing, then a new start.
+        let all = [(5_900_000_000, 14.5), (5_900_000_000, 14.5), (5_900_000_000, 19.5), (100, 1.)];
+        assert_eq!(all.map(|(worked, ran)| read(worked, ran)[0].1.cpu), [49, 49, 0, 0]);
+    }
+
+    #[test]
+    fn settings_of_the_user_stay() {
+        let pause = |settings| {
+            let all: serde_json::Value = serde_json::from_str(&with_pause(settings).unwrap()).unwrap();
+            (all["log_level"].as_str().map(str::to_owned), all["sandbox_defaults"]["metrics_sample_interval_ms"].as_u64())
+        };
+        assert_eq!(pause("{}"), (None, Some(10_000)));
+        assert_eq!(pause(r#"{"log_level":"info","sandbox_defaults":{"cpus":2}}"#), (Some("info".into()), Some(10_000)));
+        assert_eq!(pause(r#"{"sandbox_defaults":{"metrics_sample_interval_ms":0}}"#), (None, Some(0)));
+        assert!(with_pause("[]").is_err());
     }
 
     #[test]

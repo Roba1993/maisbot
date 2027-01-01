@@ -23,10 +23,10 @@ use crate::{
 /// What the hub answers, and the key of the text for it.
 const NO_ADDRESS: &str = "no_web_address";
 
-/// The browser tabs of the open session, by the numbers of their views.
+/// The browser tabs of the open session, by their numbers.
 #[derive(Default)]
 pub struct Web {
-    pub tabs: BTreeMap<u32, WebTab>,
+    pub tabs: BTreeMap<u8, WebTab>,
     /// Whether a menu is open. In a browser the page would cover it.
     pub covered: bool,
     /// Links that want a window of their own, which becomes a tab.
@@ -106,15 +106,10 @@ impl Web {
     pub fn begin(&self, window: &mut Window) {
         self.tabs.values().filter_map(|tab| tab.page.as_ref()).for_each(|page| page.begin(window));
     }
-
-    /// The tab that shows this port already.
-    pub fn with_port(&self, port: u16) -> Option<u32> {
-        self.tabs.iter().find(|(_, tab)| tab.open == Some(Open::Port(port))).map(|(number, _)| *number)
-    }
 }
 
 impl Maisbot {
-    fn web_tab(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) -> &mut WebTab {
+    fn web_tab(&mut self, number: u8, window: &mut Window, cx: &mut Context<Self>) -> &mut WebTab {
         self.web.tabs.entry(number).or_insert_with(|| {
             let address = cx.new(|cx| InputState::new(window, cx).placeholder("localhost:3000"));
             cx.subscribe_in(&address, window, move |this, input, event: &InputEvent, window, cx| match event {
@@ -137,7 +132,7 @@ impl Maisbot {
     }
 
     /// Shows the page of a server in the VM.
-    pub fn open_web(&mut self, number: u32, port: u16, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_web(&mut self, number: u8, port: u16, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.chat.as_ref().map(|chat| chat.session.clone()).filter(|_| self.may_edit()) else { return };
         if self.send.is_none() {
             return;
@@ -147,7 +142,7 @@ impl Maisbot {
         cx.notify();
     }
 
-    fn show_address(&mut self, number: u32, open: Open, address: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_address(&mut self, number: u8, open: Open, address: String, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.web_tab(number, window, cx);
         tab.open = Some(open);
         tab.address.update(cx, |state, cx| state.set_value(address.clone(), window, cx));
@@ -157,7 +152,7 @@ impl Maisbot {
     }
 
     /// Opens an address of any kind in the tab.
-    fn visit(&mut self, number: u32, address: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn visit(&mut self, number: u8, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((port, path)) = in_machine(address) {
             self.open_web(number, port, &path, window, cx);
         } else if let Some(url) = on_internet(address) {
@@ -172,7 +167,7 @@ impl Maisbot {
     }
 
     /// Goes to the typed address, also once more to the same one.
-    fn go(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) {
+    fn go(&mut self, number: u8, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.web.tabs.get(&number) {
             let address = tab.address.read(cx).value();
             self.visit(number, &address, window, cx);
@@ -181,11 +176,14 @@ impl Maisbot {
 
     /// Opens what the tab showed before. The first one otherwise takes the first server as soon as there is one.
     pub fn look_at_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let View::Web(number) = self.tab() else { return };
+        if self.tab() != View::Web {
+            return;
+        }
+        let number = self.open_page();
         if self.web_tab(number, window, cx).open.is_some() {
             return;
         }
-        let known = self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)?.addresses.get(&number).cloned());
+        let known = self.own_tabs().and_then(|tabs| tabs.addresses.get(&number).cloned());
         if let Some(address) = known {
             self.visit(number, &address, window, cx);
         } else if number == 0
@@ -195,13 +193,18 @@ impl Maisbot {
         }
     }
 
-    pub fn focus_address(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let address = self.web_tab(number, window, cx).address.clone();
+    /// The number of the browser tab in front.
+    fn open_page(&self) -> u8 {
+        self.own_tabs().map_or(0, |tabs| tabs.web.open)
+    }
+
+    pub fn focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let address = self.web_tab(self.open_page(), window, cx).address.clone();
         address.update(cx, |state, cx| state.focus(window, cx));
     }
 
     /// The hub has made the port reachable.
-    pub fn web_answer(&mut self, (session, number): (&str, u32), url: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn web_answer(&mut self, (session, number): (&str, u8), url: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Meanwhile somebody may have closed the tab or gone somewhere else with it.
         let waits = self.web.tabs.get(&number).is_some_and(|tab| matches!(tab.open, Some(Open::Port(_))));
         if waits && self.chat.as_ref().is_some_and(|chat| chat.session == session) {
@@ -210,7 +213,7 @@ impl Maisbot {
     }
 
     /// The hub has no address for such pages.
-    pub fn web_refused(&mut self, number: u32, error: &str, cx: &mut Context<Self>) {
+    pub fn web_refused(&mut self, number: u8, error: &str, cx: &mut Context<Self>) {
         match self.web.tabs.get_mut(&number).filter(|_| error == NO_ADDRESS) {
             Some(tab) => (tab.missing, tab.page) = (Some(NO_ADDRESS), None),
             None => self.error = Some(self.language.get(error)),
@@ -218,7 +221,7 @@ impl Maisbot {
         cx.notify();
     }
 
-    fn load_page(&mut self, number: u32, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_page(&mut self, number: u8, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let links = self.links(window, cx);
         let language = self.language;
         let tab = self.web_tab(number, window, cx);
@@ -256,18 +259,18 @@ impl Maisbot {
 
     /// Opens one more tab, with this address or for one that the user types.
     pub fn add_web(&mut self, address: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(number) = self.free_web() else { return };
+        let Some(number) = self.add_sub(View::Web) else { return };
         if let Some(address) = address {
             self.visit(number, address, window, cx);
         }
-        self.add_view(View::Web(number), window, cx);
+        self.add_view(View::Web, window, cx);
         if address.is_none() {
-            self.focus_address(number, window, cx);
+            self.focus_address(window, cx);
         }
     }
 
     /// Opens the same page in the user's own browser.
-    fn open_outside(&mut self, number: u32, cx: &mut Context<Self>) {
+    fn open_outside(&mut self, number: u8, cx: &mut Context<Self>) {
         let Some(tab) = self.web.tabs.get(&number) else { return };
         let address = tab.address.read(cx).value();
         if let Some((port, path)) = in_machine(&address) {
@@ -277,7 +280,8 @@ impl Maisbot {
         }
     }
 
-    pub fn render_web(&self, number: u32, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_web(&self, cx: &mut Context<Self>) -> AnyElement {
+        let number = self.open_page();
         let text = |key| self.language.get(key);
         let Some(tab) = self.web.tabs.get(&number) else { return div().into_any_element() };
         let (ports, open) = (&self.seen.vm.ports, &tab.open);
@@ -306,12 +310,18 @@ impl Maisbot {
             Some(page) => div().size_full().child(page.element(self.web.covered)).into_any_element(),
             None => self.hint(text(web_hint(open.is_some(), tab.missing, number)), cx).p_4().into_any_element(),
         };
-        v_flex().size_full().min_w_0().child(bar).child(div().flex_1().min_h_0().w_full().child(view)).into_any_element()
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .child(self.render_subs(View::Web, cx))
+            .child(bar)
+            .child(div().flex_1().min_h_0().w_full().child(view))
+            .into_any_element()
     }
 }
 
 /// What stands in place of a page.
-fn web_hint(wanted: bool, missing: Option<&'static str>, number: u32) -> &'static str {
+fn web_hint(wanted: bool, missing: Option<&'static str>, number: u8) -> &'static str {
     match (wanted, missing) {
         (true, None) => "connecting",
         (true, Some(reason)) => reason,

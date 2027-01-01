@@ -1,13 +1,17 @@
 //! The connection of an interface: one WebSocket with JSON messages, the same for app and browser.
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message, WebSocket};
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use maisbot_protocol::{
-    API_VERSION, AccessKind, Call, ClientMessage, ConsoleInput, DeviceInfo, LOGIN_NEEDED, Login, MEMORY, Overview, Reply, Role,
-    Scope, ScreenInput, ServerMessage, Tool, TurnStarted, WEB,
+    API_VERSION, AccessKind, Call, ClientMessage, ConsoleInput, DeviceInfo, LOGIN_NEEDED, Login, MAX_CONSOLES, MEMORY, Overview,
+    Reply, Role, Scope, ScreenInput, ServerMessage, Tool, TurnStarted, WEB,
 };
 use serde::Serialize;
 use tokio::{
@@ -64,7 +68,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
     let (to, mut outgoing) = mpsc::channel::<Message>(64);
     let _overview = Guard(tokio::spawn(send_overview(hub.clone(), who.clone(), to.clone())));
     let mut _following = None;
-    let mut views = Views { screen: None, console: None, to: to.clone() };
+    let mut views = Views { screen: None, consoles: HashMap::new(), to: to.clone() };
     let mut ping = tokio::time::interval(PING);
     let mut last_sign = tokio::time::Instant::now();
     loop {
@@ -157,10 +161,10 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
     }
 }
 
-/// The screen and the console that this client has open.
+/// The screen and the consoles that this client has open.
 struct Views {
     screen: Option<(mpsc::Sender<ScreenInput>, Guard)>,
-    console: Option<(mpsc::Sender<ConsoleInput>, Guard)>,
+    consoles: HashMap<u8, (mpsc::Sender<ConsoleInput>, Guard)>,
     to: mpsc::Sender<Message>,
 }
 
@@ -184,22 +188,25 @@ impl Views {
                 }
             }
             Call::CloseScreen => self.screen = None,
-            Call::OpenConsole { session, columns, rows } => {
-                self.console = None;
+            Call::OpenConsole { session, number, columns, rows } => {
+                self.consoles.remove(number);
+                if *number >= MAX_CONSOLES {
+                    return Some(Err(bad_request("there are too many consoles")));
+                }
                 if let Err(error) = hub.may_session(who, session, Role::Editor) {
                     return Some(Err(error));
                 }
                 let (send, inputs) = mpsc::channel(256);
-                let view = live::console(hub.clone(), session.clone(), (*columns, *rows), inputs, self.to.clone());
-                self.console = Some((send, Guard(tokio::spawn(view))));
+                let view = live::console(hub.clone(), session.clone(), *number, (*columns, *rows), inputs, self.to.clone());
+                self.consoles.insert(*number, (send, Guard(tokio::spawn(view))));
             }
-            Call::Console(input) => {
-                let sent = self.console.as_ref().is_none_or(|(send, _)| send.try_send(input.clone()).is_ok());
+            Call::Console { number, input } => {
+                let sent = self.consoles.get(number).is_none_or(|(send, _)| send.try_send(input.clone()).is_ok());
                 if !sent {
                     return Some(Err(bad_request("the console does not take more input right now")));
                 }
             }
-            Call::CloseConsole => self.console = None,
+            Call::CloseConsole { number } => drop(self.consoles.remove(number)),
             _ => return None,
         }
         Some(Ok(Reply::Nothing))

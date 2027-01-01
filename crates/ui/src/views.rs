@@ -6,16 +6,17 @@ use std::{
 };
 
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use maisbot_api::{Call, InVm, Reply};
+use maisbot_api::{Call, InVm, MAX_CONSOLES, Reply};
 
 use crate::{
-    app::{Maisbot, Pending},
+    app::{BAR, Maisbot, Pending},
+    look::scaled,
     panels::{Kind, PARTS, Panel, Part, TABS},
     servers::{in_machine, server},
     start::Start,
@@ -31,8 +32,8 @@ pub enum View {
     #[default]
     Chat,
     Files,
-    /// A browser tab, drawn by this device. The first comes by itself with a web server; there can be any number.
-    Web(u32),
+    /// Web pages, drawn by this device. It comes by itself with a web server and has tabs of its own, like the console.
+    Web,
     Screen,
     Console,
     Services,
@@ -47,13 +48,43 @@ impl View {
             Self::Chat if planner => "planner",
             Self::Chat => "chat",
             Self::Files => "files",
-            Self::Web(_) => "browser",
+            Self::Web => "browser",
             Self::Screen => "screen",
             Self::Console => "console",
             Self::Services => "services",
             Self::Machine => "performance",
         };
         language.get(key)
+    }
+}
+
+/// The tabs within a view, by their numbers in the order of the tabs. There is always at least one.
+pub struct Subs {
+    all: Vec<u8>,
+    pub open: u8,
+}
+
+impl Default for Subs {
+    fn default() -> Self {
+        Self { all: vec![0], open: 0 }
+    }
+}
+
+impl Subs {
+    /// Opens one more behind the others, if there can be more.
+    fn add(&mut self, most: u8) -> Option<u8> {
+        let number = (0..most).find(|number| !self.all.contains(number))?;
+        self.all.push(number);
+        self.open = number;
+        Some(number)
+    }
+
+    fn close(&mut self, number: u8) {
+        let Some(place) = self.all.iter().position(|known| *known == number) else { return };
+        self.all.remove(place);
+        if self.open == number {
+            self.open = self.all.get(place.saturating_sub(1)).copied().unwrap_or_default();
+        }
     }
 }
 
@@ -65,8 +96,10 @@ pub struct Tabs {
     added: BTreeSet<View>,
     /// What the user closed although it goes on. It comes back when it starts anew.
     closed: BTreeSet<View>,
+    pub web: Subs,
     /// Where the browser tabs are, by their numbers.
-    pub addresses: BTreeMap<u32, String>,
+    pub addresses: BTreeMap<u8, String>,
+    pub consoles: Subs,
 }
 
 /// What there is to see in the VM of the open session.
@@ -80,7 +113,7 @@ pub struct Seen {
 
 /// The views in which something goes on.
 fn running(vm: &InVm) -> BTreeSet<View> {
-    let all = [(!vm.ports.is_empty(), View::Web(0)), (vm.screen, View::Screen), (vm.services, View::Services)];
+    let all = [(!vm.ports.is_empty(), View::Web), (vm.screen, View::Screen), (vm.services, View::Services)];
     all.into_iter().filter_map(|(runs, view)| runs.then_some(view)).collect()
 }
 
@@ -97,14 +130,16 @@ impl Tabs {
     /// What the user may add.
     fn more(&self, vm: &InVm) -> Vec<View> {
         let shown = self.shown(vm);
-        let all = [View::Web(self.free_web(vm)), View::Screen, View::Console, View::Services, View::Machine];
+        let all = [View::Web, View::Screen, View::Console, View::Services, View::Machine];
         all.into_iter().filter(|view| !shown.contains(view)).collect()
     }
 
-    /// The number for one more browser tab.
-    fn free_web(&self, vm: &InVm) -> u32 {
-        let shown = self.shown(vm);
-        (0..).find(|number| !shown.contains(&View::Web(*number))).expect("numbers do not end")
+    /// The browser tab for a server: one that shows it already, or else one that shows nothing yet.
+    fn web_for(&self, port: u16) -> Option<u8> {
+        let shows = |address: &String| in_machine(address).is_some_and(|(known, _)| known == port);
+        let all = &self.web.all;
+        let known = all.iter().find(|number| self.addresses.get(number).is_some_and(shows));
+        known.or_else(|| all.iter().find(|number| !self.addresses.contains_key(number))).copied()
     }
 
     fn add(&mut self, view: View) {
@@ -116,8 +151,10 @@ impl Tabs {
     fn close(&mut self, view: View, vm: &InVm) {
         let shown = self.shown(vm);
         self.added.remove(&view);
-        if let View::Web(number) = view {
-            self.addresses.remove(&number);
+        match view {
+            View::Web => (self.web, self.addresses) = Default::default(),
+            View::Console => self.consoles = Subs::default(),
+            _ => {}
         }
         if running(vm).contains(&view) {
             self.closed.insert(view);
@@ -175,22 +212,84 @@ impl Maisbot {
         self.change_tabs(|tabs, _| tabs.add(view), window, cx);
     }
 
-    /// The number for one more browser tab. Nothing without a VM.
-    pub fn free_web(&self) -> Option<u32> {
-        let chat = self.chat.as_ref().filter(|_| self.shows_files())?;
-        let vm = self.in_vm();
-        Some(self.tabs.get(&chat.session).map_or_else(|| Tabs::default().free_web(&vm), |tabs| tabs.free_web(&vm)))
+    /// The tabs of the open session. Nothing if nobody has changed them yet.
+    pub fn own_tabs(&self) -> Option<&Tabs> {
+        self.tabs.get(&self.chat.as_ref()?.session)
     }
 
-    /// Browser tabs are called after their servers.
-    fn view_name(&self, view: View) -> SharedString {
-        let address = match view {
-            View::Web(number) => self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)?.addresses.get(&number)),
-            _ => None,
+    /// One more tab within the browser or the console. Nothing without a VM.
+    pub fn add_sub(&mut self, view: View) -> Option<u8> {
+        let session = self.chat.as_ref().filter(|_| self.shows_files())?.session.clone();
+        let tabs = self.tabs.entry(session).or_default();
+        if view == View::Console { tabs.consoles.add(MAX_CONSOLES) } else { tabs.web.add(u8::MAX) }
+    }
+
+    fn close_sub(&mut self, view: View, number: u8, window: &mut Window, cx: &mut Context<Self>) {
+        if view == View::Console {
+            self.end_console(number);
+        } else {
+            self.web.tabs.remove(&number);
+        }
+        let change = |tabs: &mut Tabs, vm: &InVm| {
+            let subs = if view == View::Console { &mut tabs.consoles } else { &mut tabs.web };
+            subs.close(number);
+            let last = subs.all.is_empty();
+            if view == View::Web {
+                tabs.addresses.remove(&number);
+            }
+            if last {
+                tabs.close(view, vm);
+            }
         };
-        address
-            .and_then(|address| server(address))
-            .map_or_else(|| view.name(self.is_planner(), self.language), |name| name.to_owned().into())
+        self.change_tabs(change, window, cx);
+    }
+
+    /// The line of tabs within the browser or the console, like the one of the open files.
+    pub fn render_subs(&self, view: View, cx: &mut Context<Self>) -> Div {
+        let text = |key| self.language.get(key);
+        let none = Tabs::default();
+        let tabs = self.own_tabs().unwrap_or(&none);
+        let (subs, new, most) =
+            if view == View::Console { (&tabs.consoles, "new_console", MAX_CONSOLES) } else { (&tabs.web, "new_page", u8::MAX) };
+        let all = subs.all.iter().map(|number| {
+            let number = *number;
+            let name = match tabs.addresses.get(&number).filter(|_| view == View::Web) {
+                // Browser tabs are called after their servers.
+                Some(address) => server(address).unwrap_or(address).to_owned().into(),
+                None if view == View::Web => text("new_page"),
+                None => format!("{} {}", text("console"), u32::from(number) + 1).into(),
+            };
+            let close = Button::new(SharedString::from(format!("close-{view:?}-{number}"))).xsmall().ghost().icon(IconName::X);
+            let close = close
+                .tooltip(text("close_view"))
+                .on_click(cx.listener(move |this, _, window, cx| this.close_sub(view, number, window, cx)));
+            let click = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                let change = |tabs: &mut Tabs, _: &InVm| {
+                    let subs = if view == View::Console { &mut tabs.consoles } else { &mut tabs.web };
+                    subs.open = number;
+                };
+                this.change_tabs(change, window, cx);
+            };
+            self.render_tab(format!("tab-{view:?}-{number}"), name, number == subs.open, Some(close), click, cx)
+        });
+        let all: Vec<_> = all.collect();
+        let more = Button::new("add-sub").xsmall().ghost().icon(IconName::Plus).tooltip(text(new));
+        let more = more.disabled(subs.all.len() >= usize::from(most)).on_click(cx.listener(move |this, _, window, cx| {
+            if view == View::Web {
+                this.add_web(None, window, cx);
+            } else if this.add_sub(view).is_some() {
+                this.add_view(view, window, cx);
+            }
+        }));
+        let line = h_flex().id("sub-tabs").h_full().min_w_0().overflow_x_scroll().children(all);
+        h_flex()
+            .w_full()
+            .h(scaled(BAR))
+            .flex_none()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(line)
+            .children(self.may_edit().then(|| div().flex_none().px_1p5().child(more)))
     }
 
     fn change_tabs(&mut self, change: impl FnOnce(&mut Tabs, &InVm), window: &mut Window, cx: &mut Context<Self>) {
@@ -283,17 +382,15 @@ impl Maisbot {
         let (open, shown) = (self.tab(), self.shown_tabs());
         let tabs = shown.iter().map(|view| {
             let (view, active) = (*view, *view == open && settings.is_none());
-            let name = self.view_name(view);
+            let name = view.name(self.is_planner(), self.language);
             let closes = !ALWAYS.contains(&view);
             let close = closes.then(|| {
                 let close = Button::new(SharedString::from(format!("close-{view:?}"))).xsmall().ghost().icon(IconName::X);
                 close.tooltip(self.language.get("close_view")).on_click(cx.listener(move |this, _, window, cx| {
-                    if view == View::Console {
-                        this.console.clear();
-                        this.tell(Call::CloseConsole);
-                    }
-                    if let View::Web(number) = view {
-                        this.web.tabs.remove(&number);
+                    match view {
+                        View::Console => this.end_consoles(),
+                        View::Web => this.web.tabs.clear(),
+                        _ => {}
                     }
                     this.change_tabs(|tabs, vm| tabs.close(view, vm), window, cx);
                 }))
@@ -335,9 +432,11 @@ impl Maisbot {
             more.iter().fold(menu, |menu, (view, name)| {
                 let (maisbot, view) = (maisbot.clone(), *view);
                 menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, window, cx| {
-                    _ = maisbot.update(cx, |this, cx| match view {
-                        View::Web(_) => this.add_web(None, window, cx),
-                        _ => this.add_view(view, window, cx),
+                    _ = maisbot.update(cx, |this, cx| {
+                        this.add_view(view, window, cx);
+                        if view == View::Web {
+                            this.focus_address(window, cx);
+                        }
                     });
                 }))
             })
@@ -371,8 +470,7 @@ impl Maisbot {
             return;
         }
         let works = self.current().is_some_and(|info| info.working);
-        let active =
-            works || self.screen.open || matches!(self.tab(), View::Web(_)) || self.console.open || self.shows_services();
+        let active = works || self.screen.open || self.tab() == View::Web || self.has_console() || self.shows_services();
         if active || self.seen.moved || self.seen.session != session {
             // One more time after the end of the work.
             self.seen.moved = works;
@@ -396,11 +494,15 @@ impl Maisbot {
     /// Links to a server in the VM only work through the hub. All others open outside.
     pub fn follow_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((port, path)) = in_machine(url).filter(|_| self.shows_files()) else { return cx.open_url(url) };
-        let first = self.web.tabs.is_empty().then_some(0);
-        let Some(number) = self.web.with_port(port).or(first).or_else(|| self.free_web()) else { return };
+        let known = self.own_tabs().map_or(Some(0), |tabs| tabs.web_for(port));
+        let Some(number) = known.or_else(|| self.add_sub(View::Web)) else { return };
         // Opened first, so that the tab does not begin with another server.
         self.open_web(number, port, &path, window, cx);
-        self.add_view(View::Web(number), window, cx);
+        let change = |tabs: &mut Tabs, _: &InVm| {
+            tabs.web.open = number;
+            tabs.add(View::Web);
+        };
+        self.change_tabs(change, window, cx);
     }
 }
 
@@ -408,47 +510,60 @@ impl Maisbot {
 mod tests {
     use maisbot_api::InVm;
 
-    use super::{Tabs, View};
+    use super::{Subs, Tabs, View};
 
     #[test]
     fn tabs_come_when_something_runs() {
         let mut tabs = Tabs::default();
         let (quiet, busy) = (InVm::default(), InVm { ports: vec![80], screen: true, ..Default::default() });
         assert_eq!(tabs.shown(&quiet), [View::Chat, View::Files]);
-        assert_eq!(tabs.shown(&busy), [View::Chat, View::Files, View::Web(0), View::Screen]);
+        assert_eq!(tabs.shown(&busy), [View::Chat, View::Files, View::Web, View::Screen]);
         // Closed, it only comes back with a new start.
         tabs.open = View::Screen;
         tabs.close(View::Screen, &busy);
         tabs.look(&busy);
-        assert_eq!((tabs.open, tabs.shown(&busy).contains(&View::Screen)), (View::Web(0), false));
+        assert_eq!((tabs.open, tabs.shown(&busy).contains(&View::Screen)), (View::Web, false));
         tabs.look(&quiet);
         assert!(tabs.shown(&busy).contains(&View::Screen));
         // Nobody loses the view in front of them.
-        assert_eq!(tabs.shown(&quiet).last(), Some(&View::Web(0)));
+        assert_eq!(tabs.shown(&quiet).last(), Some(&View::Web));
     }
 
     #[test]
     fn the_user_adds_and_closes_tabs() {
         let mut tabs = Tabs::default();
         let vm = InVm { ports: vec![80], ..Default::default() };
-        assert_eq!(tabs.more(&vm), [View::Web(1), View::Screen, View::Console, View::Services, View::Machine]);
+        assert_eq!(tabs.more(&vm), [View::Screen, View::Console, View::Services, View::Machine]);
         tabs.add(View::Screen);
         tabs.add(View::Console);
-        assert_eq!(tabs.shown(&vm)[2..], [View::Web(0), View::Screen, View::Console]);
+        assert_eq!(tabs.shown(&vm)[2..], [View::Web, View::Screen, View::Console]);
         tabs.close(View::Console, &vm);
         tabs.close(View::Screen, &vm);
-        assert_eq!((tabs.open, tabs.shown(&vm).len()), (View::Web(0), 3));
+        assert_eq!((tabs.open, tabs.shown(&vm).len()), (View::Web, 3));
     }
 
     #[test]
-    fn there_are_any_number_of_browser_tabs() {
+    fn views_have_tabs_of_their_own() {
+        let mut subs = Subs::default();
+        assert_eq!([subs.add(3), subs.add(3), subs.add(3)], [Some(1), Some(2), None]);
+        subs.close(1);
+        assert_eq!((&subs.all[..], subs.open), (&[0, 2][..], 2));
+        // A new one stands behind the others, also with an old number.
+        assert_eq!((subs.add(3), &subs.all[..]), (Some(1), &[0, 2, 1][..]));
+        subs.close(1);
+        subs.close(2);
+        subs.close(0);
+        assert!(subs.all.is_empty());
+    }
+
+    #[test]
+    fn a_link_finds_its_browser_tab() {
         let mut tabs = Tabs::default();
-        let vm = InVm { ports: vec![80], ..Default::default() };
-        tabs.add(View::Web(1));
-        tabs.add(View::Web(2));
-        tabs.addresses.insert(1, "example.com".into());
-        assert_eq!(tabs.shown(&vm)[2..], [View::Web(0), View::Web(1), View::Web(2)]);
-        tabs.close(View::Web(1), &vm);
-        assert_eq!((tabs.free_web(&vm), tabs.addresses.len(), tabs.open), (1, 0, View::Web(2)));
+        assert_eq!(tabs.web_for(80), Some(0));
+        tabs.web.add(9);
+        tabs.addresses.extend([(0, "localhost:3000/a".into()), (1, "https://example.com".into())]);
+        assert_eq!((tabs.web_for(3000), tabs.web_for(80)), (Some(0), None));
+        tabs.close(View::Web, &InVm::default());
+        assert_eq!((tabs.web_for(3000), tabs.addresses.len()), (Some(0), 0));
     }
 }

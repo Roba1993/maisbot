@@ -112,12 +112,19 @@ async fn screen(hub: &Hub, session: &str, inputs: &mut mpsc::Receiver<ScreenInpu
     }
 }
 
-pub async fn console(hub: Arc<Hub>, session: String, size: (u16, u16), mut inputs: mpsc::Receiver<ConsoleInput>, client: Client) {
+pub async fn console(
+    hub: Arc<Hub>,
+    session: String,
+    number: u8,
+    size: (u16, u16),
+    mut inputs: mpsc::Receiver<ConsoleInput>,
+    client: Client,
+) {
     let shell = async {
         let link = hub.machine_now(&session).await?;
         // What people do in the console counts like the work of an agent.
         tokio::select! {
-            result = shell(&link, &session, size, &mut inputs, &client) => result,
+            result = shell(&link, &session, number, size, &mut inputs, &client) => result,
             () = hub.follow_files(&link, &session) => Ok(()),
         }
     };
@@ -125,12 +132,13 @@ pub async fn console(hub: Arc<Hub>, session: String, size: (u16, u16), mut input
         Ok(()) => String::new(),
         Err(error) => format!("{error:#}"),
     };
-    client.send(text(&ServerMessage::ConsoleClosed { reason })).await.ok();
+    client.send(text(&ServerMessage::ConsoleClosed { number, reason })).await.ok();
 }
 
 async fn shell(
     link: &Arc<Link>,
     session: &str,
+    number: u8,
     (columns, rows): (u16, u16),
     inputs: &mut mpsc::Receiver<ConsoleInput>,
     client: &Client,
@@ -149,12 +157,12 @@ async fn shell(
                     backlog.drain(..extra);
                 }
                 ExecOutput::Exit(_) => {
-                    client.send(output_message(&mut backlog)).await?;
+                    client.send(output_message(number, &mut backlog)).await?;
                     return Ok(());
                 }
                 ExecOutput::Failed(error) => bail!(error),
             },
-            place = client.reserve(), if !backlog.is_empty() => place?.send(output_message(&mut backlog)),
+            place = client.reserve(), if !backlog.is_empty() => place?.send(output_message(number, &mut backlog)),
             input = inputs.recv() => match input {
                 None => return Ok(()),
                 Some(ConsoleInput::Text(text)) => write(&to, &json!({"input": BASE64.encode(text)})).await?,
@@ -164,8 +172,8 @@ async fn shell(
     }
 }
 
-fn output_message(backlog: &mut VecDeque<u8>) -> Message {
-    let mut data = vec![CONSOLE];
+fn output_message(number: u8, backlog: &mut VecDeque<u8>) -> Message {
+    let mut data = vec![CONSOLE, number];
     data.extend(backlog.drain(..));
     Message::Binary(data.into())
 }

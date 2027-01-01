@@ -142,7 +142,7 @@ pub fn console(hub: &Hub, session: String) -> Result<()> {
         let mut size = terminal::size().unwrap_or((80, 24));
         print!("Ctrl+] leaves the console\r\n");
         stdout().flush()?;
-        live.send(Call::OpenConsole { session, columns: size.0, rows: size.1 }).await?;
+        live.send(Call::OpenConsole { session, number: 0, columns: size.0, rows: size.1 }).await?;
         let mut look = interval(Duration::from_millis(300));
         let mut buffer = Vec::new();
         loop {
@@ -150,10 +150,10 @@ pub fn console(hub: &Hub, session: String) -> Result<()> {
                 event = live.next() => match event? {
                     Event::Binary(data) if data.first() == Some(&CONSOLE) => {
                         let mut out = stdout().lock();
-                        out.write_all(&data[1..])?;
+                        out.write_all(data.get(2..).unwrap_or_default())?;
                         out.flush()?;
                     }
-                    Event::Message(ServerMessage::ConsoleClosed { reason }) => return Ok(reason),
+                    Event::Message(ServerMessage::ConsoleClosed { reason, .. }) => return Ok(reason),
                     _ => {}
                 },
                 data = typed.recv() => {
@@ -162,7 +162,7 @@ pub fn console(hub: &Hub, session: String) -> Result<()> {
                     buffer.extend_from_slice(&data[..leave.unwrap_or(data.len())]);
                     let text = take_text(&mut buffer);
                     if !text.is_empty() {
-                        live.send(Call::Console(ConsoleInput::Text(text))).await?;
+                        live.send(Call::Console { number: 0, input: ConsoleInput::Text(text) }).await?;
                     }
                     if leave.is_some() {
                         return Ok(String::new());
@@ -172,7 +172,7 @@ pub fn console(hub: &Hub, session: String) -> Result<()> {
                     let now = terminal::size().unwrap_or(size);
                     if now != size {
                         size = now;
-                        live.send(Call::Console(ConsoleInput::Size { columns: size.0, rows: size.1 })).await?;
+                        live.send(Call::Console { number: 0, input: ConsoleInput::Size { columns: size.0, rows: size.1 } }).await?;
                     }
                 }
             }

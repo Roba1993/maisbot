@@ -1,15 +1,16 @@
-//! A shell in the session's VM.
+//! Shells in the session's VM, each in a tab of its own.
 use std::num::NonZero;
 
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{prelude::*, *};
-use maisbot_api::ConsoleInput;
+use maisbot_api::{Call, ConsoleInput};
 
 use crate::{
     app::Maisbot,
     look::{CODE, Palette, palette, scaled},
     text::Language,
     typing::{TYPING, Typed, Typing},
+    views::View,
 };
 
 const LINE_HEIGHT: f32 = 18.;
@@ -18,6 +19,7 @@ const HISTORY: usize = 5000;
 type Line = (SharedString, Vec<TextRun>);
 
 pub struct Console {
+    number: u8,
     pub open: bool,
     pub closed: Option<SharedString>,
     screen: vt100::Parser,
@@ -89,18 +91,19 @@ fn sizes(screen: &vt100::Screen) -> (u16, u16) {
 }
 
 impl Console {
-    pub fn new(cx: &mut Context<Maisbot>) -> Self {
+    fn new(number: u8, cx: &mut Context<Maisbot>) -> Self {
         let typing = cx.new(Typing::new);
-        cx.subscribe(&typing, |this, _, typed: &Typed, _| {
+        cx.subscribe(&typing, move |this, _, typed: &Typed, _| {
+            let Some(console) = this.consoles.get(&number) else { return };
             let text = match typed {
                 Typed::Text(text) => text.replace('\n', "\r"),
-                Typed::Pasted(text) => this.console.pasted(text),
+                Typed::Pasted(text) => console.pasted(text),
                 Typed::Deleted(count) => "\x7f".repeat(*count),
             };
-            this.type_in_console(text);
+            this.type_in_console(number, text);
         })
         .detach();
-        Self { open: false, closed: None, screen: screen(24, 80), typing, scrolled: 0. }
+        Self { number, open: false, closed: None, screen: screen(24, 80), typing, scrolled: 0. }
     }
 
     pub fn clear(&mut self) {
@@ -199,7 +202,7 @@ impl Console {
     }
 
     pub fn render(&self, language: Language, window: &Window, cx: &mut Context<Maisbot>) -> AnyElement {
-        let palette = palette(cx.theme().is_dark());
+        let (palette, number) = (palette(cx.theme().is_dark()), self.number);
         let (font, cell) = Self::cell(window, cx);
         let (lines, cursor) = self.lines(&font, palette);
         let (maisbot, focused) = (cx.entity().downgrade(), self.typing.read(cx).focus.is_focused(window));
@@ -208,7 +211,8 @@ impl Console {
             move |bounds, window, _| {
                 let columns = (bounds.size.width / cell.width) as u16;
                 let rows = (bounds.size.height / cell.height) as u16;
-                window.on_next_frame(move |_, cx| _ = maisbot.update(cx, |this, cx| this.console_size(columns, rows, cx)));
+                window
+                    .on_next_frame(move |_, cx| _ = maisbot.update(cx, |this, cx| this.console_size(number, columns, rows, cx)));
             },
             move |bounds, (), window, cx| {
                 Typing::listen(&typing, bounds, window, cx);
@@ -243,13 +247,12 @@ impl Console {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.console.focus(window, cx);
-                    this.reopen_console();
+                    this.reopen_console(window, cx);
                     cx.notify();
                 }),
             )
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
-                let console = &mut this.console;
+                let Some(console) = this.consoles.get_mut(&number) else { return };
                 console.scrolled += event.delta.pixel_delta(cell.height).y / cell.height;
                 let lines = console.scrolled.trunc();
                 console.scrolled -= lines;
@@ -257,19 +260,77 @@ impl Console {
                 console.screen.screen_mut().set_scrollback(at.max(0.) as usize);
                 cx.notify();
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let Some(console) = this.consoles.get(&number) else { return };
                 let text = if Typing::paste_key(&event.keystroke) {
-                    cx.read_from_clipboard().and_then(|item| item.text()).map(|text| this.console.pasted(&text))
+                    cx.read_from_clipboard().and_then(|item| item.text()).map(|text| console.pasted(&text))
                 } else {
-                    bytes(&event.keystroke, this.console.screen.screen().application_cursor())
+                    bytes(&event.keystroke, console.screen.screen().application_cursor())
                 };
                 if let Some(text) = text {
-                    this.type_in_console(text);
+                    this.type_in_console(number, text);
                     cx.stop_propagation();
                 }
             }))
             .children(hint.map(|hint| div().absolute().bottom_2().left_2().text_color(rgb(palette.colors[3])).child(hint)))
             .into_any_element()
+    }
+}
+
+impl Maisbot {
+    /// Whether a shell runs.
+    pub fn has_console(&self) -> bool {
+        self.consoles.values().any(|console| console.open)
+    }
+
+    /// Shows the console in front and starts a shell in it if none runs there.
+    pub fn reopen_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.chat.as_ref().map(|chat| chat.session.clone()).filter(|_| self.may_edit()) else { return };
+        let number = self.own_tabs().map_or(0, |tabs| tabs.consoles.open);
+        let ready = self.send.is_some();
+        let console = self.consoles.entry(number).or_insert_with(|| Console::new(number, cx));
+        console.focus(window, cx);
+        if !console.open && ready {
+            console.clear();
+            console.open = true;
+            let (columns, rows) = console.size();
+            self.tell(Call::OpenConsole { session, number, columns, rows });
+        }
+    }
+
+    pub fn console_size(&mut self, number: u8, columns: u16, rows: u16, cx: &mut Context<Self>) {
+        let Some(console) = self.consoles.get_mut(&number) else { return };
+        if let Some(input) = console.resized(columns, rows) {
+            if console.open {
+                self.tell(Call::Console { number, input });
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn type_in_console(&mut self, number: u8, text: String) {
+        if let Some(console) = self.consoles.get_mut(&number).filter(|console| console.open) {
+            console.scroll_down();
+            self.tell(Call::Console { number, input: ConsoleInput::Text(text) });
+        }
+    }
+
+    pub fn end_console(&mut self, number: u8) {
+        if self.consoles.remove(&number).is_some() {
+            self.tell(Call::CloseConsole { number });
+        }
+    }
+
+    pub fn end_consoles(&mut self) {
+        let all: Vec<_> = self.consoles.keys().copied().collect();
+        all.into_iter().for_each(|number| self.end_console(number));
+    }
+
+    pub fn render_consoles(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.own_tabs().map_or(0, |tabs| tabs.consoles.open);
+        let console = self.consoles.get(&open).map(|console| console.render(self.language, window, cx));
+        let console = div().flex_1().min_h_0().w_full().children(console);
+        v_flex().size_full().min_w_0().child(self.render_subs(View::Console, cx)).child(console).into_any_element()
     }
 }
 
