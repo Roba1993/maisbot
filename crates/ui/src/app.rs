@@ -17,16 +17,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use maisbot_api::{
-    API_VERSION, Account, Ai, BrowserInput, CONSOLE, Call, ChatInfo, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace,
-    LOGIN_NEEDED, Live, Login, Overview, Permission, ProjectInfo, Reply, Role, ServerMessage, SessionInfo, TurnRequest,
-    preview_url,
+    API_VERSION, Account, Ai, CONSOLE, Call, ChatInfo, ClientMessage, ConsoleInput, DeviceLoad, FRAME, FolderPlace, LOGIN_NEEDED,
+    Login, Overview, Permission, ProjectInfo, Reply, Role, ScreenInput, ServerMessage, SessionInfo, TurnRequest,
 };
 
 use crate::{
     access::AccessView,
     ais::{self, AisView},
     automations::AutomationsView,
-    browser::{Browser, key_input},
     chat::{Chat, WIDTH},
     connectors::{ConnectorsView, Wanted},
     console::Console,
@@ -40,6 +38,8 @@ use crate::{
     pictures::Pictures,
     platform::{self, Connection, Event, Settings},
     publish::{Publish, Step},
+    screen::{Screen, key_input},
+    servers::Web,
     services::{self, ServicesView},
     skills::SkillsView,
     speech::Speech,
@@ -123,7 +123,16 @@ pub enum Pending {
     Document {
         name: String,
     },
-    Preview,
+    /// Opens in the user's own browser, with this path.
+    Preview {
+        path: String,
+    },
+    /// Opens in the view of the interface.
+    Web {
+        session: String,
+        number: u32,
+        path: String,
+    },
     Folders,
     Folder {
         path: String,
@@ -202,7 +211,8 @@ pub struct Maisbot {
     pub files: Files,
     /// Those of the sessions that were open before, with texts that are not saved.
     pub other_files: HashMap<String, Files>,
-    pub browser: Browser,
+    pub screen: Screen,
+    pub web: Web,
     pub console: Console,
     pub services: ServicesView,
     pub tasks: TasksView,
@@ -314,7 +324,8 @@ impl Maisbot {
             ais,
             files: Files::default(),
             other_files: HashMap::new(),
-            browser: Browser::new(window, cx),
+            screen: Screen::new(window, cx),
+            web: Web::default(),
             console: Console::new(cx),
             services: ServicesView::new(window, cx),
             tasks: TasksView::new(window, cx),
@@ -403,7 +414,7 @@ impl Maisbot {
     pub fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state = State::Connecting;
         cx.notify();
-        let url = platform::socket_url(&self.settings.hub);
+        let url = platform::socket_url(&self.settings.hub, "/client");
         let login = Login { version: API_VERSION, key: self.settings.key.clone() };
         let login = serde_json::to_string(&login).expect("login serializes");
         self.connection = cx.spawn_in(window, async move |this, cx| {
@@ -427,7 +438,7 @@ impl Maisbot {
                 }
                 let lost = this.update_in(cx, |this, window, cx| {
                     this.send = None;
-                    this.browser.clear(window);
+                    this.screen.clear(window);
                     this.console.open = false;
                     this.pending.clear();
                     this.pictures.papers.lose();
@@ -458,7 +469,7 @@ impl Maisbot {
 
     fn receive_binary(&mut self, data: &[u8], window: &mut Window, cx: &mut Context<Self>) {
         match data.split_first() {
-            Some((&FRAME, jpeg)) if self.browser.open => self.browser.show(jpeg, self.language, window),
+            Some((&FRAME, jpeg)) if self.screen.open => self.screen.show(jpeg, self.language, window),
             Some((&CONSOLE, output)) if self.console.open => self.console.print(output),
             _ => return,
         }
@@ -498,6 +509,9 @@ impl Maisbot {
                     self.follow();
                     self.show_view(window, cx);
                     self.use_linked_code(window, cx);
+                    if platform::was_in_settings() {
+                        self.open_panel(Kind::Settings, window, cx);
+                    }
                     if self.unfolded.is_empty() {
                         let first = self.overview.projects.iter().find(|project| !project.chats);
                         let first = first.map(|project| project.id.clone());
@@ -554,10 +568,10 @@ impl Maisbot {
                     self.load_files();
                 }
             }
-            ServerMessage::Page { url } => self.browser.set_address(url, window, cx),
-            ServerMessage::BrowserClosed { reason } => {
-                self.browser.clear(window);
-                self.browser.closed = Some(reason.into());
+            ServerMessage::Program { command } => self.screen.set_command(command, window, cx),
+            ServerMessage::ScreenClosed { reason } => {
+                self.screen.clear(window);
+                self.screen.closed = Some(reason.into());
             }
             ServerMessage::ConsoleClosed { reason } => {
                 self.console.open = false;
@@ -593,13 +607,12 @@ impl Maisbot {
                     self.pictures.papers.receive(ticket, document);
                 }
                 (Some(Pending::Document { name }), Ok(Reply::Data(data))) => self.save_document(name, data, cx),
-                (Some(Pending::InVm { session }), result) => self.vm_answer(session, result),
-                (Some(Pending::Preview), Ok(Reply::Preview { port, path })) => {
-                    match preview_url(&self.settings.hub, port, &path) {
-                        Some(url) => cx.open_url(&url),
-                        None => self.error = Some(self.language.get("bad_address")),
-                    }
+                (Some(Pending::InVm { session }), result) => self.vm_answer(session, result, window, cx),
+                (Some(Pending::Web { session, number, path }), Ok(Reply::Preview(url))) => {
+                    self.web_answer((&session, number), &(url + &path), window, cx);
                 }
+                (Some(Pending::Web { number, .. }), Err(error)) => self.web_refused(number, &error, cx),
+                (Some(Pending::Preview { path }), Ok(Reply::Preview(url))) => cx.open_url(&(url + &path)),
                 (Some(Pending::Load), Ok(Reply::Load(devices))) => self.receive_load(devices),
                 (Some(Pending::Folders), Ok(Reply::Folders(list))) => {
                     if let Some(picker) = &mut self.picker {
@@ -1046,6 +1059,7 @@ impl Maisbot {
         };
         let name = name.cloned().unwrap_or_default();
         if kind == Kind::Settings {
+            self.check_addresses(cx);
             for (span, days) in SPANS.into_iter().enumerate() {
                 self.call(Call::Usage { since: since(days) }, Pending::Usage { span });
             }
@@ -1268,7 +1282,7 @@ impl Maisbot {
         let (language, writing, applied, folder) = (self.language, self.writing, info.applied, project.folder.is_some());
         let maisbot = cx.entity().downgrade();
         let button = Button::new("files-more").small().ghost().icon(IconName::Ellipsis).tooltip(language.get("more"));
-        Some(button.dropdown_menu(move |menu, _, _| {
+        let menu = button.dropdown_menu(move |menu, _, _| {
             let item = |key: &str, act: fn(&mut Self, &mut Window, &mut Context<Self>)| {
                 let maisbot = maisbot.clone();
                 PopupMenuItem::new(language.get(key)).on_click(move |_, window, cx| {
@@ -1286,27 +1300,28 @@ impl Maisbot {
             let menu = if folder { menu.item(write.disabled(writing)) } else { menu };
             let menu = if applied { menu.item(undo.disabled(writing)) } else { menu };
             menu.item(item("publish_open", |this, window, cx| this.open_publish(window, cx)))
-        }))
+        });
+        Some(menu.on_open_change(Self::covers(cx)))
     }
 
     pub fn last_state(&self) -> i64 {
         self.current().and_then(|info| info.saved).unwrap_or(0)
     }
 
-    pub fn browse(&mut self, input: BrowserInput) {
-        if self.browser.open {
-            self.tell(Call::Browser(input));
-        } else if let BrowserInput::Open { .. } = input {
-            // The browser was closed; opening it again takes a moment, so the address is sent after it.
-            self.open_browser(self.browser.live);
-            self.tell(Call::Browser(input));
+    pub fn use_screen(&mut self, input: ScreenInput) {
+        if self.screen.open {
+            self.tell(Call::Screen(input));
+        } else if let ScreenInput::Run { .. } = input {
+            // The screen was closed; opening it again takes a moment, so the command is sent after it.
+            self.open_screen();
+            self.tell(Call::Screen(input));
         }
     }
 
     /// Sends a key that types nothing.
     pub fn press(&mut self, key: &str) {
-        if let Some(input) = key_input(&Keystroke { key: key.into(), ..Default::default() }, self.browser.live) {
-            self.browse(input);
+        if let Some(input) = key_input(&Keystroke { key: key.into(), ..Default::default() }) {
+            self.use_screen(input);
         }
     }
 
@@ -1315,33 +1330,17 @@ impl Maisbot {
         self.call(call, Pending::Nothing);
     }
 
-    fn open_browser(&mut self, live: Live) {
+    fn open_screen(&mut self) {
         let Some(session) = self.chat.as_ref().map(|chat| chat.session.clone()).filter(|_| self.may_edit()) else { return };
-        let (width, height) = self.browser.size();
-        (self.browser.open, self.browser.live) = (true, live);
-        self.browser.closed = None;
-        self.tell(Call::OpenBrowser { session, live, width, height });
+        self.screen.open = true;
+        self.screen.closed = None;
+        self.tell(Call::OpenScreen { session });
     }
 
-    pub fn browser_bounds(&mut self, bounds: Bounds<Pixels>) {
-        if let Some(input) = self.browser.resized(bounds) {
-            self.tell(Call::Browser(input));
-        }
-    }
-
-    /// Opens the web server of the VM in the user's own browser. With several or none a small window tells more.
-    pub fn preview(&mut self, cx: &mut Context<Self>) {
-        match self.seen.vm.ports[..] {
-            [port] => self.open_preview(port, cx),
-            _ => self.browser.asks = true,
-        }
-        cx.notify();
-    }
-
-    pub fn open_preview(&mut self, port: u16, cx: &mut Context<Self>) {
-        self.browser.asks = false;
+    /// Opens a web server of the VM in the user's own browser.
+    pub fn open_preview(&mut self, port: u16, path: &str, cx: &mut Context<Self>) {
         if let Some(chat) = &self.chat {
-            self.call(Call::Preview { session: chat.session.clone(), port }, Pending::Preview);
+            self.call(Call::Preview { session: chat.session.clone(), port }, Pending::Preview { path: path.into() });
         }
         cx.notify();
     }
@@ -1372,19 +1371,19 @@ impl Maisbot {
         }
     }
 
-    /// Starts what the open tab needs. Pictures of the page only come while somebody looks.
+    /// Starts what the open tab needs. Pictures of the screen only come while somebody looks.
     pub fn show_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab();
-        let live = if let View::Live(live) = tab { Some(live) } else { None };
-        if self.browser.open && live != Some(self.browser.live) {
-            self.browser.clear(window);
-            self.tell(Call::CloseBrowser);
+        if self.screen.open && tab != View::Screen {
+            self.screen.clear(window);
+            self.tell(Call::CloseScreen);
         }
-        if let Some(live) = live.filter(|_| !self.browser.open && self.send.is_some()) {
+        if tab == View::Screen && !self.screen.open && self.send.is_some() {
             // The picture and the message are of another one.
-            self.browser.clear(window);
-            self.open_browser(live);
+            self.screen.clear(window);
+            self.open_screen();
         }
+        self.look_at_web(window, cx);
         if tab == View::Console {
             self.reopen_console();
             self.console.focus(window, cx);
@@ -1396,9 +1395,10 @@ impl Maisbot {
     }
 
     fn close_views(&mut self, window: &mut Window) {
-        self.browser.clear(window);
+        self.screen.clear(window);
+        self.web.clear();
         self.console.clear();
-        self.tell(Call::CloseBrowser);
+        self.tell(Call::CloseScreen);
         self.tell(Call::CloseConsole);
     }
 
@@ -1551,6 +1551,12 @@ impl Maisbot {
         let view = match open {
             _ if self.panel.is_some() => {
                 let render = |panel: &Panel| match panel.kind {
+                    Kind::Settings => {
+                        let addresses = self.render_addresses(cx);
+                        panel
+                            .render_settings(Panel::page(), &self.overview, self.language, &self.settings, addresses, cx)
+                            .into_any_element()
+                    }
                     Kind::Access => self.render_access(Panel::page(), cx).into_any_element(),
                     Kind::Ais => self.render_ais(Panel::page(), cx).into_any_element(),
                     Kind::Connectors => self.render_connectors(Panel::page(), cx).into_any_element(),
@@ -1571,7 +1577,6 @@ impl Maisbot {
                         &self.overview,
                         self.language,
                         self.error.is_some(),
-                        &self.settings,
                         [self.render_vm_state(panel, cx), self.render_vm_tools(panel, cx), self.render_move(panel, cx)],
                         cx,
                     ),
@@ -1590,7 +1595,8 @@ impl Maisbot {
             }
             View::Chat => self.render_chat(narrow, cx).into_any_element(),
             View::Files => self.render_files(narrow, cx),
-            View::Live(_) => self.browser.render(&self.seen.vm.ports, self.language, cx),
+            View::Screen => self.screen.render(self.language, cx),
+            View::Web(number) => self.render_web(number, cx),
             View::Console => self.console.render(self.language, window, cx),
             View::Services => self.render_services(cx).into_any_element(),
             View::Machine => self.render_machine(cx).into_any_element(),
@@ -1745,6 +1751,7 @@ impl Maisbot {
 
 impl Render for Maisbot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.web.begin(window);
         let large = self.render_large(cx);
         let root = v_flex().size_full().relative().bg(cx.theme().background).text_color(cx.theme().foreground);
         let root = root.on_action(cx.listener(|this, _: &OpenSearch, window, cx| this.open_search(window, cx)));

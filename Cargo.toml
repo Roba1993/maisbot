@@ -16,6 +16,7 @@ maisbot-pair = { path = "crates/pair" }
 maisbot-protocol = { path = "crates/protocol" }
 maisbot-vm = { path = "crates/vm" }
 maisbot-voice = { path = "crates/voice" }
+maisbot-webview = { path = "crates/webview" }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"

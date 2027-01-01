@@ -70,6 +70,6 @@ RUN --network=none maisbot-bridge check
 COPY docker/maisbot-login docker/maisbot-backup docker/maisbot-reset-login /usr/local/bin/
 COPY --from=web /web/ /usr/local/share/maisbot/web/
 
-EXPOSE 8470 8471
+EXPOSE 8470
 VOLUME /data
 CMD ["/usr/local/bin/maisbot-init"]

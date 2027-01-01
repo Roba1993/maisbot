@@ -87,6 +87,41 @@ window.maisbot = (() => {
       return "null";
     },
     state: () => ask("state"),
+    // What is wrong with the addresses of the hub: keys of texts, each with its address.
+    check: async () => {
+      const path = "/.maisbot/check", problems = [], time = () => AbortSignal.timeout(8000);
+      const load = address => fetch(address + path, {cache: "no-store", signal: time()}).then(answer => answer.json());
+      const here = await load(""), wrong = (text, address) => problems.push([text, address]);
+      if (here.url !== location.origin) return JSON.stringify([["check_url", here.url]]);
+      const socket = address => new Promise(resolve => {
+        const open = new WebSocket(address.replace("http", "ws") + path);
+        open.onmessage = event => { resolve(JSON.parse(event.data).id === here.id); open.close(); };
+        open.onerror = open.onclose = () => resolve(false);
+        setTimeout(() => resolve(false), 8000);
+      });
+      // The page may only ask the address that the hub had when it was loaded.
+      const old = () => { sessionStorage.setItem("maisbot:check", "1"); location.reload(); };
+      addEventListener("securitypolicyviolation", old);
+      const sockets = async address => await socket(address) || wrong("check_sockets", address);
+      await sockets(here.url);
+      if (here.forwarded && !here.behind_proxy) wrong("check_proxy", here.url);
+      if (!here.web) {
+        wrong("check_no_web", here.url);
+      } else {
+        const there = await load(here.web).catch(() => null);
+        // Without an answer that this page may read, another server can still be there.
+        const other = () => fetch(here.web + path, {mode: "no-cors", cache: "no-store", signal: time()}).then(() => true, () => false);
+        if (there ? there.id !== here.id : await other()) wrong("check_other", here.web);
+        else if (!there) wrong("check_reach", here.web);
+        else {
+          if (there.host?.replace(/:(80|443)$/, "") !== new URL(here.web).host) wrong("check_host", here.web);
+          await sockets(here.web);
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+      removeEventListener("securitypolicyviolation", old);
+      return JSON.stringify(problems);
+    },
     logout: () => ask("logout", {}),
     login: async () => {
       const {id, options} = JSON.parse(await ask("login", {}));

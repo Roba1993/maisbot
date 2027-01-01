@@ -1,6 +1,9 @@
 //! The line of tabs above every page. A VM always has chat and files. Its other views only come when there is
 //! something to see in them or when the user adds them.
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _,
@@ -9,11 +12,12 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::{assets::IconName, prelude::*, *};
-use maisbot_api::{BROWSERS, BrowserInput, Call, InVm, Live, Reply};
+use maisbot_api::{Call, InVm, Reply};
 
 use crate::{
     app::{Maisbot, Pending},
     panels::{Kind, PARTS, Panel, Part, TABS},
+    servers::{in_machine, server},
     start::Start,
     text::Language,
 };
@@ -27,7 +31,9 @@ pub enum View {
     #[default]
     Chat,
     Files,
-    Live(Live),
+    /// A browser tab, drawn by this device. The first comes by itself with a web server; there can be any number.
+    Web(u32),
+    Screen,
     Console,
     Services,
     Machine,
@@ -41,9 +47,8 @@ impl View {
             Self::Chat if planner => "planner",
             Self::Chat => "chat",
             Self::Files => "files",
-            Self::Live(Live::Browser(1)) => "browser",
-            Self::Live(Live::Browser(number)) => return format!("{} {number}", language.get("browser")).into(),
-            Self::Live(Live::Screen) => "screen",
+            Self::Web(_) => "browser",
+            Self::Screen => "screen",
             Self::Console => "console",
             Self::Services => "services",
             Self::Machine => "performance",
@@ -60,6 +65,8 @@ pub struct Tabs {
     added: BTreeSet<View>,
     /// What the user closed although it goes on. It comes back when it starts anew.
     closed: BTreeSet<View>,
+    /// Where the browser tabs are, by their numbers.
+    pub addresses: BTreeMap<u32, String>,
 }
 
 /// What there is to see in the VM of the open session.
@@ -73,10 +80,8 @@ pub struct Seen {
 
 /// The views in which something goes on.
 fn running(vm: &InVm) -> BTreeSet<View> {
-    let mut views: BTreeSet<View> = vm.browsers.iter().map(|number| View::Live(Live::Browser(*number))).collect();
-    views.extend(vm.screen.then_some(View::Live(Live::Screen)));
-    views.extend(vm.services.then_some(View::Services));
-    views
+    let all = [(!vm.ports.is_empty(), View::Web(0)), (vm.screen, View::Screen), (vm.services, View::Services)];
+    all.into_iter().filter_map(|(runs, view)| runs.then_some(view)).collect()
 }
 
 impl Tabs {
@@ -89,13 +94,17 @@ impl Tabs {
         views.into_iter().collect()
     }
 
-    /// What the user may add: of the browsers only the next one.
+    /// What the user may add.
     fn more(&self, vm: &InVm) -> Vec<View> {
         let shown = self.shown(vm);
-        let missing = |view: &View| !shown.contains(view);
-        let browser = (1..=BROWSERS).map(|number| View::Live(Live::Browser(number))).find(missing);
-        let others = [View::Live(Live::Screen), View::Console, View::Services, View::Machine];
-        browser.into_iter().chain(others.into_iter().filter(missing)).collect()
+        let all = [View::Web(self.free_web(vm)), View::Screen, View::Console, View::Services, View::Machine];
+        all.into_iter().filter(|view| !shown.contains(view)).collect()
+    }
+
+    /// The number for one more browser tab.
+    fn free_web(&self, vm: &InVm) -> u32 {
+        let shown = self.shown(vm);
+        (0..).find(|number| !shown.contains(&View::Web(*number))).expect("numbers do not end")
     }
 
     fn add(&mut self, view: View) {
@@ -107,6 +116,9 @@ impl Tabs {
     fn close(&mut self, view: View, vm: &InVm) {
         let shown = self.shown(vm);
         self.added.remove(&view);
+        if let View::Web(number) = view {
+            self.addresses.remove(&number);
+        }
         if running(vm).contains(&view) {
             self.closed.insert(view);
         }
@@ -157,6 +169,28 @@ impl Maisbot {
         if let Some(chat) = &self.chat {
             self.tabs.entry(chat.session.clone()).or_default().open = view;
         }
+    }
+
+    pub fn add_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_tabs(|tabs, _| tabs.add(view), window, cx);
+    }
+
+    /// The number for one more browser tab. Nothing without a VM.
+    pub fn free_web(&self) -> Option<u32> {
+        let chat = self.chat.as_ref().filter(|_| self.shows_files())?;
+        let vm = self.in_vm();
+        Some(self.tabs.get(&chat.session).map_or_else(|| Tabs::default().free_web(&vm), |tabs| tabs.free_web(&vm)))
+    }
+
+    /// Browser tabs are called after their servers.
+    fn view_name(&self, view: View) -> SharedString {
+        let address = match view {
+            View::Web(number) => self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)?.addresses.get(&number)),
+            _ => None,
+        };
+        address
+            .and_then(|address| server(address))
+            .map_or_else(|| view.name(self.is_planner(), self.language), |name| name.to_owned().into())
     }
 
     fn change_tabs(&mut self, change: impl FnOnce(&mut Tabs, &InVm), window: &mut Window, cx: &mut Context<Self>) {
@@ -246,10 +280,10 @@ impl Maisbot {
 
     /// The views of the open session. `settings` are its own or those of its chat.
     fn render_session_tabs(&self, settings: Option<&Panel>, cx: &mut Context<Self>) -> Vec<Div> {
-        let (open, shown, planner) = (self.tab(), self.shown_tabs(), self.is_planner());
+        let (open, shown) = (self.tab(), self.shown_tabs());
         let tabs = shown.iter().map(|view| {
             let (view, active) = (*view, *view == open && settings.is_none());
-            let name = view.name(planner, self.language);
+            let name = self.view_name(view);
             let closes = !ALWAYS.contains(&view);
             let close = closes.then(|| {
                 let close = Button::new(SharedString::from(format!("close-{view:?}"))).xsmall().ghost().icon(IconName::X);
@@ -257,6 +291,9 @@ impl Maisbot {
                     if view == View::Console {
                         this.console.clear();
                         this.tell(Call::CloseConsole);
+                    }
+                    if let View::Web(number) = view {
+                        this.web.tabs.remove(&number);
                     }
                     this.change_tabs(|tabs, vm| tabs.close(view, vm), window, cx);
                 }))
@@ -294,14 +331,29 @@ impl Maisbot {
         }
         let maisbot = cx.entity().downgrade();
         let button = Button::new("add-view").xsmall().ghost().icon(IconName::Plus).tooltip(self.language.get("add_view"));
-        Some(button.dropdown_menu(move |menu, _, _| {
+        let menu = button.dropdown_menu(move |menu, _, _| {
             more.iter().fold(menu, |menu, (view, name)| {
                 let (maisbot, view) = (maisbot.clone(), *view);
                 menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, window, cx| {
-                    _ = maisbot.update(cx, |this, cx| this.change_tabs(|tabs, _| tabs.add(view), window, cx));
+                    _ = maisbot.update(cx, |this, cx| match view {
+                        View::Web(_) => this.add_web(None, window, cx),
+                        _ => this.add_view(view, window, cx),
+                    });
                 }))
             })
-        }))
+        });
+        Some(menu.on_open_change(Self::covers(cx)))
+    }
+
+    /// For menus that can lie over the page of a server.
+    pub fn covers(cx: &Context<Self>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+        let maisbot = cx.entity().downgrade();
+        move |open, _, cx| {
+            _ = maisbot.update(cx, |this, cx| {
+                this.web.covered = *open;
+                cx.notify();
+            });
+        }
     }
 
     pub fn watch_vm(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
@@ -319,7 +371,8 @@ impl Maisbot {
             return;
         }
         let works = self.current().is_some_and(|info| info.working);
-        let active = works || self.browser.open || self.console.open || self.shows_services();
+        let active =
+            works || self.screen.open || matches!(self.tab(), View::Web(_)) || self.console.open || self.shows_services();
         if active || self.seen.moved || self.seen.session != session {
             // One more time after the end of the work.
             self.seen.moved = works;
@@ -327,7 +380,7 @@ impl Maisbot {
         }
     }
 
-    pub fn vm_answer(&mut self, session: String, result: Result<Reply, String>) {
+    pub fn vm_answer(&mut self, session: String, result: Result<Reply, String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.chat.as_ref().is_none_or(|chat| chat.session != session) {
             return;
         }
@@ -336,77 +389,66 @@ impl Maisbot {
         if let Some(tabs) = self.tabs.get_mut(&session) {
             tabs.look(&vm);
         }
-        // Then the button for the preview does without a question.
-        self.browser.asks &= vm.ports.len() != 1;
         (self.seen.session, self.seen.vm) = (session, vm);
+        self.look_at_web(window, cx);
     }
 
-    /// Links to a server in the VM only work in its own browser. All others open outside.
+    /// Links to a server in the VM only work through the hub. All others open outside.
     pub fn follow_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !is_local(url) || !self.shows_files() {
-            return cx.open_url(url);
-        }
-        self.change_tabs(|tabs, _| tabs.add(View::Live(Live::Browser(1))), window, cx);
-        self.browse(BrowserInput::Open { url: url.into() });
+        let Some((port, path)) = in_machine(url).filter(|_| self.shows_files()) else { return cx.open_url(url) };
+        let first = self.web.tabs.is_empty().then_some(0);
+        let Some(number) = self.web.with_port(port).or(first).or_else(|| self.free_web()) else { return };
+        // Opened first, so that the tab does not begin with another server.
+        self.open_web(number, port, &path, window, cx);
+        self.add_view(View::Web(number), window, cx);
     }
-}
-
-fn is_local(url: &str) -> bool {
-    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"));
-    let host = rest.and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or_default();
-    let name = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(name, _)| name);
-    ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"].contains(&name)
 }
 
 #[cfg(test)]
 mod tests {
-    use maisbot_api::{InVm, Live};
+    use maisbot_api::InVm;
 
-    use super::{Tabs, View, is_local};
-
-    #[test]
-    fn only_servers_of_the_vm_are_local() {
-        for url in ["http://localhost:8000", "http://localhost/a:b", "https://127.0.0.1:3000/x?y", "http://[::1]:80/"] {
-            assert!(is_local(url), "{url}");
-        }
-        for url in
-            ["https://example.com", "http://localhost.example.com:80/", "http://localhost:1@example.com/", "mailto:a@localhost"]
-        {
-            assert!(!is_local(url), "{url}");
-        }
-    }
-
-    const BROWSER: View = View::Live(Live::Browser(1));
-    const SECOND: View = View::Live(Live::Browser(2));
-    const SCREEN: View = View::Live(Live::Screen);
+    use super::{Tabs, View};
 
     #[test]
     fn tabs_come_when_something_runs() {
         let mut tabs = Tabs::default();
-        let (quiet, busy) = (InVm::default(), InVm { browsers: vec![1], screen: true, ..Default::default() });
+        let (quiet, busy) = (InVm::default(), InVm { ports: vec![80], screen: true, ..Default::default() });
         assert_eq!(tabs.shown(&quiet), [View::Chat, View::Files]);
-        assert_eq!(tabs.shown(&busy), [View::Chat, View::Files, BROWSER, SCREEN]);
+        assert_eq!(tabs.shown(&busy), [View::Chat, View::Files, View::Web(0), View::Screen]);
         // Closed, it only comes back with a new start.
-        tabs.open = SCREEN;
-        tabs.close(SCREEN, &busy);
+        tabs.open = View::Screen;
+        tabs.close(View::Screen, &busy);
         tabs.look(&busy);
-        assert_eq!((tabs.open, tabs.shown(&busy).contains(&SCREEN)), (BROWSER, false));
+        assert_eq!((tabs.open, tabs.shown(&busy).contains(&View::Screen)), (View::Web(0), false));
         tabs.look(&quiet);
-        assert!(tabs.shown(&busy).contains(&SCREEN));
+        assert!(tabs.shown(&busy).contains(&View::Screen));
         // Nobody loses the view in front of them.
-        assert_eq!(tabs.shown(&quiet).last(), Some(&BROWSER));
+        assert_eq!(tabs.shown(&quiet).last(), Some(&View::Web(0)));
     }
 
     #[test]
     fn the_user_adds_and_closes_tabs() {
         let mut tabs = Tabs::default();
-        let vm = InVm { browsers: vec![1], ..Default::default() };
-        assert_eq!(tabs.more(&vm), [SECOND, SCREEN, View::Console, View::Services, View::Machine]);
-        tabs.add(SECOND);
+        let vm = InVm { ports: vec![80], ..Default::default() };
+        assert_eq!(tabs.more(&vm), [View::Web(1), View::Screen, View::Console, View::Services, View::Machine]);
+        tabs.add(View::Screen);
         tabs.add(View::Console);
-        assert_eq!(tabs.shown(&vm)[2..], [BROWSER, SECOND, View::Console]);
+        assert_eq!(tabs.shown(&vm)[2..], [View::Web(0), View::Screen, View::Console]);
         tabs.close(View::Console, &vm);
-        tabs.close(SECOND, &vm);
-        assert_eq!((tabs.open, tabs.shown(&vm).len()), (BROWSER, 3));
+        tabs.close(View::Screen, &vm);
+        assert_eq!((tabs.open, tabs.shown(&vm).len()), (View::Web(0), 3));
+    }
+
+    #[test]
+    fn there_are_any_number_of_browser_tabs() {
+        let mut tabs = Tabs::default();
+        let vm = InVm { ports: vec![80], ..Default::default() };
+        tabs.add(View::Web(1));
+        tabs.add(View::Web(2));
+        tabs.addresses.insert(1, "example.com".into());
+        assert_eq!(tabs.shown(&vm)[2..], [View::Web(0), View::Web(1), View::Web(2)]);
+        tabs.close(View::Web(1), &vm);
+        assert_eq!((tabs.free_web(&vm), tabs.addresses.len(), tabs.open), (1, 0, View::Web(2)));
     }
 }

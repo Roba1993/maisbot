@@ -17,7 +17,7 @@ bytes.workspace = true
 exs = { version = "0.3.1", features = ["serde", "json", "url", "rand", "http"] }
 futures-util.workspace = true
 hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1.22", features = ["tokio"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "tokio"] }
 rand.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true

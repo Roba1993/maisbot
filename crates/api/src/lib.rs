@@ -1147,7 +1147,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 33;
+pub const API_VERSION: u32 = 34;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1193,15 +1193,12 @@ pub enum Call {
         #[serde(default)]
         at: Point,
     },
-    /// Shows a browser or the screen of the session's VM; see `FRAME`. Replaces the one shown before.
-    OpenBrowser {
+    /// Shows the screen of the session's VM; see `FRAME`. Replaces the one shown before.
+    OpenScreen {
         session: String,
-        live: Live,
-        width: u32,
-        height: u32,
     },
-    Browser(BrowserInput),
-    CloseBrowser,
+    Screen(ScreenInput),
+    CloseScreen,
     /// Starts a shell in the session's VM; see `CONSOLE`. Replaces the one before.
     OpenConsole {
         session: String,
@@ -1432,7 +1429,7 @@ pub enum Call {
         session: String,
         name: String,
     },
-    /// Makes a port of the VM reachable for this user's own browser.
+    /// Makes a port of the VM reachable through the hub, for the view of the interface and for the user's own browser.
     Preview {
         session: String,
         port: u16,
@@ -1610,57 +1607,38 @@ pub struct FolderPlan {
     pub written: bool,
 }
 
-/// First byte of a binary message: the rest is a picture of the page as JPEG.
+/// First byte of a binary message: the rest is a picture of the screen as JPEG.
 pub const FRAME: u8 = 0;
 /// First byte of a binary message: the rest is output of the console.
 pub const CONSOLE: u8 = 1;
-
-/// What an interface can show live from a VM.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Live {
-    /// The browsers have numbers from 1 to `BROWSERS`, and logins of their own.
-    Browser(u8),
-    /// The screen for programs with windows.
-    #[default]
-    Screen,
-}
-
-pub const BROWSERS: u8 = 3;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InVm {
     /// With a web server.
     pub ports: Vec<u16>,
-    /// The browsers that are open.
-    pub browsers: Vec<u8>,
     /// Whether a program is on the screen.
     pub screen: bool,
     /// Whether the session has services, also stopped ones.
     pub services: bool,
 }
 
-/// Positions are in pixels of the page.
+/// For the screen, where programs with windows run. Positions are in its pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BrowserInput {
-    /// An address, or for the screen a command.
-    Open {
-        url: String,
+pub enum ScreenInput {
+    /// Starts this command.
+    Run {
+        command: String,
     },
-    Back,
-    Forward,
-    Reload,
-    /// Ends the program on the screen.
+    /// Ends the program.
     Stop,
     Move {
         x: i32,
         y: i32,
-        pressed: bool,
     },
     Button {
         x: i32,
         y: i32,
         down: bool,
-        clicks: u32,
         right: bool,
     },
     Wheel {
@@ -1669,18 +1647,13 @@ pub enum BrowserInput {
         dx: i32,
         dy: i32,
     },
-    /// A key by its browser name, for example `Enter`, or for the screen a letter or digit, with the bits Alt 1, Ctrl 2, Meta 4, Shift 8.
+    /// A key by the name that browsers give it, for example `Enter`, or a letter or digit, with the bits Alt 1, Ctrl 2, Meta 4, Shift 8.
     Key {
         key: String,
-        code: u32,
         modifiers: u32,
     },
     Text {
         text: String,
-    },
-    Size {
-        width: u32,
-        height: u32,
     },
 }
 
@@ -1741,40 +1714,28 @@ pub enum Reply {
     Link(String),
     Models(Vec<String>),
     Tools(Vec<ToolInfo>),
-    /// Port of the hub and path that open the preview.
-    Preview {
-        port: u16,
-        path: String,
-    },
+    /// The address that opens the preview. The path on the server can be added to it.
+    Preview(String),
 }
 
-/// The browser's name and number of a key that types nothing.
-pub fn special_key(key: &str) -> Option<(&'static str, u32)> {
+/// The name of a key that types nothing.
+pub fn special_key(key: &str) -> Option<&'static str> {
     Some(match key {
-        "enter" => ("Enter", 13),
-        "tab" => ("Tab", 9),
-        "escape" => ("Escape", 27),
-        "backspace" => ("Backspace", 8),
-        "delete" => ("Delete", 46),
-        "left" => ("ArrowLeft", 37),
-        "up" => ("ArrowUp", 38),
-        "right" => ("ArrowRight", 39),
-        "down" => ("ArrowDown", 40),
-        "home" => ("Home", 36),
-        "end" => ("End", 35),
-        "pageup" => ("PageUp", 33),
-        "pagedown" => ("PageDown", 34),
+        "enter" => "Enter",
+        "tab" => "Tab",
+        "escape" => "Escape",
+        "backspace" => "Backspace",
+        "delete" => "Delete",
+        "left" => "ArrowLeft",
+        "up" => "ArrowUp",
+        "right" => "ArrowRight",
+        "down" => "ArrowDown",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
         _ => return None,
     })
-}
-
-/// Previews have the host of the hub but their own port, so their pages cannot read the data of the interface.
-pub fn preview_url(hub: &str, port: u16, path: &str) -> Option<String> {
-    let (scheme, rest) = hub.trim().split_once("://").unwrap_or(("http", hub.trim()));
-    let host = rest.split('/').next()?;
-    // An IPv6 address has colons inside its brackets.
-    let end = host.rfind(':').filter(|colon| host.rfind(']').is_none_or(|bracket| bracket < *colon)).unwrap_or(host.len());
-    (!host[..end].is_empty()).then(|| format!("{scheme}://{}:{port}{path}", &host[..end]))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1807,11 +1768,11 @@ pub enum ServerMessage {
     FilesChanged {
         session: String,
     },
-    /// The browser shows another address, or the screen another command; nothing if it shows no program.
-    Page {
-        url: String,
+    /// The screen shows a program with this command; nothing if it shows none.
+    Program {
+        command: String,
     },
-    BrowserClosed {
+    ScreenClosed {
         reason: String,
     },
     ConsoleClosed {
@@ -1843,15 +1804,6 @@ mod tests {
         assert_eq!(preferred(&ai).as_deref(), Some("a"));
         ai.standard = Some("b".into());
         assert_eq!(preferred(&ai).as_deref(), Some("b"));
-    }
-
-    #[test]
-    fn previews_open_on_their_own_port() {
-        let url = |hub| preview_url(hub, 8471, "/x");
-        assert_eq!(url("http://a.b:8470/").as_deref(), Some("http://a.b:8471/x"));
-        assert_eq!(url("https://a.b").as_deref(), Some("https://a.b:8471/x"));
-        assert_eq!(url("http://[::1]:8470").as_deref(), Some("http://[::1]:8471/x"));
-        assert_eq!(url("http://"), None);
     }
 
     #[test]

@@ -1,5 +1,9 @@
 //! Exchangeable VM runtime. Only this crate knows microsandbox.
-use std::{collections::HashSet, process::Stdio, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    process::Stdio,
+    sync::Mutex,
+};
 
 use anyhow::{Context, Result, bail};
 use maisbot_protocol::{ExecSpec, Internet, Load, Network, Size};
@@ -43,7 +47,12 @@ pub struct Microsandbox {
     pub prefix: String,
     /// VMs that have the programs of this version.
     pub current: Mutex<HashSet<String>>,
+    /// What was measured last.
+    pub measured: Mutex<Measured>,
 }
+
+/// By VM: how long its processors have worked and how long it ran, both in seconds.
+pub type Measured = HashMap<String, (f64, f64)>;
 
 const IMAGE: &str = "debian:13-slim";
 /// Change the number whenever base.sh changes.
@@ -101,8 +110,8 @@ fn network(Network { internet, local }: &Network) -> Result<Vec<String>> {
 #[derive(Deserialize)]
 struct Metrics {
     name: String,
-    /// 100 is one busy processor.
-    cpu_percent: f64,
+    /// How long all processors together have worked. The `cpu_percent` beside it is always 0 in msb 0.8.
+    vcpu_time_ns: u64,
     cpus: u32,
     memory_bytes: u64,
     memory_limit_bytes: u64,
@@ -115,13 +124,20 @@ struct Metrics {
     uptime_secs: f64,
 }
 
-fn parse_metrics(prefix: &str, json: &str) -> Result<Vec<(String, Load)>> {
+/// The load of the processors is the one since the measurement before, and 0 for the first one.
+fn parse_metrics(prefix: &str, json: &str, measured: &mut Measured) -> Result<Vec<(String, Load)>> {
     let all: Vec<Metrics> = serde_json::from_str(json).context("unreadable measurements of msb")?;
+    let before = std::mem::take(measured);
     let load = |vm: Metrics| {
         let name = vm.name.strip_prefix(prefix)?.to_owned();
+        let (worked, ran) = (vm.vcpu_time_ns as f64 / 1e9, vm.uptime_secs);
+        measured.insert(name.clone(), (worked, ran));
+        // A restarted VM counts from zero again.
+        let last = before.get(&name).filter(|(w, r)| worked >= *w && ran > *r);
+        let cpu = last.map_or(0., |(w, r)| (worked - w) / (ran - r) / f64::from(vm.cpus.max(1)));
         let disk = vm.upper_used_bytes.unwrap_or_default();
         let load = Load {
-            cpu: (vm.cpu_percent / f64::from(vm.cpus.max(1))).round().clamp(0., 100.) as u8,
+            cpu: (cpu * 100.).round().clamp(0., 100.) as u8,
             cpus: vm.cpus,
             memory: vm.memory_bytes,
             memory_total: vm.memory_limit_bytes,
@@ -328,7 +344,8 @@ impl VmRuntime for Microsandbox {
     }
 
     async fn load(&self) -> Result<Vec<(String, Load)>> {
-        parse_metrics(&self.prefix, &msb(&["metrics", "--format", "json"]).await?)
+        let json = msb(&["metrics", "--format", "json"]).await?;
+        parse_metrics(&self.prefix, &json, &mut self.measured.lock().unwrap())
     }
 
     fn command(&self, name: &str, spec: &ExecSpec) -> Command {
@@ -372,7 +389,13 @@ mod tests {
     #[test]
     fn sizes_stay_within_the_device() {
         let usual = Limits { cpus: 2, memory: "3G".into(), disk: "20G".into() };
-        let vms = Microsandbox { usual, most: (8, 16), prefix: PREFIX.into(), current: Default::default() };
+        let vms = Microsandbox {
+            usual,
+            most: (8, 16),
+            prefix: PREFIX.into(),
+            current: Default::default(),
+            measured: Default::default(),
+        };
         let limits = |cpus, memory, disk| {
             let limits = vms.limits(Size { cpus, memory, disk });
             (limits.cpus, limits.memory, limits.disk)
@@ -393,15 +416,22 @@ mod tests {
 
     #[test]
     fn metrics_become_shares_and_foreign_vms_stay_out() {
-        let vm = |name: &str| {
+        let vm = |name: &str, worked: u64, ran: f64| {
             format!(
-                r#"{{"name":"{name}","cpu_percent":97.6,"cpus":2,"memory_bytes":5,"memory_limit_bytes":10,"upper_used_bytes":3,
-                "upper_free_bytes":4,"net_rx_bytes":1,"net_tx_bytes":2,"uptime_secs":9.5,"more":null}}"#
+                r#"{{"name":"{name}","cpu_percent":0.0,"vcpu_time_ns":{worked},"cpus":2,"memory_bytes":5,"memory_limit_bytes":10,
+                "upper_used_bytes":3,"upper_free_bytes":4,"net_rx_bytes":1,"net_tx_bytes":2,"uptime_secs":{ran},"more":null}}"#
             )
         };
-        let found = parse_metrics(PREFIX, &format!("[{},{}]", vm("maisbot-s-a"), vm("other"))).unwrap();
+        let mut measured = Measured::new();
+        let mut read = |worked, ran| {
+            let json = format!("[{},{}]", vm("maisbot-s-a", worked, ran), vm("other", worked, ran));
+            parse_metrics(PREFIX, &json, &mut measured).unwrap()
+        };
+        let found = read(1_000_000_000, 9.5);
         assert_eq!(found.len(), 1);
-        assert_eq!((found[0].0.as_str(), found[0].1.cpu, found[0].1.disk_total, found[0].1.uptime), ("a", 49, 7, 9));
+        assert_eq!((found[0].0.as_str(), found[0].1.cpu, found[0].1.disk_total, found[0].1.uptime), ("a", 0, 7, 9));
+        // 4.9 of 10 possible seconds, then nothing, then a new start.
+        assert_eq!([read(5_900_000_000, 14.5), read(5_900_000_000, 19.5), read(100, 1.)].map(|all| all[0].1.cpu), [49, 0, 0]);
     }
 
     #[test]

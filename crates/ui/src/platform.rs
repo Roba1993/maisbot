@@ -1,9 +1,15 @@
 //! What differs between app and browser: the WebSocket, stored settings and the system's language.
 use base64::{Engine as _, prelude::BASE64_STANDARD};
+#[cfg(not(target_os = "macos"))]
+use std::{cell::Cell, rc::Rc};
+
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use gpui_kit::{App, IntoElement, Window};
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::{Bounds, DispatchPhase, MouseDownEvent, Pixels};
 use serde::{Deserialize, Serialize};
 
-use crate::look::SIZES;
+use crate::{look::SIZES, text::Language};
 
 /// Name and data of a chosen file. Without data it cannot be read or is too large.
 pub type File = (String, Option<Vec<u8>>);
@@ -54,15 +60,18 @@ impl Settings {
     }
 }
 
-/// `https://host` becomes `wss://host/client`.
-pub fn socket_url(hub: &str) -> String {
+/// What is wrong with an address of the hub: the key of a text, and the address.
+pub type Problem = (String, String);
+
+/// `https://host` and `/client` become `wss://host/client`.
+pub fn socket_url(hub: &str, path: &str) -> String {
     let hub = hub.trim().trim_end_matches('/');
     let address = match hub.split_once("://") {
         Some(("https" | "wss", rest)) => format!("wss://{rest}"),
         Some((_, rest)) => format!("ws://{rest}"),
         None => format!("ws://{hub}"),
     };
-    format!("{address}/client")
+    format!("{address}{path}")
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -109,6 +118,15 @@ mod native {
         Connection { send, events }
     }
 
+    pub async fn check(hub: String) -> Option<Vec<Problem>> {
+        let (send, found) = futures_channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+            send.send(runtime.block_on(crate::check::run(&hub))).ok();
+        });
+        found.await.ok()?
+    }
+
     pub async fn page(_: &str, _: Vec<Option<String>>) -> Result<serde_json::Value, String> {
         Err("only_browser".into())
     }
@@ -149,9 +167,24 @@ mod native {
         None
     }
 
+    pub fn was_in_settings() -> bool {
+        false
+    }
+
     fn path() -> Option<PathBuf> {
         let folder = maisbot_pair::setting("UI_DATA").map(PathBuf::from).or_else(|| maisbot_pair::data_folder().ok())?;
         Some(folder.join("ui.json"))
+    }
+
+    /// For the web view of the system.
+    pub fn page_options(language: Language, links: UnboundedSender<String>) -> maisbot_webview::Options {
+        let text = |key| language.get(key).to_string();
+        let data = path()
+            .and_then(|path| Some(path.parent()?.join("webview")))
+            .unwrap_or_else(|| env::temp_dir().join("maisbot-webview"));
+        let (from_page, no_more) = (text("page_says"), text("page_no_more"));
+        let words = maisbot_webview::Words { from_page, ok: text("ok"), cancel: text("cancel"), no_more };
+        maisbot_webview::Options { data, words, open: Box::new(move |url| drop(links.unbounded_send(url))) }
     }
 
     pub fn load() -> Settings {
@@ -247,12 +280,24 @@ mod web {
         serde_json::from_str(&answer.as_string().unwrap_or_default()).map_err(|error| error.to_string())
     }
 
+    /// Whether both addresses of the hub lead to it. Nothing if that is not known.
+    pub async fn check(_: String) -> Option<Vec<Problem>> {
+        serde_json::from_value(page("check", Vec::new()).await.ok()?).ok()
+    }
+
     /// The code in the address if a program sent the user here. It is gone after a reload.
     pub fn linked_code() -> Option<String> {
         let location = window()?.location();
         let code = location.hash().ok()?.strip_prefix("#confirm=")?.to_owned();
         location.set_hash("").ok();
         Some(code)
+    }
+
+    /// Whether the page had to load again while it checked the addresses in the settings.
+    pub fn was_in_settings() -> bool {
+        let storage = window().and_then(|window| window.session_storage().ok().flatten());
+        let mark = |storage: &web_sys::Storage| storage.get_item("maisbot:check").ok().flatten();
+        storage.is_some_and(|storage| mark(&storage).is_some() && storage.remove_item("maisbot:check").is_ok())
     }
 
     /// A page sees no files of the computer.
@@ -291,6 +336,131 @@ mod web {
         if let Some(storage) = storage {
             storage.set_item(KEY, &serde_json::to_string(settings).expect("settings serialize")).ok();
         }
+    }
+}
+
+/// The page of a web server in the VM, inside the window of the app.
+#[cfg(target_os = "macos")]
+pub struct Page(maisbot_webview::Page);
+
+#[cfg(target_os = "macos")]
+impl Page {
+    pub fn new(language: Language, links: UnboundedSender<String>, window: &mut Window, cx: &mut App) -> Option<Self> {
+        maisbot_webview::Page::new(native::page_options(language, links), window, cx).map(Self)
+    }
+
+    pub fn load(&self, url: &str) {
+        self.0.load(url);
+    }
+
+    /// The system hides the page by itself when it is not drawn.
+    pub fn begin(&self, _: &mut Window) {}
+
+    /// Menus lie over the page anyway.
+    pub fn element(&self, _: bool) -> impl IntoElement + use<> {
+        self.0.view.clone()
+    }
+}
+
+/// The page lies over everything that the interface draws, so it is moved with its place and hidden when something covers it.
+#[cfg(not(target_os = "macos"))]
+pub struct Page {
+    page: Rc<Floating>,
+    drawn: Rc<Cell<bool>>,
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_family = "wasm")))]
+use maisbot_webview::Page as Floating;
+
+#[cfg(not(target_os = "macos"))]
+impl Page {
+    pub fn new(language: Language, links: UnboundedSender<String>, window: &mut Window, cx: &mut App) -> Option<Self> {
+        #[cfg(target_family = "wasm")]
+        let page = {
+            // A browser opens such links itself.
+            let _ = (language, links, window, cx);
+            Floating::new()?
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let page = Floating::new(native::page_options(language, links), window, cx)?;
+        Some(Self { page: Rc::new(page), drawn: Default::default() })
+    }
+
+    pub fn load(&self, url: &str) {
+        self.page.load(url);
+    }
+
+    /// Before the interface is drawn: the page goes away if it is not drawn with it.
+    pub fn begin(&self, window: &mut Window) {
+        self.drawn.set(false);
+        let (page, drawn) = (self.page.clone(), self.drawn.clone());
+        window.on_next_frame(move |window, _| {
+            if !drawn.get() {
+                page.place(None, window.scale_factor());
+            }
+        });
+    }
+
+    pub fn element(&self, covered: bool) -> impl IntoElement + use<> {
+        use gpui_kit::Styled as _;
+        let (page, drawn) = (self.page.clone(), self.drawn.clone());
+        let place = move |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+            drawn.set(true);
+            page.place((!covered).then_some(bounds), window.scale_factor());
+        };
+        let page = self.page.clone();
+        // Clicks into the page do not come here, so every click that does is meant for the interface.
+        let leave = move |_, (), window: &mut Window, _: &mut App| {
+            window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture {
+                    page.leave();
+                }
+            });
+        };
+        gpui_kit::canvas(place, leave).size_full()
+    }
+}
+
+/// A frame of the page.
+#[cfg(target_family = "wasm")]
+struct Floating(web_sys::HtmlIFrameElement);
+
+#[cfg(target_family = "wasm")]
+impl Floating {
+    fn new() -> Option<Self> {
+        use wasm_bindgen::JsCast as _;
+        let document = web_sys::window()?.document()?;
+        let frame: web_sys::HtmlIFrameElement = document.create_element("iframe").ok()?.dyn_into().ok()?;
+        // It comes from another origin than the interface. It may do what pages do, but not lead away from Maisbot.
+        let may = "allow-downloads allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-same-origin \
+                   allow-scripts";
+        frame.set_attribute("sandbox", may).ok()?;
+        frame.style().set_css_text("position:fixed;border:0;background:#fff;display:none");
+        document.body()?.append_child(&frame).ok()?;
+        Some(Self(frame))
+    }
+
+    fn load(&self, url: &str) {
+        self.0.set_src(url);
+    }
+
+    fn place(&self, bounds: Option<Bounds<Pixels>>, _: f32) {
+        let style = self.0.style();
+        if let Some(Bounds { origin: at, size }) = bounds {
+            for (name, value) in [("left", at.x), ("top", at.y), ("width", size.width), ("height", size.height)] {
+                style.set_property(name, &format!("{}px", f32::from(value))).ok();
+            }
+        }
+        style.set_property("display", if bounds.is_some() { "block" } else { "none" }).ok();
+    }
+
+    /// The browser does this by itself.
+    fn leave(&self) {}
+}
+#[cfg(target_family = "wasm")]
+impl Drop for Floating {
+    fn drop(&mut self) {
+        self.0.remove();
     }
 }
 
@@ -386,9 +556,9 @@ pub fn today() -> (u8, u8) {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use native::{connect, downloads, linked_code, load, page, pair, read, save, write};
+pub use native::{check, connect, downloads, linked_code, load, page, pair, read, save, was_in_settings, write};
 #[cfg(target_family = "wasm")]
-pub use web::{connect, downloads, linked_code, load, page, pair, read, save, write};
+pub use web::{check, connect, downloads, linked_code, load, page, pair, read, save, was_in_settings, write};
 
 #[cfg(test)]
 mod tests {
@@ -402,8 +572,8 @@ mod tests {
 
     #[test]
     fn addresses_become_socket_addresses() {
-        assert_eq!(socket_url("https://a.b/"), "wss://a.b/client");
-        assert_eq!(socket_url("http://a:1"), "ws://a:1/client");
-        assert_eq!(socket_url("a:1"), "ws://a:1/client");
+        assert_eq!(socket_url("https://a.b/", "/client"), "wss://a.b/client");
+        assert_eq!(socket_url("http://a:1", "/client"), "ws://a:1/client");
+        assert_eq!(socket_url("a:1", "/client"), "ws://a:1/client");
     }
 }

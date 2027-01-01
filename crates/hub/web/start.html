@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Maisbot</title>
+<style>body{font:15px system-ui,sans-serif;margin:2em;color:#444;background:#fff}</style>
+<p id="text"></p>
+<script>
+// Comes before the pages of the VMs: starts the worker and finds out which server this window belongs to.
+(async () => {
+  const german = navigator.language.startsWith("de");
+  const say = (de, en) => document.getElementById("text").textContent = german ? de : en;
+  const isPlace = path => /^\/[0-9a-f]{32}\/\d{1,5}\//.test(path);
+  const known = () => {
+    for (let at = window, depth = 0; depth < 20; depth++) {
+      try {
+        if (at.name.startsWith("maisbot:/")) return at.name.slice(8);
+        if (at.parent === at) break;
+        at = at.parent;
+      } catch { break }
+    }
+    return localStorage.getItem("maisbot:last");
+  };
+  try {
+    const worker = navigator.serviceWorker;
+    if (!worker) throw new Error(isSecureContext ? "no service worker" : "no HTTPS");
+    await worker.register("/.maisbot/worker.js", {scope: "/"});
+    await worker.ready;
+    if (!worker.controller) await new Promise(resolve => {
+      worker.addEventListener("controllerchange", resolve, {once: true});
+      // After a reload without the cache the page stays without a worker, but the next one has it.
+      setTimeout(resolve, 1500);
+    });
+    // Every frame of these pages counts on its own, and only what has happened just now.
+    const all = JSON.parse(sessionStorage.getItem("maisbot:tries") ?? "[]").filter(([, at]) => Date.now() - at < 10000);
+    all.push([location.href, Date.now()]);
+    sessionStorage.setItem("maisbot:tries", JSON.stringify(all));
+    if (all.filter(([address]) => address === location.href).length > 8) throw new Error("the worker does not answer");
+    const {pathname, search, hash} = location;
+    const place = isPlace(pathname) ? "" : known();
+    if (place === null) return say("Öffne die Vorschau in Maisbot.", "Open the preview in Maisbot.");
+    if (place === "" && hash) return location.reload();
+    location.replace(place + pathname + search + hash);
+  } catch (error) {
+    say(`Der Browser kann diese Seite nicht zeigen: ${error.message}`, `The browser cannot show this page: ${error.message}`);
+  }
+})();
+</script>

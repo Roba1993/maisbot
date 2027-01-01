@@ -1,4 +1,4 @@
-//! An open connection to the hub, for the console and the browser of a VM and for calls that wait long.
+//! An open connection to the hub, for the console and the screen of a VM and for calls that wait long.
 use std::{
     io::{Read, Write, stdout},
     time::{Duration, Instant},
@@ -9,8 +9,7 @@ use crossterm::terminal;
 use futures_util::{SinkExt, StreamExt};
 use maisbot_pair::socket_url;
 use maisbot_protocol::{
-    API_VERSION, BrowserInput, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, Live as What, Login, Reply, ServerMessage,
-    special_key,
+    API_VERSION, CONSOLE, Call, ClientMessage, ConsoleInput, FRAME, Login, Reply, ScreenInput, ServerMessage, special_key,
 };
 use tokio::{
     net::TcpStream,
@@ -25,9 +24,9 @@ use crate::hub::Hub;
 const SILENCE: Duration = Duration::from_secs(60);
 /// Ctrl+] leaves the console, as in telnet.
 const LEAVE: u8 = 0x1d;
-/// The page counts as finished once its picture stays the same for this long.
+/// The program counts as finished once its picture stays the same for this long.
 const STILL: Duration = Duration::from_millis(1500);
-/// Some pages never stand still.
+/// Some programs never stand still.
 const MOVING: Duration = Duration::from_secs(8);
 /// A VM may have to start first.
 const START: Duration = Duration::from_secs(120);
@@ -189,13 +188,13 @@ pub fn console(hub: &Hub, session: String) -> Result<()> {
 
 pub struct Steps {
     /// Inputs that belong together go out at once.
-    inputs: Vec<Vec<BrowserInput>>,
+    inputs: Vec<Vec<ScreenInput>>,
     picture: Option<String>,
 }
 
-const STEPS: &str = "open <address or command>, back, forward, reload, stop, click <x> <y>, type <text>, key <name>, scroll <pixels>, picture <file>";
+const STEPS: &str = "open <command>, stop, click <x> <y>, type <text>, key <name>, scroll <pixels>, picture <file>";
 
-/// Reads steps such as `open example.com click 10 20 picture page.jpg`.
+/// Reads steps such as `open gedit click 10 20 picture page.jpg`.
 pub fn steps(words: &[String]) -> Result<Steps> {
     let mut steps = Steps { inputs: Vec::new(), picture: None };
     let mut words = words.iter();
@@ -203,24 +202,21 @@ pub fn steps(words: &[String]) -> Result<Steps> {
         let mut value = || words.next().with_context(|| format!("a value is missing after {word}"));
         let number = |text: &String| text.parse::<i32>().with_context(|| format!("{text} is not a number"));
         let input = match word.as_str() {
-            "open" => BrowserInput::Open { url: value()?.clone() },
-            "back" => BrowserInput::Back,
-            "forward" => BrowserInput::Forward,
-            "reload" => BrowserInput::Reload,
-            "stop" => BrowserInput::Stop,
+            "open" => ScreenInput::Run { command: value()?.clone() },
+            "stop" => ScreenInput::Stop,
             "click" => {
                 let (x, y) = (number(value()?)?, number(value()?)?);
-                let button = |down| BrowserInput::Button { x, y, down, clicks: 1, right: false };
-                steps.inputs.push(vec![BrowserInput::Move { x, y, pressed: false }, button(true), button(false)]);
+                let button = |down| ScreenInput::Button { x, y, down, right: false };
+                steps.inputs.push(vec![ScreenInput::Move { x, y }, button(true), button(false)]);
                 continue;
             }
-            "type" => BrowserInput::Text { text: value()?.clone() },
+            "type" => ScreenInput::Text { text: value()?.clone() },
             "key" => {
                 let name = value()?;
-                let (key, code) = special_key(&name.to_lowercase()).with_context(|| format!("there is no key {name}"))?;
-                BrowserInput::Key { key: key.into(), code, modifiers: 0 }
+                let key = special_key(&name.to_lowercase()).with_context(|| format!("there is no key {name}"))?;
+                ScreenInput::Key { key: key.into(), modifiers: 0 }
             }
-            "scroll" => BrowserInput::Wheel { x: WIDTH as i32 / 2, y: HEIGHT as i32 / 2, dx: 0, dy: number(value()?)? },
+            "scroll" => ScreenInput::Wheel { x: WIDTH as i32 / 2, y: HEIGHT as i32 / 2, dx: 0, dy: number(value()?)? },
             "picture" => {
                 steps.picture = Some(value()?.clone());
                 continue;
@@ -232,18 +228,18 @@ pub fn steps(words: &[String]) -> Result<Steps> {
     Ok(steps)
 }
 
-/// The size of the page, in which positions are given.
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 800;
+/// The size of the screen, in which positions are given.
+const WIDTH: u32 = 1000;
+const HEIGHT: u32 = 1000;
 
-/// Uses the browser or the screen of the VM and tells which page or program it shows in the end.
-pub fn view(hub: &Hub, session: String, what: What, steps: Steps) -> Result<()> {
-    let (mut address, mut picture) = (String::new(), Vec::new());
+/// Uses the screen of the VM and tells which program it shows in the end.
+pub fn screen(hub: &Hub, session: String, steps: Steps) -> Result<()> {
+    let (mut program, mut picture) = (String::new(), Vec::new());
     let Steps { inputs, picture: file } = steps;
     run(async {
         let mut live = Live::open(hub).await?;
-        live.send(Call::OpenBrowser { session, live: what, width: WIDTH, height: HEIGHT }).await?;
-        // The first picture shows that the browser is there. Each step then gets the time that its page needs.
+        live.send(Call::OpenScreen { session }).await?;
+        // The first picture shows that the screen is there. Each step then gets the time that its program needs.
         let mut steps = inputs.into_iter();
         let mut limit = Instant::now() + START;
         let mut still = START;
@@ -256,18 +252,16 @@ pub fn view(hub: &Hub, session: String, what: What, steps: Steps) -> Result<()> 
                             (still, limit) = (STILL, Instant::now() + MOVING);
                         }
                     }
-                    Event::Message(ServerMessage::Page { url }) => address = url,
-                    Event::Message(ServerMessage::BrowserClosed { reason }) => bail!(reason),
+                    Event::Message(ServerMessage::Program { command }) => program = command,
+                    Event::Message(ServerMessage::ScreenClosed { reason }) => bail!(reason),
                     _ => {}
                 },
                 // Without a program the screen is empty, but it takes a command.
-                Err(_) if picture.is_empty() && (what != What::Screen || steps.len() == 0) => {
-                    bail!(if what == What::Screen { "nothing is on the screen" } else { "the browser does not answer" })
-                }
+                Err(_) if picture.is_empty() && steps.len() == 0 => bail!("nothing is on the screen"),
                 Err(_) => match steps.next() {
                     Some(step) => {
                         for input in step {
-                            live.send(Call::Browser(input)).await?;
+                            live.send(Call::Screen(input)).await?;
                         }
                         limit = Instant::now() + MOVING;
                     }
@@ -279,7 +273,7 @@ pub fn view(hub: &Hub, session: String, what: What, steps: Steps) -> Result<()> 
     if let Some(file) = file {
         std::fs::write(&file, &picture[1..]).with_context(|| format!("cannot write {file}"))?;
     }
-    println!("{}", crate::words::plain(&address));
+    println!("{}", crate::words::plain(&program));
     Ok(())
 }
 
@@ -298,11 +292,11 @@ mod tests {
     }
 
     #[test]
-    fn steps_of_the_browser_are_read() {
+    fn steps_on_the_screen_are_read() {
         let read = |text: &str| steps(&text.split(' ').map(Into::into).collect::<Vec<_>>());
-        let good = read("open a.b click 10 20 key Enter scroll -300 picture x.jpg").unwrap();
+        let good = read("open gedit click 10 20 key Enter scroll -300 picture x.jpg").unwrap();
         assert_eq!((good.inputs.len(), good.picture.as_deref()), (4, Some("x.jpg")));
-        assert_eq!(good.inputs[0], [BrowserInput::Open { url: "a.b".into() }]);
+        assert_eq!(good.inputs[0], [ScreenInput::Run { command: "gedit".into() }]);
         for bad in ["open", "click 1", "click a b", "key x", "dance"] {
             assert!(read(bad).is_err(), "{bad}");
         }

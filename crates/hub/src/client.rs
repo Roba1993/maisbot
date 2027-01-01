@@ -6,8 +6,8 @@ use axum::extract::ws::{Message, WebSocket};
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use maisbot_protocol::{
-    API_VERSION, AccessKind, BrowserInput, Call, ClientMessage, ConsoleInput, DeviceInfo, LOGIN_NEEDED, Login, MEMORY, Overview,
-    Reply, Role, Scope, ServerMessage, Tool, TurnStarted, WEB,
+    API_VERSION, AccessKind, Call, ClientMessage, ConsoleInput, DeviceInfo, LOGIN_NEEDED, Login, MEMORY, Overview, Reply, Role,
+    Scope, ScreenInput, ServerMessage, Tool, TurnStarted, WEB,
 };
 use serde::Serialize;
 use tokio::{
@@ -64,7 +64,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
     let (to, mut outgoing) = mpsc::channel::<Message>(64);
     let _overview = Guard(tokio::spawn(send_overview(hub.clone(), who.clone(), to.clone())));
     let mut _following = None;
-    let mut views = Views { browser: None, console: None, to: to.clone() };
+    let mut views = Views { screen: None, console: None, to: to.clone() };
     let mut ping = tokio::time::interval(PING);
     let mut last_sign = tokio::time::Instant::now();
     loop {
@@ -157,9 +157,9 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
     }
 }
 
-/// The browser and the console that this client has open.
+/// The screen and the console that this client has open.
 struct Views {
-    browser: Option<(mpsc::Sender<BrowserInput>, Guard)>,
+    screen: Option<(mpsc::Sender<ScreenInput>, Guard)>,
     console: Option<(mpsc::Sender<ConsoleInput>, Guard)>,
     to: mpsc::Sender<Message>,
 }
@@ -168,22 +168,22 @@ impl Views {
     /// Nothing if the call is for something else.
     fn handle(&mut self, hub: &Arc<Hub>, who: &Caller, call: &Call) -> Option<Result<Reply, ApiError>> {
         match call {
-            Call::OpenBrowser { session, live, width, height } => {
-                self.browser = None;
+            Call::OpenScreen { session } => {
+                self.screen = None;
                 if let Err(error) = hub.may_session(who, session, Role::Editor) {
                     return Some(Err(error));
                 }
                 let (send, inputs) = mpsc::channel(256);
-                let view = live::view(hub.clone(), session.clone(), *live, (*width, *height), inputs, self.to.clone());
-                self.browser = Some((send, Guard(tokio::spawn(view))));
+                let view = live::view(hub.clone(), session.clone(), inputs, self.to.clone());
+                self.screen = Some((send, Guard(tokio::spawn(view))));
             }
-            Call::Browser(input) => {
-                // A full queue means that the browser hangs; more clicks would not help.
-                if let Some((send, _)) = &self.browser {
+            Call::Screen(input) => {
+                // A full queue means that the screen hangs; more clicks would not help.
+                if let Some((send, _)) = &self.screen {
                     send.try_send(input.clone()).ok();
                 }
             }
-            Call::CloseBrowser => self.browser = None,
+            Call::CloseScreen => self.screen = None,
             Call::OpenConsole { session, columns, rows } => {
                 self.console = None;
                 if let Err(error) = hub.may_session(who, session, Role::Editor) {
@@ -436,10 +436,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.may_session(who, &session, Role::Viewer)?;
             Reply::ServiceLog(services::log(hub, &session, &name).await?)
         }
-        Call::Preview { session, port } => {
-            let path = preview::open(hub, who, &session, port)?;
-            Reply::Preview { port: hub.preview_port, path }
-        }
+        Call::Preview { session, port } => Reply::Preview(preview::open(hub, who, &session, port)?),
         Call::Access => Reply::Access(hub.access(who)?),
         Call::FindPair { code } => Reply::Pair(hub.find_pair(who, &code)?),
         Call::AllowPair { code } => {

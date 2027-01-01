@@ -195,7 +195,7 @@ impl Maisbot {
         let ports = service.ports.iter().filter(|_| self.may_edit()).map(|port| {
             let port = *port;
             let button = Button::new(("service-port", usize::from(port))).small().label(format!("{} {port}", text("open_port")));
-            button.on_click(cx.listener(move |this, _, _, cx| this.open_preview(port, cx)))
+            button.on_click(cx.listener(move |this, _, _, cx| this.open_preview(port, "/", cx)))
         });
         let ports: Vec<_> = ports.collect();
         let output = (!foreign).then(|| {

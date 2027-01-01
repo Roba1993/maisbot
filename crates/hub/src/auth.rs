@@ -39,10 +39,11 @@ use webauthn_rs::prelude::{
     Url, Uuid, Webauthn, WebauthnBuilder,
 };
 
-use crate::{ApiError, Hub, bad_request, check_name, db::NewKey, random_code};
+use crate::{ApiError, Hub, addresses::Addresses, bad_request, check_name, db::NewKey, random_code};
 
-/// Also removed from everything that goes to or comes from previews, because cookies ignore ports.
-pub const COOKIE_NAME: &str = "maisbot_login";
+const COOKIE_NAME: &str = "maisbot_login";
+/// With HTTPS. Browsers then refuse one that a page below the address of the hub wants to set.
+const SAFE_COOKIE_NAME: &str = "__Host-maisbot_login";
 /// A browser that is not used for this long has to log in again.
 pub const BROWSER_LIFE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// How long a login with a passkey counts as fresh.
@@ -71,6 +72,7 @@ pub struct Caller {
 pub struct Auth {
     webauthn: Webauthn,
     origin: String,
+    web: Option<String>,
     /// Behind a reverse proxy the real address is in a header.
     behind_proxy: bool,
     setup: PathBuf,
@@ -140,17 +142,14 @@ pub fn new_setup_code(data: &Path) -> Result<String> {
 }
 
 impl Auth {
-    pub fn new(origin: &str, behind_proxy: bool, data: &Path) -> Result<Self> {
-        let url = Url::parse(origin).context("MAISBOT_URL is no address")?;
-        let host =
-            url.domain().context("MAISBOT_URL needs a name such as maisbot.example.com; passkeys do not work with numbers")?;
-        let secure = url.scheme() == "https";
-        ensure!(secure || host == "localhost", "MAISBOT_URL must begin with https, because passkeys need it");
-        ensure!(url.path() == "/" && url.query().is_none(), "MAISBOT_URL must be an address without a path");
+    pub fn new(addresses: &Addresses, data: &Path) -> Result<Self> {
+        let url = Url::parse(&addresses.url).context("no address")?;
+        let host = url.domain().context("an address needs a name")?;
         Ok(Self {
             webauthn: WebauthnBuilder::new(host, &url)?.rp_name("Maisbot").build()?,
-            origin: url.origin().ascii_serialization(),
-            behind_proxy,
+            origin: addresses.url.clone(),
+            web: addresses.web.clone(),
+            behind_proxy: addresses.proxy,
             setup: data.join("setup-code"),
             state: Default::default(),
             changed: watch::Sender::new(0),
@@ -159,6 +158,15 @@ impl Auth {
 
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// Where the pages of the VMs are.
+    pub fn web(&self) -> Option<&str> {
+        self.web.as_deref()
+    }
+
+    pub fn behind_proxy(&self) -> bool {
+        self.behind_proxy
     }
 
     /// The page where a logged-in user confirms this code.
@@ -212,9 +220,18 @@ impl Auth {
         if self.origin.starts_with("https") { "; Secure" } else { "" }
     }
 
+    fn cookie_name(&self) -> &'static str {
+        if self.secure().is_empty() { COOKIE_NAME } else { SAFE_COOKIE_NAME }
+    }
+
+    fn login_key<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        cookies(headers).find(|(name, _)| *name == self.cookie_name()).map(|(_, key)| key)
+    }
+
     fn cookie(&self, key: &str, life: u64) -> String {
         let secure = self.secure();
-        format!("{COOKIE_NAME}={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age={life}{secure}")
+        let name = self.cookie_name();
+        format!("{name}={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age={life}{secure}")
     }
 
     fn is_setup_code(&self, code: &str) -> bool {
@@ -230,10 +247,6 @@ impl Auth {
 pub fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
     let all = headers.get_all(COOKIE).iter().filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(';'));
     all.filter_map(|pair| pair.trim().split_once('='))
-}
-
-fn login_key(headers: &HeaderMap) -> Option<&str> {
-    cookies(headers).find(|(name, _)| *name == COOKIE_NAME).map(|(_, key)| key)
 }
 
 /// What a browser calls itself, short enough for a list.
@@ -291,13 +304,13 @@ impl Hub {
 
     /// The login of a browser. Only counts for requests of the hub's own page.
     pub fn browser(&self, headers: &HeaderMap) -> Option<Caller> {
-        let key = login_key(headers).filter(|_| self.auth.own_page(headers))?;
+        let key = self.auth.login_key(headers).filter(|_| self.auth.own_page(headers))?;
         self.caller(key).filter(|caller| caller.kind == AccessKind::Browser)
     }
 
     /// Enough for files that hold no secret. Browsers tell no origin when they load one.
     pub fn logged_in(&self, headers: &HeaderMap) -> bool {
-        let browser = || login_key(headers).and_then(|key| self.caller(key));
+        let browser = || self.auth.login_key(headers).and_then(|key| self.caller(key));
         self.bearer(headers).or_else(browser).is_some_and(|who| matches!(who.kind, AccessKind::App | AccessKind::Browser))
     }
 
@@ -481,7 +494,7 @@ impl Hub {
 
 async fn state(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Result<Response, ApiError> {
     // A page may read this about itself without an `Origin`, so the cookie is looked up directly.
-    let key = login_key(&headers).filter(|key| hub.caller(key).is_some());
+    let key = hub.auth.login_key(&headers).filter(|key| hub.caller(key).is_some());
     let answer = Json(json!({"setup": !hub.db.has_passkeys()?, "user": key.is_some(), "url": hub.auth.origin}));
     // A browser that is used stays logged in.
     let renewed = key.map(|key| [(SET_COOKIE, hub.auth.cookie(key, BROWSER_LIFE.as_secs()))]);
@@ -848,6 +861,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pages_below_the_hub_cannot_set_the_login() {
+        let folder = std::env::temp_dir().join(format!("maisbot-cookie-{}", std::process::id()));
+        let auth = Auth::new(&Addresses::new("https://maisbot.example.com", None, true).unwrap(), &folder).unwrap();
+        assert!(
+            auth.cookie("key", 5).starts_with("__Host-maisbot_login=key; Path=/;") && auth.cookie("key", 5).ends_with("; Secure")
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, "maisbot_login=theirs".parse().unwrap());
+        assert_eq!(auth.login_key(&headers), None);
+        headers.insert(COOKIE, "maisbot_login=theirs; __Host-maisbot_login=own".parse().unwrap());
+        assert_eq!(auth.login_key(&headers), Some("own"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn only_passkeys_and_codes_let_browsers_in() {
         let (address, hub) = start().await;
@@ -868,13 +895,13 @@ mod tests {
         let cookie = login(&address, &mut first, "", HERE, 5).await.cookie.unwrap();
         assert!(matches!(client(&address, HERE, &cookie).await, ServerMessage::Overview(_)));
         // Other pages, also the previews on another port, cannot use the login.
-        let elsewhere = client(&address, "http://localhost:8471", &cookie).await;
+        let elsewhere = client(&address, "http://3000-a.localhost:8470", &cookie).await;
         assert_eq!(elsewhere, ServerMessage::Refused(LOGIN_NEEDED.into()));
         assert_eq!(client(&address, HERE, "wrong").await, ServerMessage::Refused(LOGIN_NEEDED.into()));
 
         assert_eq!(login(&address, &mut first, "", "http://evil.example", 5).await.status, 403);
         assert_eq!(login(&address, &mut first, "", HERE, 1).await.status, 403, "without PIN or fingerprint");
-        assert_eq!(ask(&address, "/auth/login", "http://localhost:8471", "", Some(&json!({}))).await.status, 403);
+        assert_eq!(ask(&address, "/auth/login", "http://3000-a.localhost:8470", "", Some(&json!({}))).await.status, 403);
         let mut other = Authenticator { user: first.user.clone(), ..Authenticator::new() };
         assert_eq!(login(&address, &mut other, "", HERE, 5).await.status, 403);
         first.count = 0;
@@ -980,11 +1007,8 @@ mod tests {
         headers.insert("x-forwarded-for", "1.1.1.1, 2.2.2.2".parse().unwrap());
         let peer = "3.3.3.3:1".parse().unwrap();
         for (behind, expected) in [(false, "3.3.3.3"), (true, "2.2.2.2")] {
-            let auth = Auth::new("https://a.example", behind, Path::new("/x")).unwrap();
+            let auth = Auth::new(&Addresses::new("https://a.example", None, behind).unwrap(), Path::new("/x")).unwrap();
             assert_eq!(auth.address(&headers, peer).to_string(), expected);
-        }
-        for wrong in ["http://a.example", "https://1.2.3.4", "https://a.example/x", "a.example"] {
-            assert!(Auth::new(wrong, false, Path::new("/x")).is_err(), "{wrong}");
         }
     }
 }

@@ -55,7 +55,12 @@ The code in a project counts as untrusted, and so does everything that comes out
 - **Login** only with passkeys. The first one needs a code from the log of the container. Every app, runner and program has a
   key of its own that can be blocked.
 - **Sensitive changes**, such as new devices or logins of AIs, need the passkey again.
-- **Previews** of web servers in the VMs have an origin of their own, so they cannot use your login.
+- **Previews** of web servers in the VMs: the hub is their proxy and passes requests and WebSockets on through the runner into
+  the VM; no port of the VM is open on the device. The pages come from a second address of the hub, so their code cannot use your
+  login. There every server has a folder, `/<session>/<port>/`. A service worker puts it in front of every request and a script
+  in the page does the same for WebSockets, so the pages only see their usual paths. Opening a VM needs a cookie that only counts
+  for its folder. All pages share the second address: Maisbot keeps their cookies and stored data apart, but this is order and no
+  protection, so a malicious page could read what a page of another VM has stored in the browser.
 - **Network:** VMs reach the internet but not the local network, the device or each other. Each project can be stricter.
   Without such a limit, malicious code in a project could send the files of that project away.
 - **Agents** run beside the logins of Claude and Codex, but have no tool that reads files of the container.
@@ -76,4 +81,5 @@ The code in a project counts as untrusted, and so does everything that comes out
 | `pair` | Connecting a device or an app to the hub |
 | `cli` | The command `maisbot` |
 | `ui` | Interface for app and browser |
+| `webview` | Web pages inside the app: WebKit on macOS, WebView2 on Windows, WebKitGTK on Linux |
 | `voice` | Reading aloud and dictating |

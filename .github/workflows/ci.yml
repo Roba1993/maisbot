@@ -39,11 +39,36 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 60
     env:
-      PACKAGES: -p maisbot-ui -p maisbot-voice -p maisbot-runner -p maisbot --features maisbot-voice/client,maisbot-voice/compute
+      PACKAGES: -p maisbot-ui -p maisbot-webview -p maisbot-voice -p maisbot-runner -p maisbot --features maisbot-voice/client,maisbot-voice/compute
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --all-targets $PACKAGES -- -D warnings
+      - run: cargo test --locked $PACKAGES
+
+  # These systems have a web view of their own.
+  app-elsewhere:
+    name: App on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      PACKAGES: -p maisbot-ui -p maisbot-webview
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig-dev libwebkit2gtk-4.1-dev libxkbcommon-x11-dev
       - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --all-targets $PACKAGES -- -D warnings

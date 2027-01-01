@@ -65,8 +65,8 @@ impl Events {
 
 /// What every agent should know about the machine of the project.
 const MACHINE: &str = "Two commands there show you what you build; call them in the shell. `browser` controls a browser for web pages (run \
-    `browser help`); the user watches it live. `screen run COMMAND` starts a program with windows on a virtual screen, where \
-    you look, click and type (run `screen help`).";
+    `browser help`). The user does not see it, but can open every web server of the machine in a view of their own. \
+    `screen run COMMAND` starts a program with windows on a virtual screen, where you look, click and type (run `screen help`).";
 
 /// What every agent is told before its first message.
 fn hint(turn: &Turn, offered: bool) -> String {

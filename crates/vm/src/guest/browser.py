@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""The browser of this machine, for the agent and for people who watch it. Needs only the standard library."""
-import base64, json, os, socket, struct, subprocess, sys, threading, time, urllib.request
+"""The browser of this machine, for the agent. It only runs while it is used. Needs only the standard library."""
+import atexit, base64, fcntl, json, os, socket, struct, subprocess, sys, time, urllib.request
 
 # The first browser; each further one has the next port and a folder of its own.
-PORT = 9222
+PORT = FIRST = 9222
 MOST = 3
 PROFILE = "/home/agent/.browser"
+# Seconds without a command after which the browser closes. An animated page would otherwise keep the processors busy for ever.
+IDLE = float(os.environ.get("BROWSER_IDLE", 300))
 HELP = """browser open URL          open a page and wait until it is loaded
 browser text              title, address, visible text and the elements you can use, each with a number
 browser click N|TEXT      click element N, or the first one with this text
@@ -18,14 +20,21 @@ browser eval CODE         run JavaScript in the page and print the result
 browser log               messages and errors of the page since it was opened
 browser 2 COMMAND ...     the same in a second browser with logins of its own, for example for a second user; 3 works too
 
-The user sees the same page live. Servers in this machine are reachable at http://localhost:PORT."""
+Servers in this machine are reachable at http://localhost:PORT. The user does not see this browser, but opens the same servers
+in a view of their own. After 5 minutes without a command the browser closes; the next command brings back the page, its size
+and the logins, but not what was typed."""
 
 
 class Page:
     """A connection to the open page over the browser's debugging protocol."""
 
-    def __init__(self):
-        start()
+    def __init__(self, restore=True):
+        fresh = start()
+        self.connect()
+        if fresh:
+            self.restore(restore)
+
+    def connect(self):
         pages = [p for p in fetch("/json") if p["type"] == "page"]
         page = pages[0] if pages else fetch("/json/new?about:blank", "PUT")
         path = page["webSocketDebuggerUrl"].split(str(PORT), 1)[1]
@@ -40,7 +49,6 @@ class Page:
             sys.exit("the browser refused the connection")
         while self.input.readline() not in (b"\r\n", b""):
             pass
-        self.lock = threading.Lock()
         self.last = 0
         self.events = []
 
@@ -54,8 +62,7 @@ class Page:
         else:
             head += bytes([0x80 | 127]) + struct.pack(">Q", size)
         # The mask only matters for proxies between client and server; there are none here.
-        with self.lock:
-            self.socket.sendall(head + b"\0\0\0\0" + data)
+        self.socket.sendall(head + b"\0\0\0\0" + data)
 
     def send(self, text):
         self.frame(1, text.encode())
@@ -103,6 +110,36 @@ class Page:
             sys.exit(details.get("exception", {}).get("description") or details["text"])
         return result["result"].get("value")
 
+    def resize(self, width, height):
+        window = self.call("Browser.getWindowForTarget")["windowId"]
+        self.call("Browser.setContentsSize", windowId=window, width=width, height=height)
+
+    def keep(self):
+        """Writes down what would be lost when the browser closes."""
+        state = {
+            "url": self.eval("location.href"),
+            "size": self.eval("[innerWidth, innerHeight]"),
+            "cookies": [cookie for cookie in self.call("Network.getAllCookies")["cookies"] if cookie["session"]],
+        }
+        with open(os.open(f"{PROFILE}/maisbot.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+            json.dump(state, file)
+
+    def restore(self, page):
+        try:
+            with open(f"{PROFILE}/maisbot.json") as file:
+                state = json.load(file)
+            os.remove(file.name)
+        except (OSError, ValueError):
+            return
+        names = ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite")
+        cookies = [{name: cookie[name] for name in names if name in cookie} for cookie in state["cookies"]]
+        if cookies:
+            self.call("Network.setCookies", cookies=cookies)
+        self.resize(*state["size"])
+        if page and state["url"].startswith(("http://", "https://")):
+            self.call("Page.navigate", url=state["url"])
+            self.settle()
+
     def settle(self):
         """Waits until the page is loaded and quiet for a moment."""
         end = time.time() + 15
@@ -122,24 +159,73 @@ def fetch(path, method="GET"):
 
 
 def start():
+    """Returns whether the browser did not run before."""
+    global used
+    os.makedirs(PROFILE, exist_ok=True)
+    # As long as a command has this lock the browser stays. While it closes, new commands wait here.
+    used = open(f"{PROFILE}/maisbot.used", "w")
+    fcntl.flock(used, fcntl.LOCK_SH)
+    os.utime(used.name)
+    atexit.register(os.utime, used.name)
     try:
-        return fetch("/json/version")
+        fetch("/json/version")
+        return False
     except OSError:
         pass
-    # The machine itself is the sandbox; the one of the browser needs rights that this user does not have.
+    number = str(PORT - FIRST + 1)
     subprocess.Popen(
-        ["chromium", "--headless=new", "--no-sandbox", f"--remote-debugging-port={PORT}", "--no-first-run",
-         f"--user-data-dir={PROFILE}", "--disable-dev-shm-usage", "--disable-gpu", "--window-size=1280,800",
-         "--disable-background-networking", "--disable-sync", "--hide-scrollbars", "about:blank"],
+        [sys.executable, os.path.abspath(__file__), number, "keep"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
     )
     for _ in range(150):
         time.sleep(0.1)
         try:
-            return fetch("/json/version")
+            fetch("/json/version")
+            return True
         except OSError:
             pass
     sys.exit("the browser did not start")
+
+
+def keep():
+    """Runs the browser until nobody has used it for a while."""
+    # The machine itself is the sandbox; the one of the browser needs rights that this user does not have.
+    browser = subprocess.Popen(
+        ["chromium", "--headless=new", "--no-sandbox", f"--remote-debugging-port={PORT}", "--no-first-run",
+         f"--user-data-dir={PROFILE}", "--disable-dev-shm-usage", "--disable-gpu", "--window-size=1280,800",
+         "--disable-background-networking", "--disable-sync", "--hide-scrollbars", "about:blank"],
+    )
+    with open(f"{PROFILE}/maisbot.used", "a") as used:
+        while True:
+            try:
+                browser.wait(min(5, IDLE))
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            if time.time() - os.path.getmtime(used.name) < IDLE:
+                continue
+            try:
+                fcntl.flock(used, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            # A command may have come and gone just before.
+            if time.time() - os.path.getmtime(used.name) >= IDLE:
+                break
+            fcntl.flock(used, fcntl.LOCK_UN)
+        try:
+            page = Page.__new__(Page)
+            page.connect()
+            page.socket.settimeout(10)
+            page.keep()
+        except (OSError, SystemExit, KeyError, ValueError):
+            # A page that hangs is no reason to go on.
+            pass
+        browser.terminate()
+        try:
+            browser.wait(10)
+        except subprocess.TimeoutExpired:
+            browser.kill()
+            browser.wait()
 
 
 # Numbers stay valid until the next `text`.
@@ -183,21 +269,6 @@ def find(page, wanted, focus=False):
     return place
 
 
-def pipe(page):
-    """Connects the standard streams with the page, one JSON message per line."""
-
-    def forward():
-        for line in sys.stdin:
-            page.send(line.rstrip("\n"))
-        os._exit(0)
-
-    threading.Thread(target=forward, daemon=True).start()
-    while (text := page.receive()) is not None:
-        # JSON has no raw line breaks, so one message is one line.
-        sys.stdout.write(text + "\n")
-        sys.stdout.flush()
-
-
 def main(args):
     global PORT, PROFILE
     if len(args) > 1 and args[0] in map(str, range(1, MOST + 1)):
@@ -206,10 +277,10 @@ def main(args):
             PORT, PROFILE = PORT + number - 1, f"{PROFILE}-{number}"
         args = args[1:]
     match args:
-        case ["pipe"]:
-            pipe(Page())
+        case ["keep"]:
+            keep()
         case ["open", url]:
-            page = Page()
+            page = Page(restore=False)
             if "://" not in url and not url.startswith(("about:", "data:")):
                 url = "http://" + url
             result = page.call("Page.navigate", url=url)
@@ -240,10 +311,8 @@ def main(args):
         case ["scroll", pixels]:
             Page().eval(f"window.scrollBy({{top: {int(pixels)}, behavior: 'instant'}})")
         case ["size", width, height]:
-            page = Page()
             # The window keeps its size after this command ends.
-            window = page.call("Browser.getWindowForTarget")["windowId"]
-            page.call("Browser.setContentsSize", windowId=window, width=int(width), height=int(height))
+            Page().resize(int(width), int(height))
         case ["screenshot", path]:
             data = Page().call("Page.captureScreenshot", format="png")["data"]
             with open(path, "wb") as file:

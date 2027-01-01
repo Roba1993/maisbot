@@ -1,4 +1,5 @@
 //! The central server: connects clients, the agent bridge and runners.
+mod addresses;
 mod ais;
 mod archive;
 mod auth;
@@ -6,6 +7,7 @@ mod automations;
 mod back;
 mod backup;
 mod chats;
+mod check;
 mod client;
 mod command;
 mod connectors;
@@ -76,6 +78,7 @@ use tokio::{
 use tower::ServiceBuilder;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
+use addresses::Addresses;
 use auth::{Auth, Caller};
 use connectors::{Permissions, Toolbox};
 use db::Db;
@@ -96,8 +99,6 @@ struct Hub {
     auth: Auth,
     db: Db,
     files: Files,
-    /// Where previews are reachable from outside.
-    preview_port: u16,
     max_agents: usize,
     /// Places for working agents.
     places: Arc<Semaphore>,
@@ -204,14 +205,13 @@ fn random_code() -> String {
 }
 
 impl Hub {
-    fn new(auth: Auth, db: Db, files: Files, models: voice::Models, preview_port: u16, max_agents: usize) -> Result<Arc<Self>> {
+    fn new(auth: Auth, db: Db, files: Files, models: voice::Models, max_agents: usize) -> Result<Arc<Self>> {
         db.first_user()?;
         let (runners, bridge) = (Default::default(), watch::Sender::new(None));
         Ok(Arc::new(Self {
             auth,
             db,
             files,
-            preview_port,
             max_agents,
             places: Arc::new(Semaphore::new(max_agents)),
             reports: Default::default(),
@@ -865,26 +865,33 @@ fn app(hub: Arc<Hub>) -> Router {
         .route("/voice-models/{*name}", get(voice::serve))
         .route("/runner", get(runner_socket))
         .route("/client", get(client_socket))
+        .route(check::PATH, get(check::serve))
         .merge(auth::routes())
         .merge(oauth::routes())
         .with_state(hub)
 }
 
 /// The interface for browsers. It holds no secrets, so it needs no login.
-fn interface(app: Router, folder: Option<&Path>) -> Router {
-    let Some(folder) = folder else { return app };
-    // Only the hub itself may give this page code or receive data from it.
-    let policy = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; \
-                  style-src 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; \
-                  frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+fn interface(app: Router, folder: Option<&Path>, web: Option<&str>) -> Result<Router> {
+    let Some(folder) = folder else { return Ok(app) };
+    // Only the hub itself may give this page code or receive data from it. It shows previews in a frame and checks their address.
+    let previews = web.unwrap_or("'none'");
+    let check =
+        web.map(|web| format!(" {web}{path} {}{path}", web.replacen("http", "ws", 1), path = check::PATH)).unwrap_or_default();
+    let policy = format!(
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; connect-src 'self'{check}; worker-src 'self'; \
+         style-src 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; frame-src {previews}; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    );
+    let policy = HeaderValue::from_str(&policy).context("MAISBOT_URL")?;
     let header = |name, value| SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value));
     let files = ServiceBuilder::new()
-        .layer(header(CONTENT_SECURITY_POLICY, policy))
+        .layer(SetResponseHeaderLayer::overriding(CONTENT_SECURITY_POLICY, policy))
         .layer(header(X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .layer(header(REFERRER_POLICY, "no-referrer"))
         .layer(header(CACHE_CONTROL, "no-cache"))
         .service(ServeDir::new(folder).precompressed_gzip());
-    app.fallback_service(files)
+    Ok(app.fallback_service(files))
 }
 
 async fn stop_signal() {
@@ -903,35 +910,31 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let data = PathBuf::from(env::var("MAISBOT_DATA").context("set MAISBOT_DATA to the hub's data folder")?);
-    let origin = env::var("MAISBOT_URL").unwrap_or_else(|_| "http://localhost:8470".into());
     match env::args().nth(1).as_deref() {
         Some("backup") => return backup::write(&data),
         Some("reset-login") => {
+            let origin = Addresses::load()?.url;
             println!("Open {origin}, choose \"Use a code\" and enter: {}", auth::new_setup_code(&data)?);
             return Ok(());
         }
         Some(other) => bail!("unknown command {other}"),
         None => {}
     }
-    let behind_proxy = env::var("MAISBOT_BEHIND_PROXY").is_ok_and(|value| value == "1");
     let socket = PathBuf::from(env::var("MAISBOT_SOCKET").context("set MAISBOT_SOCKET to the path of the local socket")?);
     let listen = env::var("MAISBOT_LISTEN").unwrap_or_else(|_| "127.0.0.1:8470".into());
-    let preview_listen = env::var("MAISBOT_PREVIEW_LISTEN").unwrap_or_else(|_| "127.0.0.1:8471".into());
-    let preview_port = match env::var("MAISBOT_PREVIEW_PORT") {
-        Ok(port) => port.parse().context("MAISBOT_PREVIEW_PORT")?,
-        Err(_) => preview_listen.rsplit(':').next().and_then(|port| port.parse().ok()).context("MAISBOT_PREVIEW_LISTEN")?,
-    };
     let max_agents = env::var("MAISBOT_MAX_AGENTS").map_or(Ok(8), |count| count.parse()).context("MAISBOT_MAX_AGENTS")?;
     anyhow::ensure!(max_agents > 0, "MAISBOT_MAX_AGENTS must be at least 1");
     let hub = Hub::new(
-        Auth::new(&origin, behind_proxy, &data)?,
+        Auth::new(&Addresses::load()?, &data)?,
         Db::open(&data)?,
         Files::new(&data.join("files"))?,
         voice::Models::new(data.join("voice"), env::var("MAISBOT_VOICE_URL").ok()),
-        preview_port,
         max_agents,
     )?;
     let (cut, waiting) = hub.db.recover()?;
+    if hub.auth.web().is_none() {
+        tracing::warn!("MAISBOT_WEB_URL is not set, so Maisbot cannot show web pages from the VMs");
+    }
     if !hub.db.has_passkeys()? {
         let code = auth::new_setup_code(&data)?;
         tracing::info!("nobody has a passkey yet; open {} and enter this code: {code}", hub.auth.origin());
@@ -946,7 +949,6 @@ async fn main() -> Result<()> {
     tokio::spawn(local_socket(hub.clone(), local));
 
     let listener = TcpListener::bind(&listen).await?;
-    let preview_listener = TcpListener::bind(&preview_listen).await.context("port for previews")?;
     tracing::info!("hub listens on {listen}");
     for turn in &cut {
         plugins::task_ended(&hub, turn, &Entry::Interrupted);
@@ -958,11 +960,10 @@ async fn main() -> Result<()> {
     tokio::spawn(plugins::clock(hub.clone(), Duration::from_secs(15)));
     tokio::spawn(automations::clock(hub.clone(), Duration::from_secs(20)));
     let web = env::var_os("MAISBOT_WEB").map(PathBuf::from);
-    let previews = preview::app(hub.clone());
-    let app = interface(app(hub), web.as_deref());
+    let app = interface(app(hub.clone()), web.as_deref(), hub.auth.web())?;
+    let app = preview::route(hub, app);
     tokio::select! {
         result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => result?,
-        result = axum::serve(preview_listener, previews) => result?,
         () = stop_signal() => {}
     }
     Ok(())
@@ -978,13 +979,14 @@ mod tests {
         static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let folder = env::temp_dir().join(format!("maisbot-hub-{}-{count}", std::process::id()));
-        let auth = Auth::new("http://localhost:8470", false, &folder).unwrap();
+        let auth =
+            Auth::new(&Addresses::new("http://localhost:8470", Some("http://web.localhost:8470"), false).unwrap(), &folder)
+                .unwrap();
         let hub = Hub::new(
             auth,
             Db::memory(),
             Files::new(&folder.join("files")).unwrap(),
             voice::Models::new(folder.join("voice"), Some(String::new())),
-            0,
             8,
         )
         .unwrap();

@@ -2,39 +2,62 @@
 
 Needs Docker with Compose on Linux, x86-64 or ARM64. Everything is compiled inside the container.
 
-Maisbot is used under one fixed address, because passkeys belong to it. Browsers allow passkeys only with
-HTTPS or on `localhost`. To try it on one computer, nothing has to be set. For everything else, write the
-address into a file `.env` next to `compose.yaml`:
-
-```
-MAISBOT_URL=https://maisbot.example.com
-MAISBOT_BEHIND_PROXY=1
-MAISBOT_PREVIEW_LISTEN=127.0.0.1:8481
-```
-
-A reverse proxy on the same machine adds HTTPS, for example Caddy:
-
-```
-maisbot.example.com {
-	reverse_proxy 127.0.0.1:8470
-}
-maisbot.example.com:8471 {
-	reverse_proxy 127.0.0.1:8481
-}
-```
-
-The proxy must pass on WebSockets and set `X-Forwarded-For`, as Caddy does by itself.
-
 ```bash
 docker compose up -d --build
-```
-
-The log shows a code for the first passkey. Open the address and enter it. Afterwards nobody can register
-without a code, and you get recovery codes to print:
-
-```bash
 docker compose logs
 ```
+
+Without any settings Maisbot is for this computer only, under <http://localhost:8470>. The log shows a code for your first
+passkey. Afterwards nobody can register without a code, and you get recovery codes to print.
+
+## Your own address
+
+To reach Maisbot from other devices, change these lines in `compose.yaml`, best before the first start:
+
+```yaml
+    environment:
+      MAISBOT_URL: https://maisbot.example.com
+      MAISBOT_WEB_URL: https://maisbot-web.example.com
+      MAISBOT_BEHIND_PROXY: 1
+```
+
+Then start Maisbot, also after every later change:
+
+```bash
+docker compose up -d
+```
+
+- `MAISBOT_URL` is where you open Maisbot, and what you enter in the apps. Passkeys belong to it, so another address makes all of
+  them useless.
+- `MAISBOT_WEB_URL` is for everything that web servers in the VMs show. The code of these pages runs in your browser, and the
+  second name keeps it away from your login. It can change at any time. Without it everything works except for these pages.
+
+Both names lead to the same port, 8470. They have to be different, and another port is not enough. They should belong to the same
+domain, because some browsers give no cookies to frames of another one. Each needs an entry in the DNS and an ordinary
+certificate; no wildcard is needed, however many VMs and ports there are.
+
+A reverse proxy adds HTTPS. It must pass on WebSockets and the header `Host`, and set `X-Forwarded-For`.
+
+**Synology:** Control Panel, Login Portal, Advanced, Reverse Proxy. Create one rule for each name, from HTTPS and port 443 to HTTP,
+`localhost` and port 8470. For both rules choose *Custom Header*, *Create*, *WebSocket*. Create the certificates under Security,
+Certificate and assign them to the names under *Settings*.
+
+**Caddy** does everything by itself:
+
+```
+maisbot.example.com, maisbot-web.example.com {
+	reverse_proxy 127.0.0.1:8470
+}
+```
+
+If the proxy runs on another computer, write `"8470:8470"` under `ports`. This opens the port for it, and for everybody else in
+your network.
+
+If an address cannot work, Maisbot does not start, and the log says why. Before the first passkey, the page in the browser also
+checks both addresses. It only says something if it finds a mistake, such as a proxy that does not pass on WebSockets. The
+settings of the interface and the app show the result at any time, under *General, Addresses of the server*.
+
+## Lost passkeys
 
 If all passkeys and recovery codes are lost, this shows a new code:
 
@@ -66,14 +89,15 @@ The volume `data` holds the history, the logins of the AIs and the keys of tools
 
 ## Settings
 
-| Variable of the container | Meaning | Default |
+All of them are in `compose.yaml` under `environment`.
+
+| Variable | Meaning | Default |
 |---|---|---|
 | `MAISBOT_URL` | Address in the browser; a change makes all passkeys useless | `http://localhost:8470` |
+| `MAISBOT_WEB_URL` | Second address, for web pages from the VMs | none; on `localhost` `web.localhost` |
 | `MAISBOT_BEHIND_PROXY` | 1: take the addresses of visitors from the proxy | 0 |
-| `MAISBOT_LISTEN`, `MAISBOT_PREVIEW_LISTEN` | Where the ports 8470 and 8471 are reachable, for the proxy | only this computer |
 | `MAISBOT_MAX_AGENTS` | Agents that may work at the same time; more tasks wait | 8 |
-| `MAISBOT_PREVIEW_PORT` | Port under which browsers reach 8471, for previews of web pages in the VMs | 8471 |
-| `MAISBOT_VOICE_URL` | Folder with the voice models; empty turns the voice off | `https://blob.exolynk.com/voice` |
+| `MAISBOT_VOICE_URL` | Folder with the voice models; `""` turns the voice off | `https://blob.exolynk.com/voice` |
 
 ## Backup
 

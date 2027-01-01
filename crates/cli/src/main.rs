@@ -9,9 +9,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use maisbot_pair::{Login, pair};
 use maisbot_protocol::{
-    AccessKind, Call, DeviceLoad, Entry, ExecResult, ExecSpec, FolderPlace, FolderPlan, InVm, Internet, Live, Load, NewProject,
-    NewSession, Overview, PairRequest, Permission, ProjectInfo, Record, Reply, Size, TurnRequest, TurnStarted, preview_url,
-    title_of,
+    AccessKind, Call, DeviceLoad, Entry, ExecResult, ExecSpec, FolderPlace, FolderPlan, InVm, Internet, Load, NewProject,
+    NewSession, Overview, PairRequest, Permission, ProjectInfo, Record, Reply, Size, TurnRequest, TurnStarted, title_of,
 };
 
 use crate::{
@@ -73,10 +72,9 @@ maisbot console <vm>                                open a shell
 maisbot exec <vm> <command> [arguments]             run a single command
 maisbot preview <vm> [<port>]                       open the web server of the VM through the hub; a port if there are several
 maisbot ports <vm>                                  ports of the VM with a web server
-maisbot browser <vm> [steps]                        use its browser. Steps: open <address>, back, forward, reload,
+maisbot screen <vm> [steps]                         use its screen for programs with windows. Steps: open <command>, stop,
                                                   click <x> <y>, type <text>, key <name>, scroll <pixels>,
-                                                  picture <file>; the page has 1280 x 800 pixels
-maisbot screen <vm> [steps]                         the same with the screen for programs with windows; open <command>, stop
+                                                  picture <file>; the screen has 1000 x 1000 pixels
 maisbot latency <vm>                                measure hub to VM and back
 
 AIs
@@ -460,7 +458,7 @@ fn usage(hub: &Hub, days: i64) -> Result<()> {
 fn main() -> Result<()> {
     let mut args: Vec<String> = env::args().skip(1).collect();
     // Tasks and commands for the VM may contain the same word.
-    let own = !matches!(args.first().map(String::as_str), Some("turn" | "chat" | "exec" | "browser" | "screen"));
+    let own = !matches!(args.first().map(String::as_str), Some("turn" | "chat" | "exec" | "screen"));
     let yes = own && flag(&mut args, "--yes");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(words[..], [] | ["help" | "--help" | "-h"]) {
@@ -499,10 +497,9 @@ fn main() -> Result<()> {
         ["exec", session, _, ..] => {
             show(hub.exec(&hub.session(session)?, ExecSpec::new(args[2..].to_vec()), Vec::new())?).map(|()| true)?
         }
-        [what @ ("browser" | "screen"), session, ..] => {
+        ["screen", session, ..] => {
             let steps = live::steps(&args[2..])?;
-            let what = if what == "screen" { Live::Screen } else { Live::Browser(1) };
-            live::view(&hub, hub.session(session)?, what, steps).map(|()| true)?
+            live::screen(&hub, hub.session(session)?, steps).map(|()| true)?
         }
         _ => general(&hub, &words)? || session(&hub, &words, yes)?,
     };
@@ -663,10 +660,10 @@ fn session(hub: &Hub, words: &[&str], yes: bool) -> Result<bool> {
                     _ => return unexpected(),
                 },
             };
-            let Reply::Preview { port, path } = hub.call(&Call::Preview { session, port })? else {
+            let Reply::Preview(url) = hub.call(&Call::Preview { session, port })? else {
                 return unexpected();
             };
-            println!("{}", preview_url(&hub.url, port, &path).context("the address of the hub is not valid")?);
+            println!("{url}/");
         }
         ("latency", []) => {
             let mut times: Vec<f64> = hub.get(&format!("/api/latency/{}", id()?))?;

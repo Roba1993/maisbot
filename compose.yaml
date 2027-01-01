@@ -6,17 +6,21 @@ services:
     restart: unless-stopped
     # A small first process that cleans up after ended programs.
     init: true
-    # Only this computer can reach these ports. Everybody else comes through a proxy with HTTPS.
+    # Only this computer can reach this port. Everybody else comes through a proxy with HTTPS.
+    # If the proxy runs on another computer, write "8470:8470".
     ports:
-      - "${MAISBOT_LISTEN:-127.0.0.1:8470}:8470"
-      # Previews of web pages from the VMs, apart from the interface because their content is untrusted.
-      - "${MAISBOT_PREVIEW_LISTEN:-127.0.0.1:8471}:8471"
+      - "127.0.0.1:8470:8470"
     environment:
-      MAISBOT_URL: ${MAISBOT_URL:-http://localhost:8470}
-      MAISBOT_BEHIND_PROXY: ${MAISBOT_BEHIND_PROXY:-0}
-      MAISBOT_MAX_AGENTS: ${MAISBOT_MAX_AGENTS:-8}
-      MAISBOT_PREVIEW_PORT: ${MAISBOT_PREVIEW_PORT:-8471}
-      MAISBOT_VOICE_URL: ${MAISBOT_VOICE_URL-https://blob.exolynk.com/voice}
+      # Where people open Maisbot. Passkeys belong to it, so a change makes them useless.
+      MAISBOT_URL: http://localhost:8470
+      # A second name for the web pages from the VMs, which leads to the same port. On localhost it comes by itself.
+      # MAISBOT_WEB_URL: https://maisbot-web.example.com
+      # 1 behind a proxy: it tells the addresses of visitors.
+      MAISBOT_BEHIND_PROXY: 0
+      # Agents that may work at the same time.
+      MAISBOT_MAX_AGENTS: 8
+      # Folder with the voice models. "" turns the voice off.
+      MAISBOT_VOICE_URL: https://blob.exolynk.com/voice
     # For model servers on the same computer.
     extra_hosts:
       - "host.docker.internal:host-gateway"

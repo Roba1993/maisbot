@@ -79,10 +79,12 @@ maisbot-runner connect http://localhost:8470
 maisbot-runner
 ```
 
-Before you reach the server from other computers, read [Server](docs/server.md): passkeys need a fixed address with HTTPS.
+Before you reach the server from other computers, read [Server](docs/server.md): this needs two addresses with HTTPS, set
+in `compose.yaml`.
 
 The native app connects in the same way. On macOS, `crates/ui/bundle.sh` builds `target/Maisbot.app`; elsewhere, start it with
-`cargo run --release -p maisbot-ui`.
+`cargo run --release -p maisbot-ui`. Linux also needs the package `libwebkit2gtk-4.1-dev` for it; on Windows the
+WebView2 that comes with the system is enough.
 
 ## Documentation
 

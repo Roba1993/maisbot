@@ -21,6 +21,7 @@ cat > "$app/Contents/Info.plist" <<END
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleVersion</key><string>$version</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
 <key>NSMicrophoneUsageDescription</key><string>Maisbot writes down what you say. The sound stays on this computer.</string>
 </dict></plist>
 END

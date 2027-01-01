@@ -46,9 +46,9 @@ use up your AI. It also does so when its VM is deleted.
 
 ## Views of a VM
 
-A VM always has the tabs for chat and files. Its browser, screen and services get a tab as
-soon as something runs there. The plus behind the tabs adds the others, for example the console, the performance or a
-second browser with logins of its own. Closing a tab does not end what runs in it.
+A VM always has the tabs for chat and files. Its web pages, screen and services get a tab as
+soon as something runs there. The plus behind the tabs adds the others, for example the console or the performance.
+Closing a tab does not end what runs in it.
 
 Files is an editor: open files are tabs, and Cmd+S or Ctrl+S saves into the VM. If the AI has changed the file meanwhile, you
 are asked which version to keep. The tree and the bars beside the lines show what is new, changed or deleted since the last
@@ -62,8 +62,21 @@ back after a restart of the VM or the device.
 Programs with windows work too: the command `screen` in the VM starts one on a virtual screen, and the AI sees it in pictures,
 clicks and types. You see it live in the Screen tab, can use the program too, and can start one there yourself.
 
-A web server in a VM opens in your own browser with *Open outside* in the browser tab. Maisbot finds its port by itself;
-the button is filled while a server runs. If there are several, you choose one.
+The Browser tab shows the web pages that servers in the VM offer. Maisbot finds their ports by itself; if there are several,
+you choose one. Your own browser or the app draws the page, and everything it loads goes through the Maisbot server, so this
+also works when you reach nothing but Maisbot. *Open outside* shows the page in a browser window of its own.
+
+The plus opens more browser tabs, as many as you like, and so do links that want a new window. Type `localhost:3000` for a
+server in the VM or any address on the internet. Pages from the internet come straight from there; the interface in a browser
+opens them beside Maisbot, because many sites forbid to be shown inside another page. Each VM keeps its tabs until you close Maisbot.
+
+Pages of several VMs work at the same time and keep their logins apart. The server needs a second address for them, see
+[Server](server.md). A page may ask other ports of its VM under `http://localhost:8000`, as on one computer. Two things do not
+work: service workers of the pages themselves, and, if Maisbot runs on `localhost`, frames in Safari; there use the app, another
+browser or *Open outside*.
+
+The AI has a browser of its own in the VM, to look at pages and test them. You do not see it. It closes 5 minutes after the
+AI last used it and comes back with the same page and logins when the AI needs it again.
 
 Under Load the interface shows what each device and each running VM uses: processor, memory, disk and network, with
 the last 10 minutes. The Performance tab of a VM shows the same for its own VM, and what the VM may reach.

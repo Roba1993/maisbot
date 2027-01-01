@@ -513,7 +513,13 @@ async fn main() -> Result<()> {
         bail!("MAISBOT_VM_PREFIX has only small letters, digits and -, begins with a letter and ends with -");
     }
     let runner = Arc::new(Runner {
-        vms: Box::new(Microsandbox { usual, most: (cpus, memory), prefix, current: Default::default() }),
+        vms: Box::new(Microsandbox {
+            usual,
+            most: (cpus, memory),
+            prefix,
+            current: Default::default(),
+            measured: Default::default(),
+        }),
         folders,
         max_vms: setting("MAX_VMS", "4").parse()?,
         has: (cpus, memory),

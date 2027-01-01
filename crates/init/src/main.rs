@@ -38,11 +38,10 @@ fn hub() -> Command {
         ("MAISBOT_DATA", "/data/hub"),
         ("MAISBOT_SOCKET", SOCKET),
         ("MAISBOT_LISTEN", "0.0.0.0:8470"),
-        ("MAISBOT_PREVIEW_LISTEN", "0.0.0.0:8471"),
         ("MAISBOT_WEB", "/usr/local/share/maisbot/web"),
     ]);
     // What the owner of the container may change.
-    for name in ["MAISBOT_URL", "MAISBOT_BEHIND_PROXY", "MAISBOT_PREVIEW_PORT", "MAISBOT_MAX_AGENTS"] {
+    for name in ["MAISBOT_URL", "MAISBOT_WEB_URL", "MAISBOT_BEHIND_PROXY", "MAISBOT_MAX_AGENTS"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }

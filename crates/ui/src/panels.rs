@@ -207,7 +207,6 @@ impl Panel {
         overview: &Overview,
         language: Language,
         error: bool,
-        settings: &Settings,
         // The state of a session's VM, its tools and its device.
         extra: [Option<Div>; 3],
         cx: &mut Context<Maisbot>,
@@ -215,10 +214,14 @@ impl Panel {
         let text = |key| language.get(key);
         let page = Self::page();
         match &self.kind {
-            Kind::Settings => self.render_settings(page, overview, language, settings, cx).into_any_element(),
-            Kind::Ais | Kind::Access | Kind::Connectors | Kind::Memory | Kind::Load | Kind::Find | Kind::Automations => {
-                page.into_any_element()
-            }
+            Kind::Settings
+            | Kind::Ais
+            | Kind::Access
+            | Kind::Connectors
+            | Kind::Memory
+            | Kind::Load
+            | Kind::Find
+            | Kind::Automations => page.into_any_element(),
             Kind::Project(id) => {
                 let Some(project) = overview.projects.iter().find(|project| project.id == *id) else {
                     return page.into_any_element();
@@ -420,12 +423,14 @@ impl Panel {
             .child(div().text_sm().text_color(cx.theme().muted_foreground).child(language.get(hint)))
     }
 
-    fn render_settings(
+    pub fn render_settings(
         &self,
         page: Stateful<Div>,
         overview: &Overview,
         language: Language,
         settings: &Settings,
+        // Whether those of the hub work.
+        addresses: Div,
         cx: &mut Context<Maisbot>,
     ) -> Stateful<Div> {
         let text = |key| language.get(key);
@@ -517,6 +522,7 @@ impl Panel {
                 .when(overview.devices.is_empty(), |list| list.child(hint(text("no_device"))))
                 .child(hint(format!("{} {}", overview.max_agents, text("agents_at_once")).into())),
         )
+        .child(addresses)
         .child(section("usage").child(hint(text("usage_hint"))).children(usage))
     }
 }

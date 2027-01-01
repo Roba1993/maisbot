@@ -17,7 +17,7 @@ use crate::{
     app::{Maisbot, Pending, State},
     look::scaled,
     panels::{Kind, length},
-    platform::{self, Paired, WEB},
+    platform::{self, Paired, Problem, WEB},
     text::Language,
 };
 
@@ -47,6 +47,13 @@ pub struct Proof {
     pending: Pending,
 }
 
+/// What is known about the addresses of the hub.
+enum Checked {
+    Runs,
+    Found(Vec<Problem>),
+    Failed,
+}
+
 pub struct AccessView {
     pub step: Step,
     pub busy: bool,
@@ -68,6 +75,9 @@ pub struct AccessView {
     /// That key, as long as the page is open.
     pub key: Option<Entity<InputState>>,
     task: Task<()>,
+    /// Whether the addresses of the hub work.
+    checked: Checked,
+    check: Task<()>,
 }
 
 impl AccessView {
@@ -87,6 +97,8 @@ impl AccessView {
             program,
             key: None,
             task,
+            checked: Checked::Runs,
+            check: Task::ready(()),
             linked: platform::linked_code(),
             confirmed: false,
             proof: None,
@@ -153,8 +165,56 @@ impl Maisbot {
                 this.connect(window, cx);
             } else if state["setup"] == true {
                 this.access.step = Step::Code { setup: true };
+                this.check_addresses(cx);
             }
         });
+    }
+
+    /// Finds out whether both addresses of the hub work. Nobody has to wait for it.
+    pub fn check_addresses(&mut self, cx: &mut Context<Self>) {
+        self.access.checked = Checked::Runs;
+        let check = platform::check(self.settings.hub.clone());
+        self.access.check = cx.spawn(async move |this, cx| {
+            let found = check.await;
+            this.update(cx, |this, cx| {
+                this.access.checked = found.map_or(Checked::Failed, Checked::Found);
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    fn render_problems(&self, problems: &[Problem], cx: &mut Context<Self>) -> Div {
+        let warning = cx.theme().warning;
+        let problem = |(key, address): &Problem| {
+            let text = SharedString::from(self.language.get(key).replace("{}", address));
+            div().w_full().pl_2().border_l_2().border_color(warning).child(text)
+        };
+        v_flex()
+            .w_full()
+            .gap_2()
+            .items_start()
+            .children(problems.iter().map(problem))
+            .child(self.hint(self.language.get("check_hint"), cx))
+            .child(self.check_button(cx))
+    }
+
+    fn check_button(&self, cx: &mut Context<Self>) -> Button {
+        let button = Button::new("check-again").small().label(self.language.get("check_again"));
+        button.on_click(cx.listener(|this, _, _, cx| this.check_addresses(cx)))
+    }
+
+    /// For the settings. Before the first login only problems are shown.
+    pub fn render_addresses(&self, cx: &mut Context<Self>) -> Div {
+        let text = |key| self.language.get(key);
+        let part = v_flex().w_full().max_w(scaled(640.)).gap_2().items_start().child(text("check_title"));
+        match &self.access.checked {
+            Checked::Runs => part.child(self.hint(text("check_running"), cx)),
+            Checked::Found(problems) if !problems.is_empty() => part.child(self.render_problems(problems, cx)),
+            Checked::Found(_) => part.child(self.hint(text("check_good"), cx)).child(self.check_button(cx)),
+            Checked::Failed => part.child(self.hint(text("check_failed"), cx)).child(self.check_button(cx)),
+        }
     }
 
     pub fn log_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -306,6 +366,12 @@ impl Maisbot {
     pub fn render_login(&self, reason: Option<SharedString>, cx: &mut Context<Self>) -> Div {
         let text = |key| self.language.get(key);
         let busy = self.access.busy;
+        let problems = match &self.access.checked {
+            Checked::Found(problems) if matches!(self.access.step, Step::Code { setup: true }) && !problems.is_empty() => {
+                Some(self.render_problems(problems, cx))
+            }
+            _ => None,
+        };
         let field =
             |state, label| v_flex().gap_1().child(Input::new(state).aria_label(text(label))).child(self.hint(text(label), cx));
         let form = v_flex().w(scaled(340.)).max_w_full().p_4().gap_3();
@@ -320,6 +386,7 @@ impl Maisbot {
                 .child(field(&self.hub, "hub"))
                 .child(main("connect", "connect").on_click(cx.listener(|this, _, window, cx| this.log_in(window, cx)))),
             Step::Code { setup } => form
+                .children(problems)
                 .child(self.hint(text(if *setup { "setup_hint" } else { "code_hint" }), cx))
                 .child(field(&self.access.code, "code"))
                 .child(field(&self.access.name, "passkey_name"))
@@ -361,10 +428,12 @@ impl Maisbot {
                 cx.notify();
             }))
         });
-        v_flex().size_full().items_center().justify_center().child(
+        let page = v_flex().w_full().min_h_full().items_center().justify_center().child(
             form.children(reason.map(|reason| div().text_color(cx.theme().danger).child(reason)))
                 .child(h_flex().gap_2().children(switch).child(self.language_button(cx))),
-        )
+        );
+        // Several problems do not fit on a phone.
+        div().size_full().child(div().id("login-page").size_full().overflow_y_scroll().child(page))
     }
 
     fn render_codes(&self, codes: &[String], cx: &mut Context<Self>) -> Div {
