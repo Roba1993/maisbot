@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # A release runs all of this first.
+  workflow_call:
 
 permissions:
   contents: read
@@ -49,9 +51,9 @@ jobs:
       - run: cargo clippy --locked --all-targets $PACKAGES -- -D warnings
       - run: cargo test --locked $PACKAGES
 
-  # These systems have a web view of their own.
+  # These systems have a web view of their own, and the runner has to work on them too.
   app-elsewhere:
-    name: App on ${{ matrix.os }}
+    name: App and runner on ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -59,7 +61,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
-      PACKAGES: -p maisbot-ui -p maisbot-webview
+      PACKAGES: -p maisbot-ui -p maisbot-webview -p maisbot-runner -p maisbot-vm -p maisbot-pair -p maisbot-protocol
     defaults:
       run:
         shell: bash

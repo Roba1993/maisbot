@@ -47,14 +47,18 @@ The browser interface adapts to small screens, so you can start work, follow it 
 
 ## Quick start
 
-The server needs Docker with Compose. Everything is compiled inside the container, so the first build takes a while.
+The server needs Docker with Compose:
 
 ```bash
 git clone https://github.com/Roba1993/maisbot.git && cd maisbot
 ```
 
 ```bash
-docker compose up -d --build
+docker compose pull
+```
+
+```bash
+docker compose up -d
 ```
 
 ```bash
@@ -64,12 +68,9 @@ docker compose logs
 The log shows a code for your first passkey. Open <http://localhost:8470>, enter it, and add an AI under *Settings, AIs*. You
 can chat now.
 
-To let the agents work on files, connect a computer that provides VMs. It needs Rust and
-[microsandbox](https://github.com/superradcompany/microsandbox):
-
-```bash
-cargo install --path crates/runner
-```
+To let the agents work on files, connect a computer that provides VMs. It needs Git,
+[microsandbox](https://github.com/superradcompany/microsandbox) and the runner from the
+[releases](https://github.com/Roba1993/maisbot/releases), see [Devices](docs/devices.md):
 
 ```bash
 maisbot-runner connect http://localhost:8470
@@ -82,9 +83,10 @@ maisbot-runner
 Before you reach the server from other computers, read [Server](docs/server.md): this needs two addresses with HTTPS, set
 in `compose.yaml`.
 
-The native app connects in the same way. On macOS, `crates/ui/bundle.sh` builds `target/Maisbot.app`; elsewhere, start it with
-`cargo run --release -p maisbot-ui`. Linux also needs the package `libwebkit2gtk-4.1-dev` for it; on Windows the
-WebView2 that comes with the system is enough.
+The native app connects in the same way. It is in the [releases](https://github.com/Roba1993/maisbot/releases) too, as
+`maisbot-app`. Linux also needs the package `libwebkit2gtk-4.1-0` for it; on Windows the WebView2 that comes with the system is
+enough. macOS and Windows warn before the first start, because the programs are not signed by a company that they know; on
+macOS, allow the app under *System Settings, Privacy & Security*.
 
 ## Documentation
 
@@ -99,7 +101,11 @@ WebView2 that comes with the system is enough.
 
 ## Development
 
-Maisbot is written in Rust. The interface is a crate of its own, because it takes long to build:
+Maisbot is written in Rust. `docker compose up -d --build` compiles the server, and `cargo install --path crates/runner` the
+runner. On macOS, `crates/ui/bundle.sh` builds `target/Maisbot.app`; elsewhere, start the app with
+`cargo run --release -p maisbot-ui`, on Linux with the package `libwebkit2gtk-4.1-dev`.
+
+The interface is a crate of its own, because it takes long to build:
 
 ```bash
 cargo test
@@ -112,6 +118,9 @@ cargo clippy --all-targets
 ```bash
 cargo test -p maisbot-ui
 ```
+
+For a release, raise `version` in `Cargo.toml` and push a tag with the same number, such as `v0.2.0`. GitHub then tests
+everything, builds the programs and the image, and publishes them together.
 
 ## License
 

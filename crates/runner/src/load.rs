@@ -59,7 +59,7 @@ impl Meter {
     pub fn new(home: &Path) -> Result<Self> {
         let mut system = System::new()?;
         system.refresh_cpu_all();
-        let home = home.canonicalize().unwrap_or_else(|_| home.into());
+        let home = crate::folder::real(home).unwrap_or_else(|_| home.into());
         Ok(Self { system, networks: Networks::new_with_refreshed_list()?, disks: Disks::new_with_refreshed_list()?, home })
     }
 

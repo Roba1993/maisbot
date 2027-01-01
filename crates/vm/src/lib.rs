@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use maisbot_protocol::{ExecSpec, Internet, Load, Network, Size};
 use serde::Deserialize;
-use tokio::process::Command;
+use tokio::{io::AsyncWriteExt as _, process::Command};
 
 #[async_trait::async_trait]
 pub trait VmRuntime: Send + Sync {
@@ -77,7 +77,8 @@ fn guest_script() -> String {
     let install = |(name, code): (&str, &str)| {
         format!("cat > /usr/local/bin/{name} <<'END_OF_FILE'\n{code}END_OF_FILE\nchmod 755 /usr/local/bin/{name}\n")
     };
-    GUEST.map(install).concat()
+    // With the brackets nothing runs before all of it has arrived.
+    format!("{{\nset -e\n{}}}\n", GUEST.map(install).concat())
 }
 
 /// The options of `msb create` for the network. Without a rule nothing is reachable: no local network, host or other VMs.
@@ -169,6 +170,27 @@ fn valid(prefix: &str, name: &str) -> Result<String> {
 
 async fn msb(args: &[&str]) -> Result<String> {
     run(Command::new("msb").args(args), args[0]).await
+}
+
+/// Runs a shell script in a VM. It goes through the input, because Windows allows only 32 KB for a whole command.
+async fn script(vm: &str, script: &str) -> Result<()> {
+    let mut command = Command::new("msb");
+    command.args(["exec", "-q", "--stream", vm, "--", "sh"]).kill_on_drop(true);
+    let pipes = command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = pipes.spawn().context("msb is not installed")?;
+    let mut input = child.stdin.take().context("no input")?;
+    // If this fails, the program has ended and its own message says more.
+    let write = async {
+        input.write_all(script.as_bytes()).await.ok();
+        input.shutdown().await.ok();
+        drop(input);
+    };
+    let (_, out) = tokio::join!(write, child.wait_with_output());
+    let out = out?;
+    if !out.status.success() {
+        bail!("msb exec: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 async fn run(command: &mut Command, name: &str) -> Result<String> {
@@ -395,7 +417,7 @@ impl VmRuntime for Microsandbox {
             }
         }
         if started || !self.current.lock().unwrap().contains(&vm) {
-            msb(&["exec", "-q", &vm, "--", "sh", "-c", &guest_script()]).await?;
+            script(&vm, &guest_script()).await?;
             self.current.lock().unwrap().insert(vm);
         }
         Ok(started)

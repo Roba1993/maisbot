@@ -34,6 +34,18 @@ fn random_name() -> String {
     rand::random::<[u8; 8]>().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The real place of something, without links. Windows puts `\\?\` in front, which Git does not understand.
+pub fn real(path: &Path) -> std::io::Result<PathBuf> {
+    let real = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(plain) =
+        real.to_str().and_then(|path| path.strip_prefix(r"\\?\")).filter(|path| path.as_bytes().get(1) == Some(&b':'))
+    {
+        return Ok(plain.into());
+    }
+    Ok(real)
+}
+
 impl Folders {
     pub fn new(data: PathBuf) -> Self {
         Self { data, writing: Mutex::new(()) }
@@ -41,7 +53,7 @@ impl Folders {
 
     /// Allows the hub to work in a folder.
     pub fn allow(&self, folder: &Path) -> Result<PathBuf> {
-        let folder = fs::canonicalize(folder).with_context(|| format!("cannot open {}", folder.display()))?;
+        let folder = real(folder).with_context(|| format!("cannot open {}", folder.display()))?;
         if !folder.is_dir() || folder.parent().is_none() {
             bail!("{} is no folder that can be allowed", folder.display());
         }
@@ -62,13 +74,13 @@ impl Folders {
     /// Read again for every call, so a change counts at once.
     pub fn allowed(&self) -> Vec<PathBuf> {
         let text = fs::read_to_string(self.list_file()).unwrap_or_default();
-        text.lines().filter(|line| !line.is_empty()).filter_map(|line| fs::canonicalize(line).ok()).collect()
+        text.lines().filter(|line| !line.is_empty()).filter_map(|line| real(line.as_ref()).ok()).collect()
     }
 
     /// The real place of a folder, if it is allowed. Hidden folders never are.
     fn find(&self, path: &str) -> Result<PathBuf> {
         let refused = || format!("this device does not allow the folder {path}");
-        let real = fs::canonicalize(path).with_context(refused)?;
+        let real = real(path.as_ref()).with_context(refused)?;
         let open = |root: &PathBuf| {
             real.strip_prefix(root).is_ok_and(|rest| rest.iter().all(|part| !part.to_string_lossy().starts_with('.')))
         };
@@ -942,7 +954,7 @@ mod tests {
     impl Lab {
         fn new() -> Self {
             let all = Temporary::new(&std::env::temp_dir().join("maisbot-folder-test")).unwrap();
-            let root = fs::canonicalize(&all.0).unwrap();
+            let root = real(&all.0).unwrap();
             let (data, folder) = (root.join("data"), root.join("project"));
             fs::create_dir_all(&folder).unwrap();
             let folders = Folders::new(data);
@@ -1143,11 +1155,14 @@ mod tests {
         #[cfg(unix)]
         fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let all = || {
-            let mut command = Command::new("find");
-            command.arg(&lab.folder).args(["-type", "f", "-newermt", "2000-01-01", "-exec", "cksum", "{}", "+"]);
-            let mut lines: Vec<_> = line(run(command, b"").unwrap()).lines().map(str::to_owned).collect();
-            lines.sort();
-            lines
+            let (mut open, mut files) = (vec![lab.folder.clone()], HashMap::new());
+            while let Some(folder) = open.pop() {
+                for item in fs::read_dir(folder).unwrap() {
+                    let path = item.unwrap().path();
+                    if path.is_dir() { open.push(path) } else { _ = files.insert(path.clone(), fs::read(path).unwrap()) }
+                }
+            }
+            files
         };
         let before = all();
         let (state, pack) = lab.send(&[], None);

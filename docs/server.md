@@ -1,11 +1,15 @@
 # Server
 
-Needs Docker with Compose on Linux, x86-64 or ARM64. Everything is compiled inside the container.
+Needs Docker with Compose on Linux, x86-64 or ARM64. Besides `compose.yaml` nothing of the repository is needed.
 
 ```bash
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose logs
 ```
+
+The first two commands also update Maisbot. To stay on one version, write its number instead of `latest` in `compose.yaml`, such
+as `ghcr.io/roba1993/maisbot:0.2.0`. `docker compose up -d --build` compiles the server from the repository instead.
 
 Without any settings Maisbot is for this computer only, under <http://localhost:8470>. The log shows a code for your first
 passkey. Afterwards nobody can register without a code, and you get recovery codes to print.

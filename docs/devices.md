@@ -1,16 +1,23 @@
 # Devices
 
-A device is a computer that provides the VMs. It needs [microsandbox](https://github.com/superradcompany/microsandbox) and
-Rust. So far this is only tested on macOS with Apple silicon.
+A device is a computer that provides the VMs. It needs [microsandbox](https://github.com/superradcompany/microsandbox) and Git.
+So far VMs are only tested on macOS with Apple silicon. On Linux and Windows the runner is built and its tests run, but
+nobody has worked with it there yet. On Windows it also cannot start by itself, and it does not write links into folders.
 
 Only projects with files need a device; chats without a project and *Only chat* projects work without one.
 
-Install the runner and connect it once. It shows a link; open it in a browser that is logged in to Maisbot and confirm
-with your passkey. Or enter the code that it also shows under *Settings, Access*:
+Download `maisbot-runner` for your system from the [releases](https://github.com/Roba1993/maisbot/releases) and put the program
+in a folder of your `PATH`. macOS blocks it after a download with the browser; this takes the block away:
 
 ```bash
-cargo install --path crates/runner
+xattr -d com.apple.quarantine maisbot-runner
 ```
+
+With Rust you can also compile it yourself, with `cargo install --path crates/runner`. Runner and server have to fit
+together, so always update both.
+
+Connect the runner once. It shows a link; open it in a browser that is logged in to Maisbot and confirm
+with your passkey. Or enter the code that it also shows under *Settings, Access*:
 
 ```bash
 maisbot-runner connect https://maisbot.example.com

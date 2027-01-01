@@ -1,7 +1,7 @@
 services:
   maisbot:
     build: .
-    image: maisbot:0.1.0
+    image: ghcr.io/roba1993/maisbot:latest
     container_name: maisbot
     restart: unless-stopped
     # A small first process that cleans up after ended programs.

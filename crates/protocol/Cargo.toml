@@ -10,11 +10,14 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-bytes.workspace = true
-futures-util = { workspace = true, features = ["sink"] }
 rmp-serde.workspace = true
 maisbot-api.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
+
+# For the socket of the server, see `local.rs`.
+[target.'cfg(unix)'.dependencies]
+bytes.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
 tokio.workspace = true
 tokio-util.workspace = true

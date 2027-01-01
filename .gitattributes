@@ -1,0 +1,2 @@
+# Programs for the VMs are compiled in from here and need the line ends of Linux, also when built on Windows.
+* text=auto eol=lf
