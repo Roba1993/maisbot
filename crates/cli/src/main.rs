@@ -91,10 +91,12 @@ maisbot ai on|off|delete <AI>
 
 Tools for the agents
 maisbot tools [<vm>]                                list them, or what the agents of a VM may use
-maisbot tool add <name> http <address>|vm <command>|plugin <file>|maisbot [options]
-maisbot tool change <tool> [http <address>|vm <command>|plugin <file>] [options]
+maisbot tool add <name> http <address>|vm <command>|ssh <user@host[:port]>|plugin <file>|maisbot [options]
+maisbot tool change <tool> [http <address>|vm <command>|ssh <user@host[:port]>|plugin <file>] [options]
                                                   options: --name N, --project P|all, --ask always|changes|never,
                                                   --key, --no-key
+                                                  of a server: --password, --key-file F or --new-key to log in,
+                                                  --sudo (a password of its own for root), --no-sudo
 maisbot tool login <tool>                           log in at an MCP server
 maisbot tool on|off|usual <tool>|web [--project P|--session S]
                                                   switch it everywhere, or only there; usual: no difference there

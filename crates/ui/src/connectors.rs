@@ -2,12 +2,17 @@
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    clipboard::Clipboard,
     h_flex,
-    input::{Editor, EditorState, Input, InputState},
+    input::{Editor, EditorState, Input, InputState, Textarea, TextareaState},
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use maisbot_api::{AskWhen, Call, Connector, ConnectorTarget, LogLine, Reply, Role, ToolInfo, WEB};
+use maisbot_api::{
+    AskWhen, Call, Connector, ConnectorTarget, LogLine, Reply, Role, Server, ServerCheck, ServerRun, ServerSecrets, ServerState,
+    Sudo, ToolInfo, WEB,
+};
 
 use crate::{
     access::ago,
@@ -17,6 +22,9 @@ use crate::{
 
 const ASK: [(AskWhen, &str); 3] =
     [(AskWhen::Changes, "ask_changes"), (AskWhen::Always, "ask_always"), (AskWhen::Never, "ask_never")];
+
+/// What the hub says if a pasted key needs its passphrase.
+const LOCKED: &str = "the key has a passphrase; enter it too";
 
 #[derive(Default)]
 pub struct ConnectorsView {
@@ -29,9 +37,20 @@ struct Edit {
     name: Entity<InputState>,
     target: Entity<InputState>,
     secret: Entity<InputState>,
+    /// Only for servers: a private key with its passphrase, and a password for `sudo`.
+    key: Entity<TextareaState>,
+    passphrase: Entity<InputState>,
+    sudo: Entity<InputState>,
+    /// The pasted key has a passphrase.
+    locked: bool,
+    /// Replacing a stored key needs a second click.
+    replace: bool,
     /// Source of a plugin.
     source: Option<Entity<EditorState>>,
     log: Vec<LogLine>,
+    /// What ran on a server, and what the hub found there.
+    runs: Vec<ServerRun>,
+    check: Option<ServerCheck>,
     /// What the server answered when it was tried.
     tools: Option<Vec<ToolInfo>>,
     busy: bool,
@@ -48,6 +67,8 @@ pub enum Wanted {
     Deleted,
     Tools(String),
     Log(String),
+    Server(String),
+    Runs(String),
     Link(String),
     Login(String),
 }
@@ -65,6 +86,7 @@ impl Maisbot {
     fn edit_connector(&mut self, connector: Connector, window: &mut Window, cx: &mut Context<Self>) {
         let target = match &connector.target {
             ConnectorTarget::Http(target) | ConnectorTarget::Command(target) => target.as_str(),
+            ConnectorTarget::Server(server) => server.address.as_str(),
             ConnectorTarget::Hub | ConnectorTarget::Plugin(_) => "",
         };
         let source = match &connector.target {
@@ -76,14 +98,25 @@ impl Maisbot {
         };
         let mut input = |text: &str| cx.new(|cx| InputState::new(window, cx).default_value(text.to_owned()));
         let (name, target, secret) = (input(&connector.name), input(target), input(""));
-        secret.update(cx, |state, cx| state.set_masked(true, window, cx));
+        let (passphrase, sudo) = (input(""), input(""));
+        for hidden in [&secret, &passphrase, &sudo] {
+            hidden.update(cx, |state, cx| state.set_masked(true, window, cx));
+        }
+        let key = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8));
         self.error = None;
         self.connectors.edit = Some(Edit {
             name,
             target,
             secret,
+            key,
+            passphrase,
+            sudo,
+            locked: false,
+            replace: false,
             source,
             log: Vec::new(),
+            runs: Vec::new(),
+            check: None,
             connector,
             tools: None,
             busy: false,
@@ -91,12 +124,87 @@ impl Maisbot {
             confirm: false,
         });
         self.load_log();
+        self.check_server();
         cx.notify();
     }
 
-    /// Asks for the log of the open plugin.
+    /// Looks whether the hub can work on the open server.
+    fn check_server(&mut self) {
+        if let Some(edit) = &mut self.connectors.edit
+            && matches!(edit.connector.target, ConnectorTarget::Server(_))
+            && !edit.connector.id.is_empty()
+        {
+            (edit.busy, edit.check) = (true, None);
+            let id = edit.connector.id.clone();
+            self.call(Call::CheckServer { id: id.clone() }, Pending::Connectors(Wanted::Server(id)));
+        }
+    }
+
+    /// Whether the open server has another address or login than the stored one.
+    fn server_changed(&self, cx: &App) -> bool {
+        let Some(edit) = &self.connectors.edit else { return false };
+        let (ConnectorTarget::Server(server), Some(stored)) = (&edit.connector.target, self.stored_server()) else {
+            return false;
+        };
+        let typed = if server.password { edit.secret.read(cx).value() } else { edit.key.read(cx).value() };
+        server.password != stored.password
+            || self.sudo(server, cx) != stored.sudo
+            || !typed.is_empty()
+            || !edit.sudo.read(cx).value().is_empty()
+            || edit.target.read(cx).value().trim() != stored.address
+    }
+
+    /// The open server as the hub has it.
+    fn stored_server(&self) -> Option<&Server> {
+        let id = &self.connectors.edit.as_ref()?.connector.id;
+        match &self.connectors.list.iter().flatten().find(|stored| stored.id == *id)?.target {
+            ConnectorTarget::Server(server) => Some(server),
+            _ => None,
+        }
+    }
+
+    /// Where the password for `sudo` comes from, as the form stands.
+    fn sudo(&self, server: &Server, cx: &App) -> Sudo {
+        let typed = self.connectors.edit.as_ref().is_some_and(|edit| !edit.sudo.read(cx).value().trim().is_empty());
+        let kept = self.stored_server().is_some_and(|stored| stored.sudo == Sudo::Own);
+        match server.sudo {
+            Sudo::Login if server.password => Sudo::Login,
+            _ if typed => Sudo::Own,
+            Sudo::Own if kept => Sudo::Own,
+            _ => Sudo::None,
+        }
+    }
+
+    fn change_server(&mut self, change: impl FnOnce(&mut Server), cx: &mut Context<Self>) {
+        self.change_connector(
+            |connector| {
+                if let ConnectorTarget::Server(server) = &mut connector.target {
+                    change(server);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// The user says that the key belongs to the server.
+    fn trust_server(&mut self, cx: &mut Context<Self>) {
+        if let Some(edit) = &mut self.connectors.edit
+            && let (ConnectorTarget::Server(server), Some(check)) = (&mut edit.connector.target, &edit.check)
+        {
+            server.known = Some(check.shown.clone());
+            self.save_connector(cx);
+        }
+    }
+
+    /// Asks for the log of the open plugin or server.
     fn load_log(&mut self) {
         if let Some(edit) = &self.connectors.edit
+            && matches!(edit.connector.target, ConnectorTarget::Server(_))
+            && !edit.connector.id.is_empty()
+        {
+            let id = edit.connector.id.clone();
+            self.call(Call::ServerLog { id: id.clone() }, Pending::Connectors(Wanted::Runs(id)));
+        } else if let Some(edit) = &self.connectors.edit
             && matches!(edit.connector.target, ConnectorTarget::Plugin(_))
             && !edit.connector.id.is_empty()
         {
@@ -113,11 +221,21 @@ impl Maisbot {
     }
 
     fn save_connector(&mut self, cx: &mut Context<Self>) {
+        self.store_connector(false, cx);
+    }
+
+    /// With `new_key`, the hub makes a key for the server.
+    fn store_connector(&mut self, new_key: bool, cx: &mut Context<Self>) {
+        let sudo = match self.connectors.edit.as_ref().map(|edit| &edit.connector.target) {
+            Some(ConnectorTarget::Server(server)) => self.sudo(server, cx),
+            _ => Sudo::None,
+        };
         let Some(edit) = &mut self.connectors.edit else { return };
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
         edit.connector.name = read(&edit.name);
         let target = read(&edit.target);
-        edit.connector.target = match edit.connector.target {
+        edit.connector.target = match &edit.connector.target {
+            ConnectorTarget::Server(server) => ConnectorTarget::Server(Server { address: target, sudo, ..server.clone() }),
             ConnectorTarget::Http(_) => ConnectorTarget::Http(target),
             ConnectorTarget::Command(_) => ConnectorTarget::Command(target),
             ConnectorTarget::Hub => ConnectorTarget::Hub,
@@ -125,11 +243,23 @@ impl Maisbot {
                 edit.source.as_ref().map(|source| source.read(cx).value().to_string()).unwrap_or_default(),
             ),
         };
-        let secret = Some(read(&edit.secret)).filter(|secret| !secret.is_empty());
-        (edit.busy, edit.tools, edit.link) = (true, None, None);
+        let filled = |text: String| Some(text).filter(|text| !text.is_empty());
+        let by_key = matches!(&edit.connector.target, ConnectorTarget::Server(server) if !server.password);
+        let secret = match by_key {
+            true if new_key => None,
+            true => filled(edit.key.read(cx).value().trim().to_owned()),
+            false => filled(read(&edit.secret)),
+        };
+        let server = ServerSecrets {
+            sudo: filled(read(&edit.sudo)).filter(|_| sudo == Sudo::Own),
+            passphrase: filled(edit.passphrase.read(cx).value().to_string()).filter(|_| by_key),
+            new_key,
+        };
+        edit.replace = false;
+        (edit.busy, edit.tools, edit.link, edit.check) = (true, None, None, None);
         let connector = edit.connector.clone();
         self.error = None;
-        self.call(Call::SaveConnector { connector, secret }, Pending::Connectors(Wanted::Saved));
+        self.call(Call::SaveConnector { connector, secret, server }, Pending::Connectors(Wanted::Saved));
         cx.notify();
     }
 
@@ -160,15 +290,34 @@ impl Maisbot {
     pub fn connectors_answer(&mut self, wanted: Wanted, result: Result<Reply, String>, window: &mut Window, cx: &mut App) {
         let edit = &mut self.connectors.edit;
         match (wanted, result) {
-            (Wanted::List, Ok(Reply::Connectors(list))) => self.connectors.list = Some(list),
+            (Wanted::List, Ok(Reply::Connectors(list))) => {
+                // The hub makes the key of a server, and forgets what was confirmed if the address is another one.
+                if let Some(edit) = edit
+                    && let ConnectorTarget::Server(server) = &mut edit.connector.target
+                    && let Some(ConnectorTarget::Server(stored)) =
+                        list.iter().find(|stored| stored.id == edit.connector.id).map(|stored| &stored.target)
+                {
+                    // Another way to log in may be chosen that is not saved yet.
+                    if (server.password, server.sudo) == (stored.password, stored.sudo) {
+                        server.clone_from(stored);
+                    }
+                }
+                self.connectors.list = Some(list);
+            }
             (Wanted::Saved, Ok(Reply::Created(id))) => {
                 if let Some(edit) = edit {
                     edit.connector.id = id.clone();
                     edit.connector.secret |= !edit.secret.read(cx).value().is_empty();
-                    edit.secret.update(cx, |state, cx| state.set_value("", window, cx));
+                    for typed in [&edit.secret, &edit.passphrase, &edit.sudo] {
+                        typed.update(cx, |state, cx| state.set_value("", window, cx));
+                    }
+                    edit.key.update(cx, |state, cx| state.set_value("", window, cx));
+                    edit.locked = false;
                     // The hub reaches these itself, so the user sees right away whether they work.
                     edit.busy = !matches!(edit.connector.target, ConnectorTarget::Command(_)) && edit.connector.enabled;
-                    if edit.busy {
+                    if matches!(edit.connector.target, ConnectorTarget::Server(_)) {
+                        self.check_server();
+                    } else if edit.busy {
                         self.call(Call::TestConnector { id: id.clone() }, Pending::Connectors(Wanted::Tools(id)));
                     } else {
                         self.connectors.edit = None;
@@ -207,6 +356,16 @@ impl Maisbot {
                 }
                 self.load_connectors();
             }
+            (Wanted::Server(id), Ok(Reply::Server(check))) => {
+                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
+                    (edit.busy, edit.check) = (false, Some(check));
+                }
+            }
+            (Wanted::Runs(id), Ok(Reply::ServerLog(runs))) => {
+                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
+                    edit.runs = runs;
+                }
+            }
             (Wanted::Log(id), Ok(Reply::PluginLog(lines))) => {
                 if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
                     edit.log = lines;
@@ -215,6 +374,7 @@ impl Maisbot {
             (_, Err(error)) => {
                 if let Some(edit) = edit {
                     (edit.busy, edit.confirm) = (false, false);
+                    edit.locked |= error == LOCKED;
                 }
                 self.error = Some(self.language.get(&error));
             }
@@ -237,11 +397,12 @@ impl Maisbot {
                 Some(id) => self.projects().iter().find(|project| project.id == *id).map_or("?".into(), |p| p.name.clone()),
                 None => text("all_projects").to_string(),
             };
-            let kind = match connector.target {
+            let kind = match &connector.target {
                 ConnectorTarget::Http(_) => "MCP",
                 ConnectorTarget::Command(_) => "MCP · VM",
                 ConnectorTarget::Hub => "Maisbot",
                 ConnectorTarget::Plugin(_) => "Plugin",
+                ConnectorTarget::Server(_) => "SSH",
             };
             let edit = Button::new(("connector", ix)).small().label(text("edit"));
             let known = connector.clone();
@@ -270,8 +431,9 @@ impl Maisbot {
                 id: String::new(),
                 name: if target == ConnectorTarget::Hub { "Maisbot".into() } else { String::new() },
                 project: None,
+                // Nobody can tell from a command whether it only reads.
+                ask: if matches!(target, ConnectorTarget::Server(_)) { AskWhen::Always } else { AskWhen::Changes },
                 target,
-                ask: AskWhen::Changes,
                 enabled: true,
                 secret: false,
                 login: false,
@@ -280,6 +442,7 @@ impl Maisbot {
             button.on_click(cx.listener(move |this, _, window, cx| this.edit_connector(new.clone(), window, cx)))
         };
         let buttons = [
+            add("add_server", ConnectorTarget::Server(Server { password: true, ..Default::default() }), cx),
             add("add_mcp", ConnectorTarget::Http(String::new()), cx),
             add("add_mcp_vm", ConnectorTarget::Command(String::new()), cx),
             add("add_plugin", ConnectorTarget::Plugin(include_str!("../../../plugins/example.exs").into()), cx),
@@ -302,6 +465,10 @@ impl Maisbot {
     fn render_connector(&self, page: Stateful<Div>, edit: &Edit, cx: &mut Context<Self>) -> Stateful<Div> {
         let text = |key| self.language.get(key);
         let connector = &edit.connector;
+        let steps = match &connector.target {
+            ConnectorTarget::Server(server) => self.render_server(edit, server, cx),
+            _ => Vec::new(),
+        };
         let field = |state: &Entity<InputState>, label: &'static str, hint: Option<&'static str>| {
             v_flex()
                 .w_full()
@@ -312,13 +479,17 @@ impl Maisbot {
         };
         let mut fields = vec![field(&edit.name, "name", None)];
         let hint = match (&connector.target, connector.secret) {
-            (ConnectorTarget::Hub, _) => None,
+            (ConnectorTarget::Hub | ConnectorTarget::Server(_), _) => None,
             (_, true) => Some("key_kept"),
             (ConnectorTarget::Http(_), _) => Some("key_hint"),
             (ConnectorTarget::Plugin(_), _) => Some("key_hint_plugin"),
             (ConnectorTarget::Command(_), _) => Some("key_hint_vm"),
         };
-        match connector.target {
+        match &connector.target {
+            ConnectorTarget::Server(_) => {
+                fields.push(field(&edit.target, "address", Some("server_hint")));
+                fields.extend(steps);
+            }
             ConnectorTarget::Http(_) => fields.push(field(&edit.target, "address", None)),
             ConnectorTarget::Command(_) => fields.push(field(&edit.target, "command", Some("command_hint"))),
             ConnectorTarget::Hub => fields.push(self.hint(text("hub_hint"), cx)),
@@ -364,10 +535,12 @@ impl Maisbot {
                 this.change_connector(|connector| connector.project = id, cx);
             })));
         }
-        let ask = ASK.iter().enumerate().map(|(ix, (when, label))| {
-            choice(("ask", ix), connector.ask == *when, text(label))
-                .on_click(cx.listener(|this, _, _, cx| this.change_connector(|connector| connector.ask = *when, cx)))
-        });
+        let server = matches!(connector.target, ConnectorTarget::Server(_));
+        let ask =
+            ASK.iter().enumerate().filter(|(_, (when, _))| !server || *when != AskWhen::Changes).map(|(ix, (when, label))| {
+                choice(("ask", ix), connector.ask == *when, text(label))
+                    .on_click(cx.listener(|this, _, _, cx| this.change_connector(|connector| connector.ask = *when, cx)))
+            });
         let ask: Vec<_> = ask.collect();
         let state = [(true, "on"), (false, "off")].into_iter().enumerate().map(|(ix, (on, label))| {
             choice(("enabled", ix), connector.enabled == on, text(label))
@@ -383,7 +556,16 @@ impl Maisbot {
         };
         let rows = [
             row("used_in", scopes, None),
-            row("ask_before", ask, Some(if connector.ask == AskWhen::Never { "ask_never_hint" } else { "ask_hint" })),
+            row(
+                "ask_before",
+                ask,
+                Some(match connector.ask {
+                    AskWhen::Never if server => "ask_never_hint_server",
+                    AskWhen::Never => "ask_never_hint",
+                    _ if server => "ask_hint_server",
+                    _ => "ask_hint",
+                }),
+            ),
             row("state_name", state, None),
         ];
         let save = Button::new("connector-save").small().primary().disabled(edit.busy).label(text("save"));
@@ -426,6 +608,24 @@ impl Maisbot {
                 .when(edit.log.is_empty(), |log| log.child(self.hint(text("log_empty"), cx)))
                 .children(lines)
         });
+        let runs = (server && !connector.id.is_empty()).then(|| {
+            let reload = Button::new("runs-reload").xsmall().label(text("reload"));
+            let reload = reload.on_click(cx.listener(|this, _, _, _| this.load_log()));
+            let lines = edit.runs.iter().map(|run| {
+                let end = run.code.map_or(text("run_unknown"), |code| format!("{} {code}", text("run_code")).into());
+                let session = run.session.clone().map_or(text("run_deleted"), Into::into);
+                v_flex()
+                    .w_full()
+                    .child(self.hint(format!("{} · {end} · {session}", ago(run.at, self.language)).into(), cx))
+                    .child(div().text_sm().font_family(cx.theme().mono_font_family.clone()).child(run.command.clone()))
+            });
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(h_flex().gap_2().child(text("log")).child(reload))
+                .when(edit.runs.is_empty(), |log| log.child(self.hint(text("log_empty"), cx)))
+                .children(lines)
+        });
         let width = if edit.source.is_some() { 960. } else { 640. };
         page.child(
             v_flex()
@@ -437,7 +637,150 @@ impl Maisbot {
                 .child(h_flex().gap_2().child(save).child(back).child(div().flex_1()).children(delete))
                 .when(edit.busy, |page| page.child(self.hint(text("trying"), cx)))
                 .children(tools)
-                .children(log),
+                .children(log)
+                .children(runs),
         )
+    }
+
+    /// How far the connection to a server is, and what the user has to do next.
+    fn render_server(&self, edit: &Edit, server: &Server, cx: &mut Context<Self>) -> Vec<Div> {
+        let text = |key| self.language.get(key);
+        let part = || v_flex().w_full().gap_1();
+        let mono = |line: String| div().w_full().text_sm().font_family(cx.theme().mono_font_family.clone()).child(line);
+        let way = |ix: usize, password: bool, label| {
+            let button = Button::new(("server-login", ix)).small().selected(server.password == password).label(text(label));
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                // What was found belongs to the other way.
+                if let Some(edit) = &mut this.connectors.edit {
+                    edit.check = None;
+                }
+                let stored = this.stored_server().map(|stored| (stored.password, stored.sudo));
+                let sudo = match stored {
+                    Some((before, sudo)) if before == password || sudo == Sudo::Own => sudo,
+                    _ if password => Sudo::Login,
+                    _ => Sudo::None,
+                };
+                this.change_server(|server| (server.password, server.sudo) = (password, sudo), cx);
+            }))
+        };
+        let ways = h_flex().gap_2().child(way(0, true, "server_password")).child(way(1, false, "server_by_key"));
+        let hint = if server.password { "server_password_hint" } else { "server_by_key_hint" };
+        let mut parts = vec![part().child(text("server_login")).child(ways).child(self.hint(text(hint), cx))];
+        let stored = self.stored_server();
+        let same_way = stored.is_some_and(|stored| stored.password == server.password);
+        let own_sudo = stored.is_some_and(|stored| stored.sudo == Sudo::Own) && server.sudo == Sudo::Own;
+        if server.password {
+            parts.push(
+                part()
+                    .child(text("server_password"))
+                    .child(Input::new(&edit.secret).aria_label(text("server_password")))
+                    .children(same_way.then(|| self.hint(text("server_password_kept"), cx))),
+            );
+            let same = Checkbox::new("server-sudo-same").checked(server.sudo == Sudo::Login).label(text("server_sudo_same"));
+            let same = same.on_click(cx.listener(|this, on: &bool, _, cx| {
+                let kept = this.stored_server().is_some_and(|stored| stored.sudo == Sudo::Own);
+                let sudo = if *on {
+                    Sudo::Login
+                } else if kept {
+                    Sudo::Own
+                } else {
+                    Sudo::None
+                };
+                this.change_server(|server| server.sudo = sudo, cx);
+            }));
+            let hint = (server.sudo == Sudo::Login).then(|| self.hint(text("server_sudo_same_hint"), cx));
+            parts.push(part().child(same).children(hint));
+        } else {
+            let label = if edit.replace { "server_key_make_really" } else { "server_key_make" };
+            let make = Button::new("server-key-make").small().disabled(edit.busy).label(text(label));
+            let make = make.on_click(cx.listener(move |this, _, _, cx| {
+                // The stored one may be in use on the server.
+                if let Some(edit) = &mut this.connectors.edit
+                    && same_way
+                    && !std::mem::replace(&mut edit.replace, true)
+                {
+                    return cx.notify();
+                }
+                this.store_connector(true, cx);
+            }));
+            let hint = if same_way { "server_private_key_kept" } else { "server_private_key_hint" };
+            let field = Textarea::new(&edit.key).aria_label(text("server_private_key"));
+            parts.push(
+                part()
+                    .child(text("server_private_key"))
+                    .child(div().w_full().text_sm().font_family(cx.theme().mono_font_family.clone()).child(field))
+                    .child(self.hint(text(hint), cx))
+                    .child(h_flex().child(make)),
+            );
+            if edit.locked {
+                parts.push(
+                    part()
+                        .child(text("server_passphrase"))
+                        .child(Input::new(&edit.passphrase).aria_label(text("server_passphrase")))
+                        .child(self.hint(text("server_passphrase_hint"), cx)),
+                );
+            }
+        }
+        if !server.password || server.sudo != Sudo::Login {
+            let remove = own_sudo.then(|| {
+                let button = Button::new("server-sudo-remove").small().label(text("remove"));
+                h_flex().child(button.on_click(cx.listener(|this, _, _, cx| {
+                    this.change_server(|server| server.sudo = Sudo::None, cx);
+                })))
+            });
+            parts.push(
+                part()
+                    .child(text("server_sudo"))
+                    .child(Input::new(&edit.sudo).aria_label(text("server_sudo")))
+                    .child(self.hint(text(if own_sudo { "server_sudo_kept" } else { "server_sudo_hint" }), cx))
+                    .children(remove),
+            );
+        }
+        if let Some(check) = &edit.check {
+            let trust = |label| {
+                let button = Button::new("server-trust").small().disabled(edit.busy).label(text(label));
+                h_flex().child(button.on_click(cx.listener(|this, _, _, cx| this.trust_server(cx))))
+            };
+            parts.push(match check.state {
+                ServerState::New => part()
+                    .child(text("server_new"))
+                    .child(mono(check.print.clone()))
+                    .child(self.hint(text("server_new_hint"), cx))
+                    .child(trust("server_trust")),
+                ServerState::Changed => part()
+                    .child(div().text_color(cx.theme().danger).child(text("server_changed")))
+                    .child(mono(check.print.clone()))
+                    .child(self.hint(text("server_changed_hint"), cx))
+                    .child(trust("server_trust_new")),
+                ServerState::Refused if server.password => part().child(text("server_refused_password")),
+                ServerState::Refused => part().child(text("server_refused")),
+                ServerState::Ready => part().child(text("server_ready")),
+            });
+        }
+        if server.password && !edit.connector.id.is_empty() || !server.key.is_empty() {
+            let copy = Clipboard::new("server-key").small().label(text("copy")).value(server.invitation());
+            let again = Button::new("server-check").small().disabled(edit.busy).label(text("server_check"));
+            let again = again.on_click(cx.listener(|this, _, _, cx| {
+                // The hub tries what is stored, so a change has to be saved first. That also checks.
+                if this.server_changed(cx) {
+                    return this.save_connector(cx);
+                }
+                this.error = None;
+                this.check_server();
+                cx.notify();
+            }));
+            // Who is in already needs no invitation.
+            let ready = edit.check.as_ref().is_some_and(|check| check.state == ServerState::Ready);
+            parts.push(if ready || server.password {
+                part().child(h_flex().child(again))
+            } else {
+                part()
+                    .child(text("server_key"))
+                    .child(mono(server.invitation()))
+                    .child(self.hint(text("server_key_hint"), cx))
+                    .child(h_flex().gap_2().child(copy).child(again))
+            });
+        }
+        parts
     }
 }

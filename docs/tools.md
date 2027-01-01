@@ -17,10 +17,47 @@ the VM, and may do no more than that AI.
 - **MCP server as a command** such as `npx -y some-server`. It runs in the VM, never on the
   server. It gets the key as an environment variable, written as `NAME=value`. Programs in the VM can read it, but the
   process list of the device does not show it.
+- **Server over SSH**, for example a NAS, see below.
 - **Maisbot itself.** The agent creates projects, VMs and chats, gives tasks to other agents and reads their answers. For
   other projects it also asks before it reads. If you offer this only in one project, it reaches nothing
   outside of it.
 - **Plugins**, see below.
+
+## Servers over SSH
+
+Agents can manage a computer of yours, such as a Synology. Under Tools choose *Add server over SSH* and enter the address as
+`admin@192.168.1.10`. Maisbot logs in with a password or with a key. Paste the private key, best one that only Maisbot uses,
+or have a new one made. If it has a passphrase, Maisbot asks for it once and stores the key without it.
+
+1. Maisbot shows the fingerprint of the server. With *Connect* it is kept, and from then on commands only go to this server.
+   If it ever shows another key, Maisbot sends nothing until you accept the new one.
+2. With a password, or a key that the server knows already, you are done. Otherwise Maisbot shows a command that adds the public
+   half of the key. Run it once on the server, logged in as the user from the address, and check the connection again.
+
+An agent then has one more tool that runs a command there, in projects with VMs and in chats without one. If Maisbot has a
+password for `sudo`, there is a second one for commands as root. This is the password of the login, as long as *Use the same
+password for sudo* is ticked, or one that you enter separately, also next to a key. Without one there is no tool for root.
+Maisbot gives the password to `sudo` itself; the agent never sees it. You allow the two separately, so a yes for the whole
+chat does not include root. You are asked in the chat and see the whole command; you can allow it once or for the chat. *Ask
+first: Never* switches the questions off. Unlike in a VM, nothing can be taken back, so think twice about this, above all if
+the agent also reads the web. The page of the server lists the last 100 commands with their result.
+
+- Only the Maisbot server connects, so it has to reach the computer. Passwords and the secret half of the keys are in its
+  database without encryption, and so in the backup. It is best to give Maisbot a user of its own on the server.
+- To make a stolen key useless elsewhere, write `from="192.168.1.5" ` with the address of the Maisbot server in front of the line
+  in `~/.ssh/authorized_keys`.
+- Stored passwords and keys are never shown again. If you change the address or the user, enter them again; only a key that Maisbot
+  has made stays.
+- Without a password for `sudo`, it only works for what the server allows without one, with the tool for normal commands.
+- An account that needs a second factor, such as a code, can only be used with a key.
+- A command may take up to 570 seconds. After its time it is told to stop. If you stop the AI instead, a command that has begun
+  may run to its end.
+
+**Synology:** switch on SSH under *Control Panel, Terminal & SNMP* and the home folders under *User & Group, Advanced*. Only
+administrators may log in with SSH. With a password, that is all. If a key is not accepted, others may probably write to the
+home folder; `chmod go-w ~` on the NAS changes that. Docker needs root there. To allow only this with a key, put a file into
+`/etc/sudoers.d` with a line such as `admin ALL=(root) NOPASSWD: /usr/local/bin/docker`; whoever may use Docker as root can
+do everything on the NAS, though.
 
 ## Plugins
 

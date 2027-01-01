@@ -65,6 +65,8 @@ The code in a project counts as untrusted, and so does everything that comes out
   Without such a limit, malicious code in a project could send the files of that project away.
 - **Agents** run beside the logins of Claude and Codex, but have no tool that reads files of the container.
   `maisbot-bridge check` proves this against a simulated model, and the container build fails if it does not hold.
+- **Servers over SSH** are only reached by the hub, with a password or a key. VMs and agents never get it, and commands
+  only go to a server whose key you have confirmed. What runs there is outside of any VM, so you are asked first.
 - **MCP servers and hooks** that a project brings along never run on the server.
 
 ## Crates

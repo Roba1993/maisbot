@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, bail};
 use maisbot_protocol::{
     Access, AccessKind, CLAUDE, CODEX, Connector, Document, Effort, Entry, FolderPlace, Internet, KeyInfo, LoginEvent, Network,
-    NewProject, PasskeyInfo, Picture, ProjectInfo, Record, Role, SessionInfo, Size, Usage, UsageRow, title_of,
+    NewProject, PasskeyInfo, Picture, ProjectInfo, Record, Role, ServerRun, SessionInfo, Size, Usage, UsageRow, title_of,
 };
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 use tokio::sync::watch;
@@ -398,7 +398,19 @@ ALTER TABLE projects DROP COLUMN large;
 ALTER TABLE sessions ADD COLUMN size TEXT;
 ALTER TABLE sessions ADD COLUMN network TEXT;"#;
 
-const UPDATES: [&str; 28] = [
+/// What agents ran on servers over SSH. The code is missing while a command runs.
+const SERVER_RUNS: &str = "
+CREATE TABLE server_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    connector TEXT NOT NULL REFERENCES connectors ON DELETE CASCADE,
+    session TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    command TEXT NOT NULL,
+    code INTEGER
+) STRICT;
+CREATE INDEX server_runs_connector ON server_runs (connector, id);";
+
+const UPDATES: [&str; 29] = [
     CONNECTORS,
     MCP_KEYS,
     PLUGIN_VALUES,
@@ -427,6 +439,7 @@ const UPDATES: [&str; 28] = [
     chats::TABLE,
     AUTOMATION_VMS,
     SIZES,
+    SERVER_RUNS,
 ];
 
 pub struct Db {
@@ -1366,6 +1379,39 @@ impl Db {
 
     pub fn delete_connector(&self, user: &str, id: &str) -> Result<bool> {
         self.write(|tx| Ok(tx.execute("DELETE FROM connectors WHERE id = ?1 AND user = ?2", [id, user])? == 1))
+    }
+
+    /// Notes a command before it runs. Of each server the newest `keep` stay.
+    pub fn add_server_run(&self, connector: &str, session: &str, command: &str, keep: i64) -> Result<i64> {
+        self.write(|tx| {
+            let sql = "INSERT INTO server_runs (connector, session, at, command) VALUES (?1, ?2, ?3, ?4)";
+            tx.execute(sql, params![connector, session, now(), command])?;
+            let id = tx.last_insert_rowid();
+            let sql = "DELETE FROM server_runs WHERE connector = ?1 AND id <=
+                (SELECT id FROM server_runs WHERE connector = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)";
+            tx.execute(sql, params![connector, keep])?;
+            Ok(id)
+        })
+    }
+
+    pub fn end_server_run(&self, id: i64, code: u32) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE server_runs SET code = ?2 WHERE id = ?1", params![id, code])?;
+            Ok(())
+        })
+    }
+
+    /// The newest first.
+    pub fn server_runs(&self, connector: &str, limit: i64) -> Result<Vec<ServerRun>> {
+        self.read(|connection| {
+            let sql = "SELECT r.at, s.title, r.command, r.code FROM server_runs r LEFT JOIN sessions s ON s.id = r.session
+                WHERE r.connector = ?1 ORDER BY r.id DESC LIMIT ?2";
+            let mut statement = connection.prepare(sql)?;
+            let run = |row: &rusqlite::Row| {
+                Ok(ServerRun { at: row.get(0)?, session: row.get(1)?, command: row.get(2)?, code: row.get(3)? })
+            };
+            Ok(statement.query_map(params![connector, limit], run)?.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     pub fn plugins(&self) -> Result<Vec<Stored>> {

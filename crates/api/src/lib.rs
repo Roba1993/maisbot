@@ -885,6 +885,120 @@ pub enum ConnectorTarget {
     Hub,
     /// Source of a plugin in ExS.
     Plugin(String),
+    /// A computer on which agents run commands over SSH.
+    Server(Server),
+}
+
+/// A computer that only the hub reaches, with a password or a key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Server {
+    /// As in `admin@nas.lan` or `admin@nas.lan:2222`.
+    pub address: String,
+    /// The key of the server that the user has confirmed, as OpenSSH writes it. Without it no command is sent.
+    pub known: Option<String>,
+    /// The hub logs in with a password, which is the secret of the connector, and not with a key.
+    #[serde(default)]
+    pub password: bool,
+    #[serde(default)]
+    pub sudo: Sudo,
+    /// The public half of the key that the hub uses there. Only the hub sets it; empty with a password.
+    pub key: String,
+    /// The user has brought the key along, and the hub has not made it. Only the hub sets it.
+    #[serde(default)]
+    pub pasted: bool,
+}
+
+/// Which password the hub gives to `sudo` on a server. Without one, agents get no tool for root.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sudo {
+    None,
+    /// The one of the login, if there is one.
+    #[default]
+    Login,
+    /// One of its own, which the hub keeps next to the login.
+    Own,
+}
+
+/// What a client sends only for a server, next to its password or private key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSecrets {
+    /// A new password of its own for `sudo`.
+    #[serde(default)]
+    pub sudo: Option<String>,
+    /// Opens the private key that comes along. The hub does not keep it.
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    /// The hub makes a new key.
+    #[serde(default)]
+    pub new_key: bool,
+}
+
+impl Server {
+    /// User, host and port.
+    pub fn parts(&self) -> Option<(&str, &str, u16)> {
+        let (user, place) = self.address.trim().rsplit_once('@')?;
+        let (host, port) = match place.strip_prefix('[') {
+            // An IPv6 address has colons of its own.
+            Some(rest) => {
+                let (host, port) = rest.split_once(']')?;
+                (host, if port.is_empty() { None } else { Some(port.strip_prefix(':')?) })
+            }
+            None => place.split_once(':').map_or((place, None), |(host, port)| (host, Some(port))),
+        };
+        let port = port.map_or(Some(22), |port| port.parse().ok().filter(|port| *port != 0))?;
+        let fine = |text: &str| !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || c.is_control() || c == '/');
+        (fine(user) && fine(host)).then_some((user, host, port))
+    }
+
+    /// Whether agents get a tool for root.
+    pub fn root(&self) -> bool {
+        let password = match self.sudo {
+            Sudo::None => false,
+            Sudo::Login => self.password,
+            Sudo::Own => true,
+        };
+        password && self.parts().is_some_and(|(user, ..)| user != "root")
+    }
+
+    /// What the user runs on the server so that it accepts the hub.
+    pub fn invitation(&self) -> String {
+        format!(
+            "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '{}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys",
+            self.key
+        )
+    }
+}
+
+/// What the hub found at a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerCheck {
+    pub state: ServerState,
+    /// The key that the server has shown, as OpenSSH writes it, and its fingerprint.
+    pub shown: String,
+    pub print: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerState {
+    /// The user has not confirmed the key of the server yet.
+    New,
+    /// It is another key than the confirmed one.
+    Changed,
+    /// The server does not accept the password or the key of the hub.
+    Refused,
+    Ready,
+}
+
+/// A command that an agent ran on a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerRun {
+    pub at: i64,
+    /// Title of the session; nothing if it is deleted.
+    pub session: Option<String>,
+    pub command: String,
+    /// Nothing while it runs, or if nobody knows how it ended.
+    pub code: Option<u32>,
 }
 
 /// When the user is asked before a tool of a connector runs.
@@ -1147,7 +1261,7 @@ pub struct Published {
 }
 
 /// Raise it with every change that an older interface would not understand.
-pub const API_VERSION: u32 = 35;
+pub const API_VERSION: u32 = 37;
 
 /// First message of a client. A browser leaves the key empty, because its cookie shows who it is.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1507,12 +1621,22 @@ pub enum Call {
     SaveConnector {
         connector: Connector,
         secret: Option<String>,
+        #[serde(default)]
+        server: ServerSecrets,
     },
     DeleteConnector {
         id: String,
     },
     /// Connects and lists the tools. Only for servers that the hub talks to itself.
     TestConnector {
+        id: String,
+    },
+    /// Looks whether the hub can work on a server.
+    CheckServer {
+        id: String,
+    },
+    /// The newest commands that ran on a server.
+    ServerLog {
         id: String,
     },
     /// Starts a login at an MCP server. The answer is the page that the user has to open.
@@ -1722,6 +1846,8 @@ pub enum Reply {
     Link(String),
     Models(Vec<String>),
     Tools(Vec<ToolInfo>),
+    Server(ServerCheck),
+    ServerLog(Vec<ServerRun>),
     /// The address that opens the preview. The path on the server can be added to it.
     Preview(String),
 }

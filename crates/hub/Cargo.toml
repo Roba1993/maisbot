@@ -25,6 +25,7 @@ rmcp.workspace = true
 jiff = { version = "1.1", features = ["tzdb-bundle-always"] }
 maisbot-api = { workspace = true, features = ["pictures"] }
 maisbot-protocol.workspace = true
+russh = { version = "0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "key-rsa"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde.workspace = true
 serde_bytes.workspace = true

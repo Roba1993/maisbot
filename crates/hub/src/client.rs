@@ -123,6 +123,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::PreparePush { .. }
                                 | Call::Push { .. }
                                 | Call::TestConnector { .. }
+                                | Call::CheckServer { .. }
                                 | Call::LogInConnector { .. }
                                 | Call::AwaitLogin { .. }
                                 | Call::AwaitProof
@@ -494,7 +495,7 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             Reply::Nothing
         }
         Call::Connectors => Reply::Connectors(hub.db.connectors(&who.user)?),
-        Call::SaveConnector { connector, secret } => Reply::Created(hub.save_connector(who, connector, secret)?),
+        Call::SaveConnector { connector, secret, server } => Reply::Created(hub.save_connector(who, connector, secret, &server)?),
         Call::DeleteConnector { id } => {
             if hub.db.delete_connector(&who.user, &id)? {
                 hub.state.lock().unwrap().permissions.forget_connector(&id);
@@ -508,6 +509,8 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             Reply::PluginLog(hub.plugins.lines(&id))
         }
         Call::TestConnector { id } => Reply::Tools(hub.test_connector(who, &id).await?),
+        Call::CheckServer { id } => Reply::Server(hub.check_server(who, &id).await?),
+        Call::ServerLog { id } => Reply::ServerLog(hub.server_log(who, &id)?),
         Call::LogInConnector { id } => Reply::Link(hub.start_login(who, &id).await?),
         Call::AwaitLogin { id } => {
             hub.wait_for_login(who, &id).await?;

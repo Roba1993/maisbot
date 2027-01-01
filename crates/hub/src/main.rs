@@ -29,6 +29,7 @@ mod plugins;
 mod preview;
 mod room;
 mod runner_link;
+mod servers;
 mod services;
 mod skills;
 mod talk;

@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
 use maisbot_protocol::{
-    AccessKind, AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, MEMORY, Permission, ToolInfo,
-    ToolResult, ToolSpec, WEB,
+    AccessKind, AskWhen, Connector, ConnectorTarget, Entry, ExecInput, ExecOutput, ExecSpec, MEMORY, Permission, ServerSecrets,
+    ToolInfo, ToolResult, ToolSpec, WEB,
 };
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
@@ -36,7 +36,7 @@ use crate::{
     documents, git, memory, oauth, own,
     plugins::{self, Plugin},
     runner_link::Link,
-    services, talk, tasks,
+    servers, services, talk, tasks,
 };
 
 /// A server that starts in a VM may have to download itself first.
@@ -80,6 +80,8 @@ enum Source {
     /// The hub itself, in the name of the connector's owner, but only in this project if there is one.
     Hub(Caller, Option<String>),
     Plugin(Stored, Arc<Plugin>),
+    /// A computer that the hub reaches over SSH.
+    Server(Stored),
     /// What Maisbot itself offers every agent with a VM.
     Machine,
     /// What the planner of a project works with.
@@ -174,6 +176,7 @@ fn check(connector: &Connector, secret: Option<&str>) -> Result<(), ApiError> {
         },
         ConnectorTarget::Command(line) if line.trim().is_empty() => return Err(bad_request("the command is empty")),
         ConnectorTarget::Hub => None,
+        ConnectorTarget::Server(server) => Some(servers::check(server)),
         ConnectorTarget::Plugin(source) => Some(plugins::check(source)),
         ConnectorTarget::Command(_) => secret.map(|s| variable(s).map(drop)),
     };
@@ -373,6 +376,10 @@ async fn connect(hub: &Arc<Hub>, stored: &Stored, vm: Option<(&Arc<Link>, &str)>
                 });
                 let tools = tools.collect();
                 return Ok((Arc::new(Source::Plugin(stored.clone(), plugin)), tools));
+            }
+            (ConnectorTarget::Server(server), _) => {
+                let tools = servers::tools(&stored.connector.name, server)?;
+                return Ok((Arc::new(Source::Server(stored.clone())), tools));
             }
             (ConnectorTarget::Command(_), None) => bail!("this server starts in the VM of a session; send a message there"),
         };
@@ -667,6 +674,11 @@ impl Hub {
                     Err(error) => return failure(&format!("{error:#}")),
                 }
             }
+            if matches!(&*offer.source, Source::Server(_))
+                && let Err(error) = servers::command(&arguments)
+            {
+                return failure(&format!("{error:#}"));
+            }
             if offer.asks || self.reads_elsewhere(offer, session, &arguments) {
                 match self.ask(session, turn, offer, &arguments).await {
                     Ok(true) => {}
@@ -688,6 +700,7 @@ impl Hub {
                 Source::Plugin(stored, plugin) => {
                     return plugins::call_tool(self, stored, plugin, session, &offer.name, Value::Object(arguments)).await;
                 }
+                Source::Server(stored) => return servers::call(self, stored, session, &offer.name, &arguments).await,
                 own @ (Source::Machine | Source::Planner | Source::Talk | Source::Memory | Source::Documents) => {
                     let arguments = Value::Object(arguments);
                     let result = match own {
@@ -753,6 +766,8 @@ impl Hub {
     async fn ask(&self, session: &str, turn: i64, offer: &Offer, arguments: &serde_json::Map<String, Value>) -> Result<bool> {
         let detail = match &*offer.source {
             Source::Planner => tasks::question(self, session, arguments)?,
+            // As it is, so that nothing hides between signs for line breaks and quotes.
+            Source::Server(_) => servers::command(arguments)?.0.to_owned(),
             _ => serde_json::to_string_pretty(arguments)?,
         };
         self.question(session, turn, offer, &detail, true).await
@@ -800,7 +815,13 @@ impl Hub {
     }
 
     /// Stores a connector. The secret only stays if the target is the same as before.
-    pub fn save_connector(&self, who: &Caller, mut new: Connector, secret: Option<String>) -> Result<String, ApiError> {
+    pub fn save_connector(
+        &self,
+        who: &Caller,
+        mut new: Connector,
+        mut secret: Option<String>,
+        more: &ServerSecrets,
+    ) -> Result<String, ApiError> {
         if let Some(project) = &new.project {
             self.may_project(who, project, maisbot_protocol::Role::Owner)?;
         }
@@ -809,6 +830,14 @@ impl Hub {
             id => Some(self.db.connector(&who.user, id)?.ok_or_else(|| bad_request("this connection no longer exists"))?),
         };
         let same = old.as_ref().is_some_and(|old| old.connector.target == new.target);
+        if let ConnectorTarget::Server(server) = &mut new.target {
+            let old = old.as_ref().and_then(|old| match &old.connector.target {
+                ConnectorTarget::Server(server) => Some((server, old.secret.as_deref()?)),
+                _ => None,
+            });
+            let prepared = servers::prepare(server, secret.as_deref(), more, old);
+            secret = Some(prepared.map_err(|error| bad_request(&format!("{error:#}")))?);
+        }
         // A new key replaces the login, and a login only belongs to one address.
         new.login = same
             && secret.as_ref().is_none_or(|text| text.trim().is_empty())

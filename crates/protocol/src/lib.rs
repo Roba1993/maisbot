@@ -4,6 +4,9 @@ pub use maisbot_api::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_bytes::ByteBuf;
 
+mod clipped;
+pub use clipped::Clipped;
+
 /// Only the server has such a socket, and it always runs on Linux. The runner also has to work on Windows.
 #[cfg(unix)]
 mod local;

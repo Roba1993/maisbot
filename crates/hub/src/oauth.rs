@@ -237,7 +237,7 @@ mod tests {
             // Only the hub decides this.
             login: true,
         };
-        let id = hub.save_connector(&who, connector.clone(), Some("key".into())).unwrap();
+        let id = hub.save_connector(&who, connector.clone(), Some("key".into()), &Default::default()).unwrap();
         connector.id = id.clone();
         let stored = || hub.db.connector(&who.user, &id).unwrap().unwrap();
         assert!(!stored().connector.login && stored().connector.secret);
@@ -253,13 +253,13 @@ mod tests {
 
         // It stays with other changes, but not with another address or a new key.
         connector.ask = AskWhen::Never;
-        hub.save_connector(&who, connector.clone(), None).unwrap();
+        hub.save_connector(&who, connector.clone(), None, &Default::default()).unwrap();
         assert!(stored().connector.login);
         connector.target = ConnectorTarget::Http("http://b.example/mcp".into());
-        hub.save_connector(&who, connector.clone(), None).unwrap();
+        hub.save_connector(&who, connector.clone(), None, &Default::default()).unwrap();
         assert!(!stored().connector.login && store("http://b.example/mcp").load().await.unwrap().is_none());
         store("http://b.example/mcp").save(credentials()).await.unwrap();
-        hub.save_connector(&who, connector, Some("key".into())).unwrap();
+        hub.save_connector(&who, connector, Some("key".into()), &Default::default()).unwrap();
         assert!(!stored().connector.login && stored().connector.secret);
     }
 }
