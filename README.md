@@ -8,6 +8,9 @@ You run one server. It keeps your projects and chats and runs the agents: Maisbo
 own hardware, and Claude Code and Codex if you have an account there. Your computers connect to it and provide a separate
 microVM for each piece of work. The agents only ever act inside these VMs.
 
+**Why Maisbot?** MAIS stands for **M**any **A**gents, **I**solated **S**essions. *Mais* is also the German word for corn, hence
+the cob in the logo: many kernels side by side, each in its own shell. Just like the VMs, which all run a kernel of their own.
+
 <p align="center"><img src="assets/screenshots/chat.png" alt="A chat in which a local model adds a shopping list to a cookbook and tests it" width="860"></p>
 
 > **Early development.** Things still change without notice. The security design is new and has not been reviewed by
@@ -44,8 +47,11 @@ The browser interface adapts to small screens, so you can start work, follow it 
 
 ## Quick start
 
-The server needs Docker with Compose. Everything is compiled inside the container, so the first build takes a while. In a
-copy of this repository:
+The server needs Docker with Compose. Everything is compiled inside the container, so the first build takes a while.
+
+```bash
+git clone https://github.com/Roba1993/maisbot.git && cd maisbot
+```
 
 ```bash
 docker compose up -d --build
@@ -107,4 +113,5 @@ cargo test -p maisbot-ui
 
 ## License
 
-[GPL-3.0](LICENSE). The origin and licenses of the voice are in [crates/voice/NOTICE.md](crates/voice/NOTICE.md).
+[MIT](LICENSE). Some parts come from others and keep their own licenses: the [voice](crates/voice/NOTICE.md), the
+[fonts](crates/ui/fonts/OFL.txt) and the [colors](crates/ui/themes/NOTICE.md).

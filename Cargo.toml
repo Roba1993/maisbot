@@ -7,7 +7,7 @@ default-members = ["crates/api", "crates/bridge", "crates/cli", "crates/hub", "c
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-only"
+license = "MIT"
 publish = false
 
 [workspace.dependencies]
