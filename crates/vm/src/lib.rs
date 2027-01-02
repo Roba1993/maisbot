@@ -5,7 +5,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, bail};
@@ -33,6 +33,7 @@ pub trait VmRuntime: Send + Sync {
     fn command(&self, name: &str, spec: &ExecSpec) -> Command;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     pub cpus: u32,
     /// As `msb` reads it, like the disk.
@@ -42,8 +43,8 @@ pub struct Limits {
 }
 
 pub struct Microsandbox {
-    /// What a VM gets if nobody has chosen.
-    pub usual: Limits,
+    /// What a VM gets if nobody has chosen. It can change at any time.
+    pub usual: Arc<Mutex<Limits>>,
     /// What the device has. The memory is in GB.
     pub most: (u32, u32),
     /// Runners on the same computer need different ones, or they stop the VMs of each other.
@@ -291,11 +292,11 @@ impl Limits {
 impl Microsandbox {
     fn limits(&self, size: Size) -> Limits {
         let gb = |value: u32| format!("{value}G");
-        let (cpus, memory) = self.most;
+        let ((cpus, memory), usual) = (self.most, self.usual.lock().unwrap());
         Limits {
-            cpus: size.cpus.map_or(self.usual.cpus, |wanted| wanted.clamp(1, cpus.max(1))),
-            memory: size.memory.map_or(self.usual.memory.clone(), |wanted| gb(wanted.clamp(1, memory.max(1)))),
-            disk: size.disk.map_or(self.usual.disk.clone(), |wanted| gb(wanted.clamp(Size::MIN_DISK, Size::MAX_DISK))),
+            cpus: size.cpus.map_or(usual.cpus, |wanted| wanted.clamp(1, cpus.max(1))),
+            memory: size.memory.map_or(usual.memory.clone(), |wanted| gb(wanted.clamp(1, memory.max(1)))),
+            disk: size.disk.map_or(usual.disk.clone(), |wanted| gb(wanted.clamp(Size::MIN_DISK, Size::MAX_DISK))),
         }
     }
 
@@ -479,7 +480,7 @@ mod tests {
     fn sizes_stay_within_the_device() {
         let usual = Limits { cpus: 2, memory: "3G".into(), disk: "20G".into() };
         let vms = Microsandbox {
-            usual,
+            usual: Arc::new(Mutex::new(usual)),
             most: (8, 16),
             prefix: PREFIX.into(),
             current: Default::default(),

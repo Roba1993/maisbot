@@ -976,8 +976,9 @@ impl Db {
                 Ok(PasskeyInfo { id: row.get(0)?, name: row.get(1)?, created: row.get(2)?, used: row.get(3)? })
             };
             let passkeys = statement.query_map([user], row)?.collect::<Result<_, _>>()?;
-            let mut statement = connection
-                .prepare("SELECT id, kind, name, address, created, seen FROM keys WHERE user = ?1 ORDER BY kind, seen DESC")?;
+            let mut statement = connection.prepare(
+                "SELECT id, kind, name, address, created, seen, device FROM keys WHERE user = ?1 ORDER BY kind, seen DESC",
+            )?;
             let mut rows = statement.query([user])?;
             let mut keys = Vec::new();
             while let Some(row) = rows.next()? {
@@ -990,6 +991,7 @@ impl Db {
                     address: row.get(3)?,
                     created: row.get(4)?,
                     seen: row.get(5)?,
+                    device: row.get(6)?,
                 });
             }
             let mut statement = connection.prepare(
@@ -1556,11 +1558,14 @@ impl Db {
         })
     }
 
-    /// The size of the session's VM.
+    /// The size of the session's VM. What it does not have of its own comes from the project.
     pub fn size(&self, session: &str) -> Result<Size> {
         self.read(|connection| {
-            let sql = "SELECT coalesce(s.size, p.size) FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
-            Ok(serde_json::from_str(&connection.query_row(sql, [session], |row| row.get::<_, String>(0))?)?)
+            let sql = "SELECT s.size, p.size FROM projects p JOIN sessions s ON s.project = p.id WHERE s.id = ?1";
+            let row = |row: &Row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?));
+            let (own, project) = connection.query_row(sql, [session], row)?;
+            let own: Size = own.map(|own| serde_json::from_str(&own)).transpose()?.unwrap_or_default();
+            Ok(own.or(serde_json::from_str(&project)?))
         })
     }
 
@@ -1814,6 +1819,29 @@ impl Db {
         })
     }
 
+    pub fn has_device_key(&self, device: &str) -> Result<bool> {
+        self.read(|connection| {
+            Ok(connection.query_row("SELECT EXISTS (SELECT 1 FROM keys WHERE device = ?1)", [device], |row| row.get(0))?)
+        })
+    }
+
+    /// Names of the projects that come from folders of the device.
+    pub fn folder_projects(&self, device: &str) -> Result<Vec<String>> {
+        self.read(|connection| {
+            let sql = "SELECT p.name FROM folders f JOIN projects p ON p.id = f.project WHERE f.device = ?1 ORDER BY p.name";
+            Ok(connection.prepare(sql)?.query_map([device], |row| row.get(0))?.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// Returns its name. Sessions that had their VM there get another device when they need one.
+    pub fn forget_device(&self, device: &str) -> Result<String> {
+        self.write(|tx| {
+            tx.execute("UPDATE sessions SET device = NULL WHERE device = ?1", [device])?;
+            tx.execute("DELETE FROM removals WHERE device = ?1", [device])?;
+            Ok(tx.query_row("DELETE FROM devices WHERE id = ?1 RETURNING name", [device], |row| row.get(0))?)
+        })
+    }
+
     /// Id and name of the device that holds the session's VM.
     pub fn device_of(&self, session: &str) -> Result<Option<(String, String)>> {
         self.read(|connection| {
@@ -1916,6 +1944,10 @@ mod tests {
         assert_eq!((info.network, info.size), (Some(network), Some(size)));
         db.copy_vm(&session, &other).unwrap();
         assert_eq!((db.network(&other).unwrap(), db.size(&other).unwrap()), (db.network(&session).unwrap(), size));
+        let project_size = Size { cpus: Some(2), disk: Some(30), ..Default::default() };
+        db.change_project(&project, "a", &Network::default(), true, project_size).unwrap();
+        assert_eq!(db.size(&session).unwrap(), Size { cpus: Some(2), disk: Some(50), memory: None }, "each value by itself");
+        db.change_project(&project, "a", &Network::default(), true, Size::default()).unwrap();
         db.change_vm(&session, None, None).unwrap();
         assert_eq!((db.network(&session).unwrap(), db.size(&session).unwrap()), Default::default());
     }

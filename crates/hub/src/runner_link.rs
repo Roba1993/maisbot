@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use maisbot_protocol::{
-    CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FolderCall, FromRunner, Network, Size, ToRunner, VmError,
+    CHUNK, ExecInput, ExecOutput, ExecResult, ExecSpec, FolderCall, FromRunner, Network, Size, ToRunner, Usual, VmError,
 };
 use serde_bytes::ByteBuf;
 use tokio::{
@@ -28,6 +28,7 @@ pub struct Link {
     pub max_vms: u32,
     /// Its processors, and its memory in GB.
     pub has: (u32, u32),
+    pub usual: Mutex<Usual>,
     pub loads: Mutex<Loads>,
     to: mpsc::Sender<ToRunner>,
     next: AtomicU32,
@@ -50,6 +51,7 @@ impl Link {
             name,
             max_vms,
             has,
+            usual: Default::default(),
             loads: Default::default(),
             to,
             next: AtomicU32::new(1),
@@ -68,6 +70,10 @@ impl Link {
 
     pub async fn remove_vm(&self, session: &str) -> Result<()> {
         self.to.send(ToRunner::RemoveVm { session: session.into() }).await.context("the runner is gone")
+    }
+
+    pub async fn send(&self, message: ToRunner) -> Result<()> {
+        self.to.send(message).await.context("the runner is gone")
     }
 
     pub async fn stop_vm(&self, session: &str) -> Result<()> {
@@ -129,7 +135,11 @@ impl Link {
         }
         let mut waiting = self.waiting.lock().unwrap();
         match message {
-            FromRunner::Hello { .. } | FromRunner::VmRemoved { .. } | FromRunner::Load { .. } => {}
+            FromRunner::Hello { .. }
+            | FromRunner::Usual(_)
+            | FromRunner::VmRemoved { .. }
+            | FromRunner::Ask { .. }
+            | FromRunner::Load { .. } => {}
             FromRunner::VmReady { request, result } => {
                 if let Some(tx) = waiting.vms.remove(&request) {
                     tx.send(result).ok();

@@ -100,6 +100,8 @@ pub struct Tabs {
     /// Where the browser tabs are, by their numbers.
     pub addresses: BTreeMap<u8, String>,
     pub consoles: Subs,
+    /// Whether the settings of the VM have a tab, behind all others.
+    pub settings: bool,
 }
 
 /// What there is to see in the VM of the open session.
@@ -401,35 +403,54 @@ impl Maisbot {
             self.render_tab(format!("tab-{view:?}"), name, active, close, click, cx)
         });
         let mut tabs: Vec<_> = tabs.collect();
-        if let Some(panel) = settings {
-            let key = match panel.kind {
-                Kind::Session(_) if panel.machine => "vm_settings",
-                _ => "chat_settings",
+        let close =
+            |id: &'static str| Button::new(id).xsmall().ghost().icon(IconName::X).tooltip(self.language.get("close_view"));
+        let of_vm = settings.is_some_and(|panel| panel.machine && matches!(panel.kind, Kind::Session(_)));
+        if of_vm || (self.shows_files() && self.own_tabs().is_some_and(|tabs| tabs.settings)) {
+            let close = close("close-vm-settings");
+            let close = close.on_click(cx.listener(|this, _, window, cx| {
+                this.change_tabs(|tabs, _| tabs.settings = false, window, cx);
+            }));
+            let click = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                if !of_vm {
+                    this.open_vm_settings(window, cx);
+                }
             };
-            let close = Button::new("close-settings").xsmall().ghost().icon(IconName::X).tooltip(self.language.get("close_view"));
+            tabs.push(self.render_tab("tab-vm-settings", self.language.get("vm_settings"), of_vm, Some(close), click, cx));
+        }
+        if settings.is_some() && !of_vm {
+            let close = close("close-settings");
             let close = close.on_click(cx.listener(|this, _, window, cx| this.change_tabs(|_, _| (), window, cx)));
-            tabs.push(self.render_tab("tab-settings", self.language.get(key), true, Some(close), |_, _, _| (), cx));
+            tabs.push(self.render_tab("tab-settings", self.language.get("chat_settings"), true, Some(close), |_, _, _| (), cx));
         }
         tabs.extend(self.render_more(cx).map(|more| div().flex_none().px_1p5().child(more)));
         tabs
     }
 
+    fn open_vm_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = self.chat.as_ref().map(|chat| chat.session.clone()) {
+            self.open_panel(Kind::Session(session), window, cx);
+        }
+    }
+
     /// The plus behind the tabs.
     fn render_more(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if self.is_planner() || !self.shows_files() || !self.may_edit() {
+        if self.chat.is_none() || self.is_planner() || !self.shows_files() {
             return None;
         }
         let vm = self.in_vm();
         let none = Tabs::default();
         let tabs = self.chat.as_ref().and_then(|chat| self.tabs.get(&chat.session)).unwrap_or(&none);
-        let more: Vec<_> = tabs.more(&vm).into_iter().map(|view| (view, view.name(false, self.language))).collect();
-        if more.is_empty() {
+        let more = tabs.more(&vm).into_iter().filter(|_| self.may_edit());
+        let more: Vec<_> = more.map(|view| (view, view.name(false, self.language))).collect();
+        let settings = (!tabs.settings).then(|| self.language.get("vm_settings"));
+        if more.is_empty() && settings.is_none() {
             return None;
         }
         let maisbot = cx.entity().downgrade();
         let button = Button::new("add-view").xsmall().ghost().icon(IconName::Plus).tooltip(self.language.get("add_view"));
         let menu = button.dropdown_menu(move |menu, _, _| {
-            more.iter().fold(menu, |menu, (view, name)| {
+            let menu = more.iter().fold(menu, |menu, (view, name)| {
                 let (maisbot, view) = (maisbot.clone(), *view);
                 menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, window, cx| {
                     _ = maisbot.update(cx, |this, cx| {
@@ -438,6 +459,13 @@ impl Maisbot {
                             this.focus_address(window, cx);
                         }
                     });
+                }))
+            });
+            settings.iter().fold(menu, |menu, name| {
+                let maisbot = maisbot.clone();
+                let menu = if more.is_empty() { menu } else { menu.separator() };
+                menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, window, cx| {
+                    _ = maisbot.update(cx, |this, cx| this.open_vm_settings(window, cx));
                 }))
             })
         });

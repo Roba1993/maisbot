@@ -14,7 +14,7 @@ mod local;
 pub use local::{Local, LocalReceiver, LocalSender};
 
 /// Raised on every incompatible change; the hub refuses other versions.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 20;
 /// Where the project lives inside every VM.
 pub const REPO_DIR: &str = "/work/repo";
 /// Largest data chunk in one message.
@@ -110,9 +110,57 @@ pub enum ExecOutput {
     Failed(String),
 }
 
+/// A VM of the device, for the menu that the runner shows there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceVm {
+    pub session: String,
+    pub title: String,
+    pub project: String,
+    pub runs: bool,
+    /// An AI works in it.
+    pub working: bool,
+    /// What was chosen for this VM.
+    pub size: Size,
+    /// What it gets for the rest.
+    pub usual: Size,
+}
+
+/// The size of the VMs where nobody has chosen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usual {
+    pub size: Size,
+    /// Variables of the runner decide about it.
+    pub fixed: bool,
+}
+
+/// What the user wants from a VM on the device itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VmAction {
+    Start,
+    /// Also ends the work of the AI.
+    Stop,
+    Restart,
+    /// Chats and files stay in the hub.
+    Delete,
+    /// Counts from the next start, which can follow at once if it runs.
+    Resize {
+        size: Size,
+        restart: bool,
+    },
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToRunner {
     Welcome,
+    /// All VMs of the device, sent after every change.
+    Vms(Vec<DeviceVm>),
+    /// Answered by `Usual`.
+    SetUsual(Size),
+    /// The answer to `FromRunner::Ask`.
+    Asked {
+        session: String,
+        result: Result<(), String>,
+    },
     Refused(String),
     /// Create, start or wake the session's VM. Answered by `VmReady`.
     EnsureVm {
@@ -159,7 +207,10 @@ pub enum FromRunner {
         cpus: u32,
         /// In GB.
         memory: u32,
+        usual: Usual,
     },
+    /// After a change, on the device or from the hub.
+    Usual(Usual),
     /// Whether the VM is new, or why it could not start.
     VmReady {
         request: u32,
@@ -167,6 +218,11 @@ pub enum FromRunner {
     },
     VmRemoved {
         session: String,
+    },
+    /// The user wants this on the device. Only for VMs of this device. Answered by `Asked`.
+    Ask {
+        session: String,
+        action: VmAction,
     },
     /// What the device and its running VMs use, sent every few seconds.
     Load {

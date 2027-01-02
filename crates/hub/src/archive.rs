@@ -178,6 +178,11 @@ impl Hub {
         }
     }
 
+    pub async fn restart_session(self: &Arc<Self>, who: &Caller, session: &str) -> Result<(), ApiError> {
+        self.stop_session(who, session).await?;
+        self.start_session(who, session).await
+    }
+
     async fn stop_machine(&self, session: &str) -> Result<()> {
         let Some((device, _)) = self.db.device_of(session)? else { return Ok(()) };
         let Some(link) = self.runners.borrow().get(&device).cloned() else { return Ok(()) };

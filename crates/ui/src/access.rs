@@ -474,10 +474,10 @@ impl Maisbot {
         let Some(access) = &self.access.data else {
             return div().p_4().child(self.hint(text("loading"), cx)).into_any_element();
         };
-        let is_program = |kind| matches!(kind, AccessKind::Mcp);
-        let programs = access.keys.iter().filter(|key| is_program(key.kind)).count();
+        let count = |kinds: &[AccessKind]| access.keys.iter().filter(|key| kinds.contains(&key.kind)).count();
+        let programs = count(&[AccessKind::Mcp]);
         let codes = format!("{} · {}: {}", access.passkeys.len(), text("recovery_codes"), access.recovery);
-        let devices = format!("{}: {}", text("logged_in"), access.keys.len() - programs);
+        let devices = format!("{}: {}", text("logged_in"), count(&[AccessKind::Browser, AccessKind::App]));
         let keys = format!("{}: {programs}", text("key"));
         let last = access.events.first().map_or_else(SharedString::default, |event| ago(event.at, self.language));
         let areas = [
@@ -544,8 +544,8 @@ impl Maisbot {
         h_flex().gap_2().child(div().w(scaled(180.)).child(field)).child(button).into_any_element()
     }
 
-    /// Browsers, apps and runners, and the way to let another one in.
-    fn render_devices(&self, access: &Access, cx: &mut Context<Self>) -> Div {
+    /// The field for a code, and the question whether the one that shows it may come in.
+    pub fn render_pair(&self, cx: &mut Context<Self>) -> Div {
         let text = |key| self.language.get(key);
         let busy = self.access.busy;
         let proof = self.access.confirmed || self.access.found.as_ref().is_some_and(|(_, info)| info.proof);
@@ -581,10 +581,14 @@ impl Maisbot {
                 self.setting(text("code"), Some(text("connect_device_hint")), Some(field), cx)
             }
         };
-        let pair = self.group(Some(text(if proof { "confirm_change" } else { "connect_device" })), vec![pair], cx);
-        let keys = access.keys.iter().enumerate().filter(|(_, key)| key.kind != AccessKind::Mcp);
+        self.group(Some(text(if proof { "confirm_change" } else { "connect_device" })), vec![pair], cx)
+    }
+
+    /// Browsers and apps, and the way to let another one in. Runners have a page of their own.
+    fn render_devices(&self, access: &Access, cx: &mut Context<Self>) -> Div {
+        let keys = access.keys.iter().enumerate().filter(|(_, key)| matches!(key.kind, AccessKind::Browser | AccessKind::App));
         let keys = keys.map(|(ix, key)| self.render_key(ix, key, cx)).collect();
-        v_flex().w_full().gap_5().child(pair).child(self.group(Some(text("logged_in")), keys, cx))
+        v_flex().w_full().gap_5().child(self.render_pair(cx)).child(self.group(Some(self.language.get("logged_in")), keys, cx))
     }
 
     fn render_passkeys(&self, access: &Access, cx: &mut Context<Self>) -> Div {
@@ -659,7 +663,7 @@ impl Maisbot {
 }
 
 /// The parts that are known, in one line.
-fn about<const N: usize>(parts: [&str; N]) -> SharedString {
+pub fn about<const N: usize>(parts: [&str; N]) -> SharedString {
     parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ").into()
 }
 

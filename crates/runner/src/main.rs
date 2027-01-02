@@ -1,7 +1,12 @@
 //! Runs on a device, connects to the hub and executes commands in session VMs.
 mod autostart;
 mod folder;
+#[cfg(target_os = "macos")]
+mod icon;
 mod load;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS has the symbol in the menu bar"))]
+mod menu;
+mod stored;
 
 use std::{
     collections::HashMap,
@@ -19,11 +24,13 @@ use futures_util::{SinkExt, StreamExt};
 use load::{Meter, Rates};
 use maisbot_pair::{Login, pair, socket_url};
 use maisbot_protocol::{
-    AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, Network, PairRequest, Size, ToRunner, VERSION, VmError,
-    decode, encode,
+    AccessKind, CHUNK, ExecInput, ExecOutput, ExecSpec, FromRunner, Network, PairRequest, Size, ToRunner, Usual, VERSION,
+    VmError, decode, encode,
 };
 use maisbot_vm::{Limits, Microsandbox, PREFIX, VmRuntime};
+use menu::Menu;
 use serde_bytes::ByteBuf;
+use stored::Stored;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, oneshot},
@@ -54,6 +61,9 @@ struct Runner {
     max_vms: usize,
     /// Its processors, and its memory in GB.
     has: (u32, u32),
+    /// The size of VMs for which nobody has chosen one.
+    usual: Arc<Mutex<Limits>>,
+    data: PathBuf,
     /// Last use and open commands per session, to find a VM that can make room.
     usage: Mutex<HashMap<String, (Instant, usize)>>,
     /// Serializes VM changes, so the limit holds.
@@ -80,6 +90,50 @@ impl Drop for InUse {
 }
 
 impl Runner {
+    fn new(data: &Path, stored: &Stored) -> Result<Arc<Self>> {
+        let prefix = stored::text("VM_PREFIX", PREFIX);
+        let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        if !prefix.starts_with(|c: char| c.is_ascii_lowercase()) || !prefix.ends_with('-') || !prefix.bytes().all(plain) {
+            bail!("MAISBOT_VM_PREFIX has only small letters, digits and -, begins with a letter and ends with -");
+        }
+        let has = load::device();
+        let usual = Arc::new(Mutex::new(stored.limits(has)?));
+        Ok(Arc::new(Self {
+            vms: Box::new(Microsandbox {
+                usual: usual.clone(),
+                most: has,
+                prefix,
+                current: Default::default(),
+                measured: Default::default(),
+            }),
+            folders: Folders::new(data.into()),
+            max_vms: stored.max_vms()? as usize,
+            has,
+            usual,
+            data: data.into(),
+            usage: Default::default(),
+            changes: Default::default(),
+        }))
+    }
+
+    fn usual(&self) -> Result<Usual> {
+        Stored::load(&self.data)?.usual(self.has)
+    }
+
+    /// Counts from the next start of each VM, without a restart of the runner.
+    fn set_usual(&self, size: Size) -> Result<()> {
+        if !size.is_valid() || self.usual()?.fixed {
+            bail!("the default size of the VMs cannot be changed");
+        }
+        let mut stored = Stored::load(&self.data)?;
+        stored.cpus = size.cpus.map(|cpus| cpus.min(self.has.0));
+        stored.memory = size.memory.map(|memory| memory.min(self.has.1));
+        stored.disk = size.disk;
+        stored.save(&self.data)?;
+        *self.usual.lock().unwrap() = stored.limits(self.has)?;
+        Ok(())
+    }
+
     /// Returns whether the VM is new.
     async fn ensure(&self, session: &str, network: &Network, size: Size) -> Result<bool, VmError> {
         let other = |error: anyhow::Error| VmError::Other(format!("{error:#}"));
@@ -310,7 +364,7 @@ impl std::fmt::Display for Blocked {
 
 impl std::error::Error for Blocked {}
 
-async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device) -> Result<()> {
+async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device, menu: &Menu) -> Result<()> {
     let mut request = socket_url(&login.hub, "/runner").into_client_request().context("invalid address of the hub")?;
     request.headers_mut().insert("authorization", format!("Bearer {}", login.key).parse()?);
     let (socket, _) = match timeout(Duration::from_secs(20), connect_async(request)).await? {
@@ -326,6 +380,7 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device) -> Result<(
             max_vms: runner.max_vms as u32,
             cpus: runner.has.0,
             memory: runner.has.1,
+            usual: runner.usual()?,
         })
         .into(),
     ))
@@ -356,9 +411,19 @@ async fn serve(runner: &Arc<Runner>, login: &Login, device: &Device) -> Result<(
                 match decode::<ToRunner>(&data)? {
                     ToRunner::Welcome => {
                         tracing::info!("connected to the hub as {}", device.name);
+                        menu.connected(to.clone());
                         tokio::spawn(report_load(runner.clone(), device.folder.clone(), to.clone()));
                     }
                     ToRunner::Refused(reason) => bail!("hub refused this device: {reason}"),
+                    ToRunner::SetUsual(size) => {
+                        if let Err(error) = runner.set_usual(size) {
+                            tracing::warn!("{error:#}");
+                        }
+                        to.try_send(FromRunner::Usual(runner.usual()?)).ok();
+                        menu.changed();
+                    }
+                    ToRunner::Vms(vms) => menu.show(vms),
+                    ToRunner::Asked { session, result } => menu.answered(&session, result),
                     ToRunner::RemoveVm { session } => {
                         let (runner, to) = (runner.clone(), to.clone());
                         tokio::spawn(async move {
@@ -436,7 +501,7 @@ struct Device {
 
 impl Device {
     /// The id is created once, so the hub finds the device and its VMs again after any restart or rename.
-    fn load(folder: &Path) -> Result<Self> {
+    fn load(folder: &Path, stored: &Stored) -> Result<Self> {
         let file = folder.join("device-id");
         let id = match fs::read_to_string(&file) {
             Ok(id) => id.trim().to_owned(),
@@ -448,13 +513,8 @@ impl Device {
             }
             Err(error) => return Err(error).context(format!("cannot read {}", file.display())),
         };
-        let name = setting("DEVICE", &gethostname::gethostname().to_string_lossy());
-        Ok(Self { id, name, folder: folder.into() })
+        Ok(Self { id, name: stored.name(), folder: folder.into() })
     }
-}
-
-fn setting(name: &str, default: &str) -> String {
-    maisbot_pair::setting(name).and_then(|value| value.into_string().ok()).unwrap_or_else(|| default.into())
 }
 
 async fn stop_signal() {
@@ -467,22 +527,35 @@ async fn stop_signal() {
     tokio::signal::ctrl_c().await.ok();
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Only one runner may use the data, or the hub would see the same device twice.
+fn lock(data: &Path) -> Result<fs::File> {
+    let file = fs::File::create(data.join("lock"))?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            // With a restart the old runner may take a moment to end.
+            Err(fs::TryLockError::WouldBlock) if started.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(fs::TryLockError::WouldBlock) => bail!("the runner is already running"),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
         .init();
     let data = data_folder()?;
-    let folders = Folders::new(data.clone());
+    let stored = Stored::load(&data)?;
     let args: Vec<String> = env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => {}
         ["connect", hub] => {
-            let device = Device::load(&data)?;
-            let request = PairRequest { kind: AccessKind::Runner, name: device.name, device: Some(device.id) };
-            // Asking the hub blocks, but nothing else runs yet.
-            tokio::task::block_in_place(|| pair(hub, &request, maisbot_pair::show))?.save(&data.join("hub.json"))?;
+            connect(&data, &stored, hub, maisbot_pair::show)?;
             println!("Connected. Start the runner with: maisbot-runner");
             return Ok(());
         }
@@ -493,59 +566,52 @@ async fn main() -> Result<()> {
         ["autostart", "show"] => return autostart::show(&data),
         ["autostart", "off"] => return autostart::off(),
         ["allow", folder] => {
-            println!("Maisbot may now read and change {}", folders.allow(folder.as_ref())?.display());
+            println!("Maisbot may now read and change {}", Folders::new(data).allow(folder.as_ref())?.display());
             return Ok(());
         }
         _ => bail!("{HELP}"),
     }
+    let device = Device::load(&data, &stored)?;
+    let _lock = lock(&data)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    #[cfg(target_os = "macos")]
+    if stored::text("ICON", "on") != "off" && maisbot_tray::is_possible() {
+        return icon::run(&runtime, device, stored);
+    }
     let login = Login::load(&data.join("hub.json")).context("not connected yet; run: maisbot-runner connect <address>")?;
-    let device = Device::load(&data)?;
-    let (cpus, memory) = load::device();
-    // Several VMs run beside each other and beside the user's own programs. What they do not use costs nothing on the disk.
-    let usual = Limits {
-        cpus: setting("VM_CPUS", &(cpus / 2).clamp(1, 4).to_string()).parse()?,
-        memory: setting("VM_MEMORY", &format!("{}G", (memory / 8).clamp(1, 8))),
-        disk: setting("VM_DISK", "20G"),
-    };
-    let prefix = setting("VM_PREFIX", PREFIX);
-    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-    if !prefix.starts_with(|c: char| c.is_ascii_lowercase()) || !prefix.ends_with('-') || !prefix.bytes().all(plain) {
-        bail!("MAISBOT_VM_PREFIX has only small letters, digits and -, begins with a letter and ends with -");
-    }
-    let runner = Arc::new(Runner {
-        vms: Box::new(Microsandbox {
-            usual,
-            most: (cpus, memory),
-            prefix,
-            current: Default::default(),
-            measured: Default::default(),
-        }),
-        folders,
-        max_vms: setting("MAX_VMS", "4").parse()?,
-        has: (cpus, memory),
-        usage: Default::default(),
-        changes: Default::default(),
-    });
-    runner.vms.prepare().await?;
-
-    let work = async {
-        let mut wait = 1;
-        loop {
-            let started = Instant::now();
-            let error = serve(&runner, &login, &device).await.expect_err("serve only ends with an error");
-            if error.is::<Blocked>() {
-                return tracing::error!("{error}");
-            }
-            // A connection that held for a while resets the waiting time.
-            wait = if started.elapsed() > Duration::from_secs(60) { 1 } else { (wait * 2).min(30) };
-            tracing::warn!("{error:#}; next attempt in {wait} s");
-            sleep(Duration::from_secs(wait)).await;
+    runtime.block_on(async {
+        let runner = Runner::new(&data, &stored)?;
+        runner.vms.prepare().await?;
+        let menu = Menu::default();
+        tokio::select! {
+            () = work(&runner, &login, &device, &menu) => {}
+            () = stop_signal() => {}
         }
-    };
-    tokio::select! {
-        () = work => {}
-        () = stop_signal() => {}
+        runner.stop_all().await;
+        Ok(())
+    })
+}
+
+/// Gets a key from the hub and keeps it. Blocks until the user has allowed it.
+fn connect(data: &Path, stored: &Stored, hub: &str, show: impl Fn(&str, &str)) -> Result<()> {
+    let device = Device::load(data, stored)?;
+    let request = PairRequest { kind: AccessKind::Runner, name: device.name, device: Some(device.id) };
+    pair(hub, &request, show)?.save(&data.join("hub.json"))
+}
+
+/// Serves the hub until it does not know this device any more.
+async fn work(runner: &Arc<Runner>, login: &Login, device: &Device, menu: &Menu) {
+    let mut wait = 1;
+    loop {
+        let started = Instant::now();
+        let error = serve(runner, login, device, menu).await.expect_err("serve only ends with an error");
+        menu.lost(&error);
+        if error.is::<Blocked>() {
+            return tracing::error!("{error}");
+        }
+        // A connection that held for a while resets the waiting time.
+        wait = if started.elapsed() > Duration::from_secs(60) { 1 } else { (wait * 2).min(30) };
+        tracing::warn!("{error:#}; next attempt in {wait} s");
+        sleep(Duration::from_secs(wait)).await;
     }
-    runner.stop_all().await;
-    Ok(())
 }

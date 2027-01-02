@@ -17,13 +17,13 @@ With Rust you can also compile it yourself, with `cargo install --path crates/ru
 together, so always update both.
 
 Connect the runner once. It shows a link; open it in a browser that is logged in to Maisbot and confirm
-with your passkey. Or enter the code that it also shows under *Settings, Access*:
+with your passkey. Or enter the code that it also shows under *Settings, Runners*:
 
 ```bash
 maisbot-runner connect https://maisbot.example.com
 ```
 
-Every device gets its own key, which you can block in the browser at any time. Start the runner now and with
+No device gets access before you have confirmed it, and every device gets its own key. Start the runner now and with
 every login, or only now with `maisbot-runner`:
 
 ```bash
@@ -32,11 +32,46 @@ maisbot-runner autostart
 
 Autostart keeps the variables that are set at that moment. `maisbot-runner autostart off` ends it.
 
+## Menu bar
+
+On macOS the runner shows a symbol in the menu bar while it runs. It is pale without a connection to the server. Its menu
+
+- lists the VMs of this device, the running ones first, to start, stop, restart or delete them or to change their size. *Save and
+  restart VM* uses the new size at once. A deleted VM goes to the archive of Maisbot like in the app; files that `.gitignore` excludes are lost,
+- opens the Maisbot app, or Maisbot in the browser if the app is not installed, and the log,
+- switches the start at login on and off,
+- restarts the runner, and VMs go on running, or quits it, and they stop. If the runner was started at login, a restart can
+  take up to 30 seconds.
+
+*Settings* has the address of the server, the name of the device, how many VMs run at the same time, and the default size of
+the VMs. *Connect* does the same as `maisbot-runner connect`, so a new runner can also be connected from here. What you choose
+is in `settings.json` in the folder of the runner, `~/.maisbot/runner`. The variables below win over it. Without a menu bar, for
+example over SSH, the runner works without the symbol.
+
+## Runners in Maisbot
+
+*Settings, Runners* lists all devices with their VMs. There you start, stop, restart and archive the VMs, change the default
+size of a device and connect new devices.
+
+- *Disconnect* takes the access away from a device. It stops its VMs, but keeps them: connect it again, and they go on.
+- *Remove* makes Maisbot forget a disconnected device. Its VMs begin anew on another device, with the files that the server
+  has last received. Whatever was only in the old VMs is missing there; they stay on the disk of the old device. A device
+  with projects from its folders can only be removed after these projects.
+
+## Size of the VMs
+
+Every device has a default size for its VMs: processors, memory and disk. You change it in the menu bar, or in Maisbot under
+*Settings, Runners*. A project and a single VM can have other values; what they leave open comes from the default. Changes count from the
+next start of a VM. The disk of a VM can only grow.
+
+## Variables
+
 | Variable | Meaning | Default |
 |---|---|---|
 | `MAISBOT_DEVICE` | Name of the device | host name |
 | `MAISBOT_MAX_VMS` | VMs that may run at the same time; one in which nothing runs stops to make room | 4 |
-| `MAISBOT_VM_CPUS`, `MAISBOT_VM_MEMORY`, `MAISBOT_VM_DISK` | Size of the VMs that are set to automatic | half of the processors up to 4, an eighth of the memory up to 8G, 20G |
+| `MAISBOT_VM_CPUS`, `MAISBOT_VM_MEMORY`, `MAISBOT_VM_DISK` | Default size of the VMs | half of the processors up to 4, an eighth of the memory up to 8G, 20G |
+| `MAISBOT_ICON` | `off` runs without the symbol in the menu bar | `on` |
 | `MAISBOT_VM_PREFIX` | Start of the VM names; a second runner on the same computer needs another one, or they stop the VMs of each other | `maisbot-s-` |
 
 ## Projects from folders

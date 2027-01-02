@@ -39,7 +39,7 @@ maisbot project rename <project> <name>
 maisbot project internet <project> all|none|<names> where its new VMs may connect to, such as example.com
 maisbot project local <project> on|off              whether its new VMs reach the network of their device
 maisbot project files <project> on|off              whether it has VMs with files, or only chats
-maisbot project size <project> <size>               what its VMs may use: auto, or for example cpus=4 memory=8 disk=30,
+maisbot project size <project> <size>               what its VMs may use: default, or for example cpus=4 memory=8 disk=30,
                                                   the last two in GB; the device chooses what is missing
 maisbot project delete <project>                    with all its VMs and chats
 maisbot folders <device> [folder]                   list folders that the device allows
@@ -356,11 +356,11 @@ fn internet_of(hosts: &[&str]) -> Internet {
     }
 }
 
-/// Reads `auto` or for example `cpus=4 memory=8`.
+/// Reads `default` or for example `cpus=4 memory=8`.
 fn size_of(words: &[&str]) -> Result<Size> {
     let mut size = Size::default();
-    for word in words.iter().filter(|word| **word != "auto") {
-        let (name, value) = word.split_once('=').context("write auto, or for example cpus=4 memory=8 disk=30")?;
+    for word in words.iter().filter(|word| !matches!(**word, "default" | "auto")) {
+        let (name, value) = word.split_once('=').context("write default, or for example cpus=4 memory=8 disk=30")?;
         let value = Some(value.parse().context("write whole numbers")?);
         match name {
             "cpus" => size.cpus = value,

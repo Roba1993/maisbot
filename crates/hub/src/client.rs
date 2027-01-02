@@ -138,6 +138,7 @@ pub async fn serve(hub: Arc<Hub>, browser: Option<Caller>, socket: WebSocket) ->
                                 | Call::ArchiveSession { .. }
                                 | Call::StopSession { .. }
                                 | Call::StartSession { .. }
+                                | Call::RestartSession { .. }
                                 | Call::RunAutomation { .. }
                                 | Call::Services { .. }
                                 | Call::StartService { .. }
@@ -365,6 +366,27 @@ pub async fn answer(hub: &Arc<Hub>, who: &Caller, call: Call) -> Result<Reply, A
             hub.start_session(who, &session).await?;
             Reply::Nothing
         }
+        Call::RestartSession { session } => {
+            hub.restart_session(who, &session).await?;
+            Reply::Nothing
+        }
+        Call::RemoveDevice { device } => {
+            hub.remove_device(who, &device)?;
+            Reply::Nothing
+        }
+        Call::ChangeDevice { device, size } => {
+            check_size(&size)?;
+            if !hub.db.owns_device(&who.user, &device)? {
+                return Err(bad_request("this is not your device"));
+            }
+            let link = hub.runners.borrow().get(&device).cloned();
+            let link = link.ok_or_else(|| bad_request("the device is not connected"))?;
+            if link.usual.lock().unwrap().fixed {
+                return Err(bad_request("variables on the device decide about its default size"));
+            }
+            link.send(maisbot_protocol::ToRunner::SetUsual(size)).await?;
+            Reply::Nothing
+        }
         Call::ChangeVm { session, network, size } => {
             // Like in the project, only its owner opens the way to the internet.
             hub.may_session(who, &session, Role::Owner)?;
@@ -568,7 +590,17 @@ pub fn overview(hub: &Hub, who: &Caller) -> Result<Overview> {
     let device = |(id, name): (String, String)| {
         let link = online.get(&id);
         let (cpus, memory) = link.map(|link| link.has).unzip();
-        DeviceInfo { online: link.is_some(), max_vms: link.map(|link| link.max_vms), cpus, memory, id, name }
+        let usual = link.map(|link| *link.usual.lock().unwrap());
+        DeviceInfo {
+            online: link.is_some(),
+            max_vms: link.map(|link| link.max_vms),
+            cpus,
+            memory,
+            usual: usual.map(|usual| usual.size),
+            usual_fixed: usual.is_some_and(|usual| usual.fixed),
+            id,
+            name,
+        }
     };
     let manages_ais = hub.manages_ais(who);
     let (mut sessions, mut chats) = (hub.db.sessions(&who.user)?, hub.db.all_chats(&who.user)?);

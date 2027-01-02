@@ -30,9 +30,11 @@ pub enum Kind {
     Settings,
     Ais,
     Access,
+    /// The devices that provide the VMs.
+    Runners,
     Connectors,
     Memory,
-    /// The hub itself: its addresses, its devices and the usage.
+    /// The hub itself: its addresses and the usage.
     Server,
     Load,
     Find,
@@ -65,11 +67,12 @@ pub const PARTS: [(Part, &str); 6] = [
 ];
 
 /// The parts of the settings, with their names.
-pub const TABS: [(Kind, &str); 6] = [
+pub const TABS: [(Kind, &str); 7] = [
     (Kind::Settings, "general"),
     (Kind::Ais, "ais"),
     (Kind::Connectors, "connectors"),
     (Kind::Memory, "memory"),
+    (Kind::Runners, "runners"),
     (Kind::Access, "access"),
     (Kind::Server, "server"),
 ];
@@ -81,9 +84,8 @@ pub struct Panel {
     pub name: Entity<InputState>,
     pub network: NetworkForm,
     pub size: SizeForm,
-    /// Whether a VM differs from its project in these.
+    /// Whether a VM differs from its project in this.
     pub own_network: bool,
-    pub own_size: bool,
     pub machine: bool,
     /// Where a session is to move.
     pub device: Option<String>,
@@ -91,6 +93,8 @@ pub struct Panel {
     pub confirm: bool,
     /// So does archiving, because the VM goes.
     pub confirm_archive: bool,
+    /// And a restart while an AI works.
+    pub confirm_restart: bool,
     pub busy: bool,
     /// Whether the user has just saved. The page stays open then.
     pub saved: bool,
@@ -177,11 +181,14 @@ impl Panel {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
         let (network, size) = project.map(|project| (project.network.clone(), project.size)).unwrap_or_default();
         let own = (session.and_then(|info| info.network.clone()), session.and_then(|info| info.size));
-        let (own_network, own_size) = (own.0.is_some(), own.1.is_some());
+        let own_network = own.0.is_some();
         let network = NetworkForm::new(own.0.unwrap_or(network), window, cx);
         let place = session.and_then(|info| info.device_id.as_ref());
         let devices = overview.devices.iter().filter(|device| place.is_none_or(|id| *id == device.id));
-        let size = SizeForm::new(own.1.unwrap_or(size), devices, cx);
+        let size = match session {
+            Some(_) => SizeForm::new(own.1.unwrap_or_default(), size, devices, cx),
+            None => SizeForm::new(size, Size::default(), devices, cx),
+        };
         let machine = project.is_none_or(|project| project.machine);
         Self {
             kind,
@@ -190,11 +197,11 @@ impl Panel {
             network,
             size,
             own_network,
-            own_size,
             machine,
             device: None,
             confirm: false,
             confirm_archive: false,
+            confirm_restart: false,
             busy: false,
             saved: false,
             usage: Default::default(),
@@ -221,6 +228,7 @@ impl Panel {
             Kind::Settings
             | Kind::Ais
             | Kind::Access
+            | Kind::Runners
             | Kind::Connectors
             | Kind::Memory
             | Kind::Server
@@ -251,7 +259,7 @@ impl Panel {
                 let hint = |key| div().w_full().max_w(scaled(640.)).text_sm().text_color(muted).child(text(key));
                 let size = self.machine.then(|| {
                     let title = v_flex().w_full().items_start().gap_1().child(text("vm_sizes"));
-                    title.child(self.size.render(owner, language, cx)).child(hint("vm_size_hint"))
+                    title.child(self.size.render(owner, language, cx)).child(hint("vm_sizes_hint"))
                 });
                 let network = self.machine.then(|| self.render_network(owner, language, cx));
                 let usual = self.machine.then(|| hint("vm_usual_hint"));
@@ -311,20 +319,23 @@ impl Panel {
                 let owner = project.is_some_and(|project| project.role >= Role::Owner);
                 let same = info.is_some_and(|info| {
                     self.name.read(cx).value().trim() == info.title
-                        && (!machine || (self.own_network(cx), self.own_size(cx)) == (Some(info.network.clone()), info.size))
+                        && (!machine
+                            || (self.own_network(cx), self.own_size(cx))
+                                == (Some(info.network.clone()), info.size.filter(|size| *size != Size::default())))
                 });
                 let vm = machine.then(|| {
                     let hint = |key| div().w_full().max_w(scaled(640.)).text_sm().text_color(muted).child(text(key));
                     let part = |key| v_flex().w_full().items_start().gap_2().child(text(key));
-                    let size = part("vm_size")
-                        .child(self.own_buttons("size", self.own_size, owner, |panel| &mut panel.own_size, language, cx))
-                        .when(self.own_size, |part| {
-                            part.child(self.size.render(owner, language, cx)).child(hint("vm_size_hint"))
-                        });
+                    let size = part("vm_size").child(self.size.render(owner, language, cx)).child(hint("vm_size_hint"));
                     let network = part("vm_network")
                         .child(self.own_buttons("net", self.own_network, owner, |panel| &mut panel.own_network, language, cx))
                         .when(self.own_network, |part| part.child(self.render_network(owner, language, cx)));
                     v_flex().w_full().gap_4().child(size).child(network).child(hint("vm_change_hint"))
+                });
+                let restart = info.filter(|info| machine && owner && info.runs).map(|_| {
+                    let label = if self.confirm_restart { "restart_really" } else { "save_restart" };
+                    let button = Button::new("panel-save-restart").small().disabled(self.busy).label(text(label));
+                    button.on_click(cx.listener(|this, _, _, cx| this.save_and_restart(cx)))
                 });
                 let [state, tools, device] = extra;
                 page.children(state)
@@ -334,7 +345,7 @@ impl Panel {
                         "chat_name"
                     }))))
                     .children(vm)
-                    .child(self.save_line(same, language, cx))
+                    .child(self.save_line(same, language, cx).flex_wrap().children(restart))
                     .children(tools)
                     .children(device.filter(|_| !archived))
                     .child(archive)
@@ -396,7 +407,7 @@ impl Panel {
     }
 
     pub fn own_size(&self, cx: &App) -> Option<Size> {
-        self.own_size.then(|| self.size.read(cx))
+        Some(self.size.read(cx)).filter(|size| *size != Size::default())
     }
 
     /// `same` if there is nothing new to save.
@@ -407,7 +418,7 @@ impl Panel {
 
     fn save(&self, language: Language, cx: &mut Context<Maisbot>) -> Button {
         let button = Button::new("panel-save").small().primary().disabled(self.busy).label(language.get("save"));
-        button.on_click(cx.listener(|this, _, _, cx| this.save_panel(cx)))
+        button.on_click(cx.listener(|this, _, _, cx| _ = this.save_panel(cx)))
     }
 
     fn delete(&self, hint: &str, language: Language, error: bool, cx: &mut Context<Maisbot>) -> Div {
@@ -471,18 +482,7 @@ impl Maisbot {
     pub fn render_hub(&self, panel: &Panel, cx: &mut Context<Self>) -> Stateful<Div> {
         let text = |key| self.language.get(key);
         let overview = self.overview();
-        let devices = overview.devices.iter().map(|device| {
-            let state = match device.max_vms {
-                Some(count) => format!("{} · {} {count} VMs", text("online"), text("at_most")),
-                None => text("offline").to_string(),
-            };
-            self.setting(device.name.clone(), Some(state.into()), None, cx)
-        });
-        let mut devices: Vec<_> = devices.collect();
-        if devices.is_empty() {
-            devices.push(self.hint(text("no_device"), cx));
-        }
-        devices.push(self.hint(format!("{} {}", overview.max_agents, text("agents_at_once")).into(), cx));
+        let agents = format!("{} {}", overview.max_agents, text("agents_at_once"));
         let muted = cx.theme().muted_foreground;
         let usage = SPANS.iter().zip(&panel.usage).map(|(days, rows)| {
             let title = format!("{} {days} {}", text("last_days"), text("days"));
@@ -512,7 +512,7 @@ impl Maisbot {
         Panel::page()
             .gap_5()
             .child(self.render_addresses(cx).max_w(scaled(DETAILS)))
-            .child(self.group(Some(text("vm_devices")), devices, cx).max_w(scaled(DETAILS)))
+            .child(self.hint(agents.into(), cx))
             .child(usage.max_w(scaled(DETAILS)))
     }
 }

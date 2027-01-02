@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*"]
 # The interface is large; it is built on its own with `-p maisbot-ui`.
-default-members = ["crates/api", "crates/bridge", "crates/cli", "crates/hub", "crates/init", "crates/pair", "crates/protocol", "crates/runner", "crates/vm"]
+default-members = ["crates/api", "crates/bridge", "crates/cli", "crates/hub", "crates/init", "crates/pair", "crates/protocol", "crates/runner", "crates/tray", "crates/vm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,7 @@ publish = false
 maisbot-api = { path = "crates/api" }
 maisbot-pair = { path = "crates/pair" }
 maisbot-protocol = { path = "crates/protocol" }
+maisbot-tray = { path = "crates/tray" }
 maisbot-vm = { path = "crates/vm" }
 maisbot-voice = { path = "crates/voice" }
 maisbot-webview = { path = "crates/webview" }

@@ -6845,6 +6845,7 @@ dependencies = [
  "gethostname",
  "maisbot-pair",
  "maisbot-protocol",
+ "maisbot-tray",
  "maisbot-vm",
  "rand 0.9.5",
  "serde",
@@ -6855,6 +6856,16 @@ dependencies = [
  "tokio-tungstenite 0.28.0",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "maisbot-tray"
+version = "0.1.0"
+dependencies = [
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]

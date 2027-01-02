@@ -486,7 +486,7 @@ impl Internet {
     }
 }
 
-/// What a VM may use at most. The device chooses what is missing.
+/// What a VM may use at most. What is missing comes from the project, and then from the default of the device.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
     pub cpus: Option<u32>,
@@ -502,6 +502,11 @@ impl Size {
     /// The programs that every VM has need some room.
     pub const MIN_DISK: u32 = 4;
     pub const MAX_DISK: u32 = 1000;
+
+    /// Takes what is missing from `other`.
+    pub fn or(self, other: Self) -> Self {
+        Self { cpus: self.cpus.or(other.cpus), memory: self.memory.or(other.memory), disk: self.disk.or(other.disk) }
+    }
 
     pub fn is_valid(&self) -> bool {
         let fits = |value: Option<u32>, min, max| value.is_none_or(|value| (min..=max).contains(&value));
@@ -780,6 +785,12 @@ pub struct DeviceInfo {
     pub cpus: Option<u32>,
     #[serde(default)]
     pub memory: Option<u32>,
+    /// What its VMs get where nobody has chosen, as long as it is connected.
+    #[serde(default)]
+    pub usual: Option<Size>,
+    /// Variables on the device decide about that, so it cannot be changed from here.
+    #[serde(default)]
+    pub usual_fixed: bool,
 }
 
 /// What an own key was given to.
@@ -814,6 +825,9 @@ pub struct KeyInfo {
     pub seen: i64,
     /// The one that asks.
     pub current: bool,
+    /// The device that it belongs to, if it is the key of a runner.
+    #[serde(default)]
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1358,6 +1372,15 @@ pub enum Call {
         machine: bool,
         size: Size,
     },
+    /// The size of the VMs on an own device where nobody has chosen. They change with their next start.
+    ChangeDevice {
+        device: String,
+        size: Size,
+    },
+    /// Forgets an own device that has no key any more. Its VMs begin anew on another one, with the files that the hub has.
+    RemoveDevice {
+        device: String,
+    },
     /// What the VM has of its own. Without it, it follows the project. A running VM changes with its next start.
     ChangeVm {
         session: String,
@@ -1512,6 +1535,10 @@ pub enum Call {
     },
     /// Starts the VM without work for an AI. Answered as soon as it runs.
     StartSession {
+        session: String,
+    },
+    /// Both, one after the other.
+    RestartSession {
         session: String,
     },
     /// A chat in the same VM, in which the AIs know nothing of the others. Answered by `Reply::Chat`.

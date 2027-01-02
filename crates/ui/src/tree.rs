@@ -245,7 +245,7 @@ impl Maisbot {
         self.panel.is_some() || self.picker.is_some() || self.starting().is_some()
     }
 
-    fn shows_panel(&self, kind: &Kind) -> bool {
+    pub fn shows_panel(&self, kind: &Kind) -> bool {
         self.panel.as_ref().is_some_and(|panel| panel.kind == *kind)
     }
 
@@ -276,10 +276,6 @@ impl Maisbot {
         let id = project.id.clone();
         let button = Button::new(("project", ix)).accessibility_label(labelled(&project.name, state));
         let button = button.on_click(cx.listener(move |this, _, window, cx| {
-            // A second click folds it.
-            if this.shows_panel(&Kind::Project(id.clone())) {
-                return this.fold(&id, cx);
-            }
             this.open_project(&id, Part::Sessions, window, cx);
         }));
         let new = (project.role >= Role::Editor).then(|| {
@@ -292,12 +288,11 @@ impl Maisbot {
         });
         let kind = Kind::Project(project.id.clone());
         let selected = self.shows_panel(&kind) || self.starting() == Some(Start::Session(project.id.clone()));
-        let more = self.more_button(("project-more", ix), kind, &project.name, cx);
         let look = Row {
             selected,
             fold: Some(self.fold_button(("project-fold", ix), &project.id, &project.name, cx)),
             side: sign.map(|sign| sign.render(cx).into_any_element()),
-            buttons: std::iter::once(more).chain(new).collect(),
+            buttons: new.into_iter().collect(),
             open: touch,
             quiet: true,
             ..Row::new(Sign::None, project.name.clone(), 0.)
@@ -375,12 +370,7 @@ impl Maisbot {
         let id = info.id.clone();
         let button = Button::new(("session", ix)).accessibility_label(labelled(&name, state));
         let button = button.on_click(cx.listener(move |this, _, window, cx| {
-            // A second click folds it.
-            let shown = !this.is_covered() && this.chat.as_ref().is_some_and(|chat| chat.session == id);
-            if shown {
-                return this.fold(&id, cx);
-            }
-            this.unfolded.insert(id.clone());
+            // Only the arrow folds and unfolds.
             this.open(id.clone(), window, cx);
         }));
         // An empty one has nothing to show, but its name stays in line with the others.
@@ -388,11 +378,7 @@ impl Maisbot {
         let fold = self.fold_button(("session-fold", ix), &info.id, &name, cx);
         let fold = if used == 0 && !planned && !shown { fold.invisible() } else { fold };
         let edits = self.edits(&info.project);
-        let mut buttons = Vec::new();
-        if !info.planner {
-            buttons.extend(self.power_button("session-power", info, true, cx));
-            buttons.push(self.more_button(("session-more", ix), kind.clone(), &name, cx));
-        }
+        let buttons = self.power_button("session-power", info, true, cx).into_iter().collect();
         let look = Row {
             // An open VM shows which of its chats is on the screen.
             selected: self.shows_panel(&kind) || (shown && !open),

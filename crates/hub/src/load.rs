@@ -72,6 +72,11 @@ impl Loads {
         self.fresh.remove(session) | self.vms.remove(session).is_some()
     }
 
+    /// Whether the device has told yet which VMs run.
+    pub fn known(&self) -> bool {
+        self.last > 0
+    }
+
     /// The sessions whose VMs run.
     pub fn running(&self) -> Vec<String> {
         self.vms.keys().chain(self.fresh.iter().filter(|session| !self.vms.contains_key(*session))).cloned().collect()

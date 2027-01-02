@@ -427,6 +427,25 @@ impl Hub {
         Ok(())
     }
 
+    /// Forgets a device after its key was taken away.
+    pub fn remove_device(&self, who: &Caller, device: &str) -> Result<(), ApiError> {
+        if !self.db.owns_device(&who.user, device)? {
+            return Err(bad_request("this is not your device"));
+        }
+        if self.runners.borrow().contains_key(device) || self.db.has_device_key(device)? {
+            return Err(bad_request("disconnect the device first"));
+        }
+        let folders = self.db.folder_projects(device)?;
+        if !folders.is_empty() {
+            return Err(bad_request(&format!("these projects come from folders of the device: {}", folders.join(", "))));
+        }
+        let name = self.db.forget_device(device)?;
+        self.db.log_access(Some(&who.user), "device_removed", &name, "")?;
+        // Tells the interfaces.
+        self.runners.send_modify(|_| {});
+        Ok(())
+    }
+
     pub fn remove_passkey(&self, who: &Caller, id: &str) -> Result<(), ApiError> {
         self.proven(who)?;
         let name = self.db.remove_passkey(&who.user, id)?.ok_or_else(|| bad_request("the last passkey cannot be removed"))?;
@@ -918,6 +937,25 @@ mod tests {
         let access = hub.db.access(&hub.db.first_user().unwrap(), "").unwrap();
         assert_eq!((access.passkeys.len(), access.recovery), (2, RECOVERY_CODES - 1));
         assert!(access.events.iter().any(|event| event.what == "login_failed" && event.address == "127.0.0.1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_is_forgotten_only_after_it_was_disconnected() {
+        let (_, hub) = start().await;
+        let (who, _) = crate::tests::login(&hub, AccessKind::Browser, None);
+        let (runner, _) = crate::tests::login(&hub, AccessKind::Runner, Some("here"));
+        let (mut other, _) = crate::tests::login(&hub, AccessKind::Browser, None);
+        other.user = "other".into();
+        let project = hub.db.create_project(&who.user, &maisbot_protocol::NewProject::named("Shop"), None).unwrap();
+        let session = hub.db.create_session(&project, "a", Some("here"), None).unwrap();
+        let key = hub.access(&who).ok().unwrap().keys.into_iter().find(|key| key.device.as_deref() == Some("here")).unwrap();
+        assert_eq!(key.id, runner.key);
+        assert!(hub.remove_device(&who, "here").is_err(), "it still has a key");
+        hub.revoke(&who, &key.id).ok().unwrap();
+        assert!(hub.db.device_of(&session).unwrap().is_some(), "it can come back with its VMs");
+        assert!(hub.remove_device(&other, "here").is_err(), "it belongs to somebody else");
+        hub.remove_device(&who, "here").ok().unwrap();
+        assert!(hub.db.device_of(&session).unwrap().is_none() && hub.db.devices(&who.user).unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

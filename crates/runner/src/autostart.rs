@@ -6,9 +6,10 @@ use anyhow::{Context, Result, bail, ensure};
 const NAME: &str = "maisbot-runner";
 const LABEL: &str = "org.maisbot.runner";
 /// Settings that the started runner keeps.
-const SETTINGS: [&str; 9] = [
+const SETTINGS: [&str; 10] = [
     "PATH",
     "MAISBOT_DEVICE",
+    "MAISBOT_ICON",
     "MAISBOT_MAX_VMS",
     "MAISBOT_RUNNER_DATA",
     "MAISBOT_VM_CPUS",
@@ -130,6 +131,32 @@ pub fn on(data: &std::path::Path) -> Result<()> {
     }
     println!("The runner now starts by itself: {file}");
     Ok(())
+}
+
+/// Whether the runner starts with the next login.
+#[cfg(target_os = "macos")]
+pub fn is_on() -> bool {
+    system().and_then(|system| place(&system)).is_ok_and(|path| path.exists())
+}
+
+/// Whether launchd has started this process and looks after it.
+#[cfg(target_os = "macos")]
+pub fn is_child() -> bool {
+    env::var("XPC_SERVICE_NAME").is_ok_and(|name| name == LABEL)
+}
+
+/// Changes only what happens with the next login, because the runner that asks for it goes on.
+#[cfg(target_os = "macos")]
+pub fn set(data: &std::path::Path, on: bool) -> Result<()> {
+    let path = place(&system()?)?;
+    if on {
+        fs::create_dir_all(path.parent().context("no folder")?)?;
+        return Ok(fs::write(&path, current(data)?)?);
+    }
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 pub fn off() -> Result<()> {

@@ -13,6 +13,7 @@ mod command;
 mod connectors;
 mod db;
 mod delete;
+mod device_menu;
 mod documents;
 mod editing;
 mod files;
@@ -473,7 +474,9 @@ async fn runner_socket(
 async fn serve_runner(hub: Arc<Hub>, who: Caller, socket: WebSocket) -> Result<()> {
     let (mut sink, mut source) = socket.split();
     let hello = timeout(Duration::from_secs(10), source.next()).await?.context("closed before hello")??;
-    let FromRunner::Hello { version, id, name, max_vms, cpus, memory } = decode(&hello.into_data())? else { bail!("no hello") };
+    let FromRunner::Hello { version, id, name, max_vms, cpus, memory, usual } = decode(&hello.into_data())? else {
+        bail!("no hello")
+    };
     if version != VERSION {
         let reason = format!("hub speaks protocol {VERSION}, runner {version}; update both to the same version");
         sink.send(Message::Binary(encode(&ToRunner::Refused(reason.clone())).into())).await?;
@@ -487,6 +490,7 @@ async fn serve_runner(hub: Arc<Hub>, who: Caller, socket: WebSocket) -> Result<(
     sink.send(Message::Binary(encode(&ToRunner::Welcome).into())).await?;
     let (to, mut outgoing) = mpsc::channel(64);
     let link = Link::new(id, name, max_vms, (cpus, memory), to);
+    *link.usual.lock().unwrap() = usual;
     tracing::info!(device = link.name, "runner connected");
     // A device that connects again replaces its old, dead connection.
     hub.runners.send_modify(|all| {
@@ -508,6 +512,8 @@ async fn serve_runner(hub: Arc<Hub>, who: Caller, socket: WebSocket) -> Result<(
         }
     });
 
+    let menu = tokio::spawn(device_menu::send(hub.clone(), who.user.clone(), link.clone()));
+
     let write = async {
         let mut ping = interval(PING);
         loop {
@@ -525,6 +531,13 @@ async fn serve_runner(hub: Arc<Hub>, who: Caller, socket: WebSocket) -> Result<(
             match message.context("connection closed")?? {
                 Message::Binary(data) => match decode(&data)? {
                     FromRunner::VmRemoved { session } => hub.db.removed(&link.id, &session)?,
+                    FromRunner::Usual(usual) => {
+                        *link.usual.lock().unwrap() = usual;
+                        hub.runners.send_modify(|_| {});
+                    }
+                    FromRunner::Ask { session, action } => {
+                        tokio::spawn(device_menu::answer(hub.clone(), who.clone(), link.clone(), session, action));
+                    }
                     message => {
                         if link.receive(message) {
                             // Tells the interfaces.
@@ -542,6 +555,7 @@ async fn serve_runner(hub: Arc<Hub>, who: Caller, socket: WebSocket) -> Result<(
         r = read => r,
         () = hub.revoked(&who.key) => Err(anyhow::anyhow!("the device was blocked")),
     };
+    menu.abort();
     link.close();
     hub.runners.send_if_modified(|all| {
         let ours = all.get(&link.id).is_some_and(|current| Arc::ptr_eq(current, &link));

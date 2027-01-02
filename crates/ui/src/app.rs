@@ -17,8 +17,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use maisbot_api::{
-    API_VERSION, Account, Ai, CONSOLE, Call, ChatInfo, ClientMessage, DeviceLoad, FRAME, FolderPlace, LOGIN_NEEDED, Login,
-    Overview, Permission, ProjectInfo, Reply, Role, ScreenInput, ServerMessage, SessionInfo, TurnRequest,
+    API_VERSION, AccessKind, Account, Ai, CONSOLE, Call, ChatInfo, ClientMessage, DeviceLoad, FRAME, FolderPlace, LOGIN_NEEDED,
+    Login, Overview, Permission, ProjectInfo, Reply, Role, ScreenInput, ServerMessage, SessionInfo, TurnRequest,
 };
 
 use crate::{
@@ -38,10 +38,12 @@ use crate::{
     pictures::Pictures,
     platform::{self, Connection, Event, Settings},
     publish::{Publish, Step},
+    runners::RunnersView,
     screen::{Screen, key_input},
     search::SearchView,
     servers::Web,
     services::{self, ServicesView},
+    size::SizeForm,
     skills::SkillsView,
     speech::Speech,
     start::Start,
@@ -273,6 +275,9 @@ pub struct Maisbot {
     pub error: Option<SharedString>,
     /// What devices and VMs use, with the last minutes.
     pub load: Vec<DeviceLoad>,
+    /// The device whose default size is being changed.
+    pub device_size: Option<(String, SizeForm)>,
+    pub runners: RunnersView,
     _watch_load: Task<()>,
     _watch_vm: Task<()>,
     _watch_services: Task<()>,
@@ -376,6 +381,8 @@ impl Maisbot {
             speech: Speech::default(),
             error: None,
             load: Vec::new(),
+            device_size: None,
+            runners: RunnersView::default(),
             _watch_load: Self::watch_load(window, cx),
             _watch_vm: Self::watch_vm(window, cx),
             _watch_services: Self::watch_services(window, cx),
@@ -594,6 +601,7 @@ impl Maisbot {
                 (Some(Pending::Start { message }), Ok(Reply::Created(id))) => self.open_new(id, Then::Ask(message), window, cx),
                 (Some(Pending::Forked { text }), Ok(Reply::Created(id))) => self.open_new(id, Then::Write(text), window, cx),
                 (Some(Pending::NewChat { session }), Ok(Reply::Chat(id))) => {
+                    self.unfolded.insert(session.clone());
                     self.open_chat(session, id, window, cx);
                     self.message.update(cx, |state, cx| state.focus(window, cx));
                 }
@@ -666,11 +674,20 @@ impl Maisbot {
                 }
                 (Some(Pending::AccessChanged), Ok(_)) => {
                     self.access.confirmed = self.access.found.as_ref().is_some_and(|(_, info)| info.proof);
-                    self.access.found = None;
+                    if self.access.found.take().is_some() {
+                        self.runners.connected();
+                    }
                     self.access.code.update(cx, |state, cx| state.set_value("", window, cx));
                     self.call(Call::Access, Pending::Access);
                 }
-                (Some(Pending::Pair { code }), Ok(Reply::Pair(info))) => self.access.found = Some((code, info)),
+                (Some(Pending::Pair { code }), Ok(Reply::Pair(info))) => {
+                    // Runners have a page of their own.
+                    if info.kind == AccessKind::Runner && !self.shows_panel(&Kind::Runners) {
+                        self.open_panel(Kind::Runners, window, cx);
+                        self.runners.connect();
+                    }
+                    self.access.found = Some((code, info));
+                }
                 (Some(Pending::Connectors(wanted)), result) => self.connectors_answer(wanted, result, window, cx),
                 (Some(Pending::Search { text }), Ok(Reply::Found(hits))) => self.found(&text, hits),
                 (Some(Pending::Task), Ok(_)) => self.tasks.close(),
@@ -692,6 +709,7 @@ impl Maisbot {
                 }
                 (Some(Pending::NewProject), Ok(Reply::Created(id))) => {
                     self.picker = None;
+                    self.unfolded.insert(id.clone());
                     self.open_project(&id, Part::Sessions, window, cx);
                 }
                 (Some(Pending::Apply { session }), result) => {
@@ -760,6 +778,7 @@ impl Maisbot {
             self.opening = Some((session, then));
             return;
         }
+        self.unfolded.insert(session.clone());
         match then {
             Then::Ask(message) => self.started(session, message, window, cx),
             Then::Write(text) => self.forked(session, text, window, cx),
@@ -785,7 +804,6 @@ impl Maisbot {
                 self.other_files.insert(old.session.clone(), files);
             }
             (self.plan, self.publish, self.writing) = (None, None, false);
-            self.unfolded.insert(session.clone());
         }
         if !same {
             self.chat = Some(Chat::new(session, chat));
@@ -1062,6 +1080,7 @@ impl Maisbot {
             Kind::Settings
             | Kind::Ais
             | Kind::Access
+            | Kind::Runners
             | Kind::Connectors
             | Kind::Memory
             | Kind::Server
@@ -1079,7 +1098,11 @@ impl Maisbot {
                 self.call(Call::Usage { since: since(days) }, Pending::Usage { span });
             }
         }
-        if kind == Kind::Access {
+        if kind == Kind::Runners {
+            self.runners = Default::default();
+            self.device_size = None;
+        }
+        if matches!(kind, Kind::Access | Kind::Runners) {
             (self.access.found, self.access.codes, self.access.key) = (None, None, None);
             (self.access.confirmed, self.access.details) = (false, false);
             self.call(Call::Access, Pending::Access);
@@ -1106,6 +1129,9 @@ impl Maisbot {
         if let Kind::Session(id) = &panel.kind {
             let info = self.overview.sessions.iter().find(|info| info.id == *id);
             panel.machine = info.is_some_and(|info| self.has_machine(&info.project));
+            if panel.machine {
+                self.tabs.entry(id.clone()).or_default().settings = true;
+            }
         }
         self.panel = Some(panel);
         self.ask_load();
@@ -1113,24 +1139,51 @@ impl Maisbot {
         cx.notify();
     }
 
-    pub fn save_panel(&mut self, cx: &mut Context<Self>) {
-        let Some(panel) = &mut self.panel else { return };
+    /// Saves, and then starts the VM again, so that its new size and network count at once.
+    pub fn save_and_restart(&mut self, cx: &mut Context<Self>) {
+        let Some(Kind::Session(session)) = self.panel.as_ref().map(|panel| panel.kind.clone()) else { return };
+        let works = self.overview.sessions.iter().any(|info| info.id == session && info.working);
+        if let Some(panel) = &mut self.panel
+            && works
+            && !std::mem::replace(&mut panel.confirm_restart, true)
+        {
+            return cx.notify();
+        }
+        if self.save_panel(cx) {
+            self.restart_vm(session, cx);
+        }
+    }
+
+    pub fn restart_vm(&mut self, session: String, cx: &mut Context<Self>) {
+        if let Some(panel) = &mut self.panel {
+            panel.confirm_restart = false;
+        }
+        self.error = None;
+        self.call(Call::RestartSession { session: session.clone() }, Pending::StopVm { session });
+        cx.notify();
+    }
+
+    /// Returns whether everything could be read.
+    pub fn save_panel(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = &mut self.panel else { return false };
         let name = panel.name.read(cx).value().trim().to_owned();
         let chat = matches!(panel.kind, Kind::Chat(..));
         let call = match panel.kind.clone() {
             Kind::Settings
             | Kind::Ais
             | Kind::Access
+            | Kind::Runners
             | Kind::Connectors
             | Kind::Memory
             | Kind::Server
             | Kind::Load
             | Kind::Find
-            | Kind::Automations => return,
+            | Kind::Automations => return false,
             Kind::Project(project) => {
                 let Some(network) = panel.network.read(cx) else {
                     self.error = Some(self.language.get("internet_hosts_wrong"));
-                    return cx.notify();
+                    cx.notify();
+                    return false;
                 };
                 Call::ChangeProject { project, name, network, machine: panel.machine, size: panel.size.read(cx) }
             }
@@ -1142,7 +1195,8 @@ impl Maisbot {
                 if panel.machine && owner {
                     let Some(network) = panel.own_network(cx) else {
                         self.error = Some(self.language.get("internet_hosts_wrong"));
-                        return cx.notify();
+                        cx.notify();
+                        return false;
                     };
                     let call = Call::ChangeVm { session: session.clone(), network, size: panel.own_size(cx) };
                     self.call(call, Pending::Nothing);
@@ -1154,6 +1208,7 @@ impl Maisbot {
         self.error = None;
         self.call(call, if chat { Pending::Panel } else { Pending::Saved });
         cx.notify();
+        true
     }
 
     /// Gives the session the device that was chosen on its page.
@@ -1176,6 +1231,7 @@ impl Maisbot {
             Kind::Settings
             | Kind::Ais
             | Kind::Access
+            | Kind::Runners
             | Kind::Connectors
             | Kind::Memory
             | Kind::Server
@@ -1486,7 +1542,6 @@ impl Maisbot {
 
     /// Opens the page of a project, or waits until the hub has told about it.
     pub fn open_project(&mut self, project: &str, part: Part, window: &mut Window, cx: &mut Context<Self>) {
-        self.unfolded.insert(project.into());
         if !self.projects().iter().any(|known| known.id == project) {
             self.wanted = Some(project.into());
             return;
@@ -1544,6 +1599,7 @@ impl Maisbot {
                     Kind::Settings => self.render_general(cx).into_any_element(),
                     Kind::Server => self.render_hub(panel, cx).into_any_element(),
                     Kind::Access => self.render_access(narrow, cx),
+                    Kind::Runners => self.render_runners(narrow, cx),
                     Kind::Ais => self.render_ais(narrow, cx),
                     Kind::Connectors => self.render_connectors(narrow, cx),
                     Kind::Memory => self.render_all_memory(Panel::page(), cx).into_any_element(),

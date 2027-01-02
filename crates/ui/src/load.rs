@@ -13,6 +13,7 @@ use crate::{
     app::{Maisbot, Pending},
     look::scaled,
     panels::{Kind, length},
+    size::SizeForm,
 };
 
 /// As often as devices measure.
@@ -179,6 +180,52 @@ impl Maisbot {
                 .child(div().mt_1().child(change))
         });
         page.child(head).children(load).children(network)
+    }
+
+    /// What the VMs of an own device get where nobody has chosen.
+    pub fn render_device_size(&self, id: &str, cx: &mut Context<Self>) -> Option<Div> {
+        let text = |key| self.language.get(key);
+        let device = self.overview().devices.iter().find(|device| device.id == id && device.online)?;
+        let usual = device.usual?;
+        let part = v_flex().w_full().gap_2().items_start();
+        if let Some((_, form)) = self.device_size.as_ref().filter(|(open, _)| open == id) {
+            let (cancel, save) = (Button::new("device-size-cancel"), Button::new("device-size-save"));
+            let cancel = cancel.small().label(text("cancel")).on_click(cx.listener(|this, _, _, cx| {
+                this.device_size = None;
+                cx.notify();
+            }));
+            let save = save.small().primary().label(text("save")).on_click(cx.listener(|this, _, _, cx| {
+                if let Some((device, form)) = this.device_size.take() {
+                    this.call(Call::ChangeDevice { device, size: form.read(cx) }, Pending::Nothing);
+                }
+                cx.notify();
+            }));
+            return Some(
+                part.child(div().text_sm().child(text("device_size")))
+                    .child(form.render(true, self.language, cx))
+                    .child(self.hint(text("device_size_hint"), cx))
+                    .child(h_flex().gap_2().child(save).child(cancel)),
+            );
+        }
+        let value = |number: Option<u32>, unit: &str| number.map(|number| format!("{number} {unit}"));
+        let cores = value(usual.cpus, &text("device_cores"));
+        let values: Vec<_> = cores
+            .into_iter()
+            .chain(value(usual.memory, &text("device_memory")))
+            .chain(value(usual.disk, &text("device_disk")))
+            .collect();
+        let line = format!("{}: {}", text("device_size"), values.join(" · "));
+        let change = (!device.usual_fixed).then(|| {
+            let id = id.to_owned();
+            let button = Button::new(SharedString::from(format!("device-size-{id}"))).small().label(text("change"));
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                let device = this.overview().devices.iter().find(|device| device.id == id).cloned();
+                this.device_size = device.map(|device| (id.clone(), SizeForm::of_device(&device, cx)));
+                cx.notify();
+            }))
+        });
+        let fixed = device.usual_fixed.then(|| self.hint(text("device_size_fixed"), cx));
+        Some(part.child(h_flex().gap_2().flex_wrap().text_sm().child(line).children(change)).children(fixed))
     }
 
     /// Four numbers side by side, the first two with their last minutes.
