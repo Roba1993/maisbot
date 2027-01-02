@@ -465,7 +465,7 @@ impl Maisbot {
         });
         let languages = buttons(languages.collect());
         let news = Switch::new("news").checked(!settings.quiet);
-        let news = news.on_click(cx.listener(|this, on: &bool, _, cx| this.set_quiet(!on, cx))).into_any_element();
+        let news = news.on_click(cx.listener(|this, on: &bool, window, cx| this.set_quiet(!on, window, cx))).into_any_element();
         let look = vec![
             self.setting(text("colors"), None, looks, cx),
             self.setting(text("text_size"), None, sizes, cx),

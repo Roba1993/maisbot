@@ -506,12 +506,34 @@ pub fn less_motion() -> bool {
     false
 }
 
-/// Shows a message of the system. Nobody waits for it, and not every system can.
-pub fn notify(title: String, text: String) {
-    #[cfg(target_family = "wasm")]
-    wasm_bindgen_futures::spawn_local(async move { drop(page("news", vec![Some(title), Some(text)]).await) });
-    #[cfg(not(target_family = "wasm"))]
-    std::thread::spawn(move || notify_rust::Notification::new().appname("Maisbot").summary(&title).body(&text).show().is_ok());
+/// Whether the system shows messages of the app. macOS asks the user the first time.
+pub async fn allow_news() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+
+        // Outside of an app folder macOS would end the program.
+        if objc2_foundation::NSBundle::mainBundle().bundleIdentifier().is_none() {
+            return false;
+        }
+        let (send, answer) = futures_channel::oneshot::channel();
+        let send = std::sync::Mutex::new(Some(send));
+        // The system can take its time.
+        std::thread::spawn(move || {
+            let done = block2::RcBlock::new(move |allowed: objc2::runtime::Bool, _| {
+                if let Some(send) = send.lock().unwrap().take() {
+                    send.send(allowed.as_bool()).ok();
+                }
+            });
+            UNUserNotificationCenter::currentNotificationCenter().requestAuthorizationWithOptions_completionHandler(
+                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                &done,
+            );
+        });
+        answer.await.unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    true
 }
 
 /// Name of the time zone where the user is.

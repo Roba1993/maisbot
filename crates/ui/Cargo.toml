@@ -30,11 +30,16 @@ image = { version = "0.25", default-features = false }
 gethostname = "1.1.0"
 jiff = "1.1"
 maisbot-pair.workspace = true
-notify-rust = "4"
 maisbot-webview.workspace = true
 maisbot-voice = { workspace = true, features = ["client", "compute"] }
 tokio.workspace = true
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter"] }
 
 # Also the way into the virtual screen of a VM.
 [target.'cfg(target_os = "linux")'.dependencies]

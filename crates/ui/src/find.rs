@@ -156,7 +156,7 @@ impl Maisbot {
     }
 
     /// Compares what the hub tells with what was known, and marks chats with something new.
-    pub fn look_for_news(&mut self, overview: &Overview, window: &Window) {
+    pub fn look_for_news(&mut self, overview: &Overview, window: &Window, cx: &mut Context<Self>) {
         let seen = self.chat.as_ref().filter(|_| window.is_window_active() && self.panel.is_none());
         let seen = seen.map(|chat| chat.id);
         let old: HashMap<_, _> = self.overview().chats.iter().map(|info| (&info.id, info)).collect();
@@ -177,18 +177,64 @@ impl Maisbot {
                     News::Done => "news_done",
                     News::Failed => "news_failed",
                 };
-                platform::notify(title, self.language.get(key).to_string());
+                self.notify(Some(chat), title, key, window, cx);
             }
             self.unseen.insert(chat);
         }
     }
 
-    pub fn set_quiet(&mut self, quiet: bool, cx: &mut Context<Self>) {
+    /// Shows a message of the system. A click on it opens the chat.
+    fn notify(&mut self, chat: Option<i64>, title: String, key: &str, window: &Window, cx: &mut Context<Self>) {
+        let body = self.language.get(key);
+        if platform::WEB {
+            let values = vec![Some(title), Some(body.to_string())];
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let clicked = platform::page("news", values).await.is_ok_and(|clicked| clicked == true);
+                if let Some(chat) = chat.filter(|_| clicked) {
+                    this.update_in(cx, |this, window, cx| this.open_news(chat, window, cx)).ok();
+                }
+            });
+            return task.detach();
+        }
+        // macOS shows a message with a known tag only in its list, so every one gets its own.
+        let tag = SharedString::from(format!("{}.{}", chat.unwrap_or_default(), platform::now()));
+        if let Some(old) = self.shown.insert(chat.unwrap_or_default(), tag.clone()) {
+            cx.dismiss_system_notification(&old).detach();
+        }
+        cx.spawn(async move |this, cx| {
+            // What is sent while macOS still asks the user gets lost.
+            let allowed = platform::allow_news().await;
+            this.update(cx, |this, cx| {
+                if allowed {
+                    cx.show_system_notification(SystemNotification { tag, title: title.into(), body, actions: Vec::new() });
+                } else if chat.is_none() {
+                    this.error = Some(this.language.get("news_blocked"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the chat of a message on which the user clicked.
+    pub fn open_news(&mut self, chat: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.overview().chats.iter().find(|info| info.id == chat).map(|info| info.session.clone());
+        if let Some(session) = session {
+            self.open_chat(session, chat, window, cx);
+            self.show_chat(cx);
+        }
+    }
+
+    pub fn set_quiet(&mut self, quiet: bool, window: &Window, cx: &mut Context<Self>) {
         self.settings.quiet = quiet;
         platform::save(&self.settings);
         if !quiet && platform::WEB {
             // Browsers only ask after a click.
             cx.spawn(async move |_, _| platform::page("allow_news", Vec::new()).await.ok()).detach();
+        } else if !quiet {
+            // Shows that they arrive, and macOS asks for permission.
+            self.notify(None, "Maisbot".into(), "news_hello", window, cx);
         }
         cx.notify();
     }

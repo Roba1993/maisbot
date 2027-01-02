@@ -51,6 +51,7 @@ gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, Chev
 
 pub fn launch(cx: &mut App) {
     gpui_kit::init(cx);
+    cx.set_app_identity("org.maisbot.app", "Maisbot");
     cx.text_system()
         .add_fonts(vec![
             Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-Regular.ttf").as_slice()),

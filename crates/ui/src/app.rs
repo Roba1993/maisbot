@@ -226,6 +226,8 @@ pub struct Maisbot {
     pub skills: SkillsView,
     /// Chats with something that the user has not looked at.
     pub unseen: HashSet<i64>,
+    /// Messages of the system about chats, to take them away again.
+    pub shown: HashMap<i64, SharedString>,
     /// Projects whose archive is open.
     pub archives: HashSet<String>,
     /// VMs of which the side bar shows all chats.
@@ -322,6 +324,16 @@ impl Maisbot {
                 }
             }),
         ];
+        let (here, this) = (window.window_handle(), cx.weak_entity());
+        cx.on_system_notification_response(move |response, cx| {
+            let Some(Ok(chat)) = response.tag.split('.').next().map(str::parse) else { return };
+            here.update(cx, |_, window, cx| {
+                cx.activate(true);
+                window.activate_window();
+                this.update(cx, |this, cx| this.open_news(chat, window, cx)).ok();
+            })
+            .ok();
+        });
         let look = cx.observe_window_appearance(window, |this, window, cx| {
             look::apply(&this.settings, window, cx);
             this.files.repaint(cx);
@@ -343,6 +355,7 @@ impl Maisbot {
             find: FindView::new(window, cx),
             skills: SkillsView::default(),
             unseen: HashSet::new(),
+            shown: HashMap::new(),
             archives: HashSet::new(),
             all_chats: HashSet::new(),
             automations: AutomationsView::new(window, cx),
@@ -510,7 +523,7 @@ impl Maisbot {
                 let known = |overview: &Overview, id: i64| overview.chats.iter().any(|info| info.id == id);
                 let gone = |chat: &&Chat| known(&self.overview, chat.id) && !known(&overview, chat.id);
                 let gone = self.chat.as_ref().filter(gone).map(|chat| chat.session.clone());
-                self.look_for_news(&overview, window);
+                self.look_for_news(&overview, window, cx);
                 self.overview = overview;
                 self.refresh_ai(window, cx);
                 if let Some(project) = self.wanted.take() {
@@ -787,6 +800,9 @@ impl Maisbot {
 
     pub fn open_chat(&mut self, session: String, chat: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.unseen.remove(&chat);
+        if let Some(tag) = self.shown.remove(&chat) {
+            cx.dismiss_system_notification(&tag).detach();
+        }
         let (same_vm, same) = self.chat.as_ref().map_or((false, false), |old| (old.session == session, old.id == chat));
         if !same {
             self.stop_reading(cx);

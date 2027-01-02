@@ -81,11 +81,16 @@ window.maisbot = (() => {
       return "null";
     },
     allow_news: async () => JSON.stringify(await globalThis.Notification?.requestPermission() ?? "denied"),
-    news: async (title, body) => {
+    // Whether the user clicked on it.
+    news: (title, body) => new Promise(resolve => {
       // Phones only allow this to installed pages and throw.
-      try { if (globalThis.Notification?.permission === "granted") new Notification(title, {body, icon: "/apple-touch-icon.png"}); } catch {}
-      return "null";
-    },
+      try {
+        if (globalThis.Notification?.permission !== "granted") return resolve("false");
+        const news = new Notification(title, {body, icon: "/apple-touch-icon.png"});
+        news.onclick = () => { focus(); news.close(); resolve("true"); };
+        news.onerror = () => resolve("false");
+      } catch { resolve("false"); }
+    }),
     state: () => ask("state"),
     // What is wrong with the addresses of the hub: keys of texts, each with its address.
     check: async () => {

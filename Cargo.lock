@@ -6874,6 +6874,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "block2 0.6.2",
  "console_error_panic_hook",
  "futures-channel",
  "futures-util",
@@ -6886,7 +6887,9 @@ dependencies = [
  "maisbot-pair",
  "maisbot-voice",
  "maisbot-webview",
- "notify-rust",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "serde",
  "serde_json",
  "similar",

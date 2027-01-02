@@ -132,8 +132,12 @@ access key stays in the hub; neither the VMs nor the AIs get it.
 ## Search, archive and notifications
 
 Search (Cmd+K or Ctrl+K) looks through all messages, answers and titles. A click
-opens the place in the chat. The archive is part of the search. When an AI in another chat is done, has a question or fails, you get a notification of your
-system and a dot in the list. You can switch the notifications off in the settings.
+opens the place in the chat. The archive is part of the search.
+
+When an AI in another chat is done, has a question or fails, you get a notification of your system and a dot in the list. A
+click on the notification opens the chat. This works in the app and in the browser while Maisbot is open; macOS and browsers
+ask for permission once. You can switch the notifications off in the settings. For messages to your phone there is a plugin
+under *Tools*.
 
 ## Voice
 
