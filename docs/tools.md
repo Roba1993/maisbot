@@ -25,7 +25,7 @@ the VM, and may do no more than that AI.
 
 ## Servers over SSH
 
-Agents can manage a computer of yours, such as a Synology. Under Tools choose *Add server over SSH* and enter the address as
+Agents can manage a computer of yours, such as a Synology. Under Tools choose *Add, Server over SSH* and enter the address as
 `admin@192.168.1.10`. Maisbot logs in with a password or with a key. Paste the private key, best one that only Maisbot uses,
 or have a new one made. If it has a passphrase, Maisbot asks for it once and stores the key without it.
 

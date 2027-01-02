@@ -12,9 +12,10 @@ use maisbot_api::{Network, Overview, Role, Size, Usage, UsageRow};
 
 use crate::{
     app::Maisbot,
+    entries::DETAILS,
     look::{LOOKS, SIZES, scaled},
     network::{Find, NetworkForm},
-    platform::{self, Settings},
+    platform,
     size::SizeForm,
     switches::Whose,
     text::Language,
@@ -31,6 +32,8 @@ pub enum Kind {
     Access,
     Connectors,
     Memory,
+    /// The hub itself: its addresses, its devices and the usage.
+    Server,
     Load,
     Find,
     Automations,
@@ -62,12 +65,13 @@ pub const PARTS: [(Part, &str); 6] = [
 ];
 
 /// The parts of the settings, with their names.
-pub const TABS: [(Kind, &str); 5] = [
+pub const TABS: [(Kind, &str); 6] = [
     (Kind::Settings, "general"),
     (Kind::Ais, "ais"),
     (Kind::Connectors, "connectors"),
     (Kind::Memory, "memory"),
     (Kind::Access, "access"),
+    (Kind::Server, "server"),
 ];
 
 pub struct Panel {
@@ -219,6 +223,7 @@ impl Panel {
             | Kind::Access
             | Kind::Connectors
             | Kind::Memory
+            | Kind::Server
             | Kind::Load
             | Kind::Find
             | Kind::Automations => page.into_any_element(),
@@ -422,108 +427,93 @@ impl Panel {
             .child(button.on_click(cx.listener(|this, _, _, cx| this.delete_panel(cx))))
             .child(div().text_sm().text_color(cx.theme().muted_foreground).child(language.get(hint)))
     }
+}
 
-    pub fn render_settings(
-        &self,
-        page: Stateful<Div>,
-        overview: &Overview,
-        language: Language,
-        settings: &Settings,
-        // Whether those of the hub work.
-        addresses: Div,
-        cx: &mut Context<Maisbot>,
-    ) -> Stateful<Div> {
-        let text = |key| language.get(key);
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let hint = |text: SharedString| div().text_sm().text_color(muted).child(text);
-        let section = |title: &'static str| v_flex().w_full().max_w(scaled(640.)).gap_2().child(div().child(text(title)));
+impl Maisbot {
+    /// What belongs to this app or browser alone.
+    pub fn render_general(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let text = |key| self.language.get(key);
+        let settings = &self.settings;
+        let buttons = |all: Vec<Button>| Some(h_flex().gap_1().flex_wrap().children(all).into_any_element());
+        let looks = LOOKS.iter().enumerate().map(|(ix, name)| {
+            let on = settings.look == *name || (ix == 0 && !LOOKS.contains(&settings.look.as_str()));
+            let button = Button::new(("look", ix)).small().selected(on).label(text(name));
+            button.on_click(cx.listener(move |this, _, window, cx| this.set_look(name, window, cx)))
+        });
+        let looks = buttons(looks.collect());
+        let sizes = SIZES.iter().map(|&size| {
+            let button = Button::new(("size", usize::from(size))).small().selected(size == settings.size());
+            let button = button.label(format!("{size} %"));
+            button.on_click(cx.listener(move |this, _, window, cx| this.set_size(size, window, cx)))
+        });
+        let sizes = buttons(sizes.collect());
+        let languages = Language::codes().enumerate().map(|(ix, code)| {
+            let on = code == self.language.code();
+            let button = Button::new(("speak", ix)).small().selected(on).label(Language::find(code).get("own_name"));
+            button.on_click(cx.listener(move |this, _, window, cx| this.set_language(Language::find(code), window, cx)))
+        });
+        let languages = buttons(languages.collect());
+        let news = Switch::new("news").checked(!settings.quiet);
+        let news = news.on_click(cx.listener(|this, on: &bool, _, cx| this.set_quiet(!on, cx))).into_any_element();
+        let look = vec![
+            self.setting(text("colors"), None, looks, cx),
+            self.setting(text("text_size"), None, sizes, cx),
+            self.setting(text("language_name"), None, languages, cx),
+        ];
+        let news = vec![self.setting(text("news_switch"), Some(text("news_hint")), Some(news), cx)];
+        Panel::page()
+            .gap_5()
+            .child(self.group(Some(text("appearance")), look, cx).max_w(scaled(DETAILS)))
+            .child(self.group(Some(text("news")), news, cx).max_w(scaled(DETAILS)))
+    }
+
+    /// What is the same for everybody who uses this hub.
+    pub fn render_hub(&self, panel: &Panel, cx: &mut Context<Self>) -> Stateful<Div> {
+        let text = |key| self.language.get(key);
+        let overview = self.overview();
         let devices = overview.devices.iter().map(|device| {
             let state = match device.max_vms {
                 Some(count) => format!("{} · {} {count} VMs", text("online"), text("at_most")),
                 None => text("offline").to_string(),
             };
-            h_flex().gap_2().child(div().child(device.name.clone())).child(hint(state.into()))
+            self.setting(device.name.clone(), Some(state.into()), None, cx)
         });
-        let usage = SPANS.iter().zip(&self.usage).map(|(days, rows)| {
-            let title = hint(format!("{} {days} {}", text("last_days"), text("days")).into());
-            let Some(rows) = rows else { return v_flex().child(title) };
+        let mut devices: Vec<_> = devices.collect();
+        if devices.is_empty() {
+            devices.push(self.hint(text("no_device"), cx));
+        }
+        devices.push(self.hint(format!("{} {}", overview.max_agents, text("agents_at_once")).into(), cx));
+        let muted = cx.theme().muted_foreground;
+        let usage = SPANS.iter().zip(&panel.usage).map(|(days, rows)| {
+            let title = format!("{} {days} {}", text("last_days"), text("days"));
+            let rows = rows.as_deref().unwrap_or_default();
             let sum = rows.iter().fold(Usage::default(), |sum, row| Usage {
                 input: sum.input + row.usage.input,
                 output: sum.output + row.usage.output,
             });
             let turns: u64 = rows.iter().map(|row| row.turns).sum();
             let line = |name: String, turns: u64, usage: Usage| {
+                let count = format!("{turns} {}", text(if turns == 1 { "tasks_one" } else { "tasks" }));
                 h_flex()
                     .w_full()
                     .gap_2()
-                    .text_sm()
                     .child(div().flex_1().min_w_0().truncate().child(name))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(muted)
-                            .child(format!("{turns} {}", text(if turns == 1 { "tasks_one" } else { "tasks" }))),
-                    )
-                    .child(div().flex_none().child(format!("{} → {}", short(usage.input), short(usage.output))))
+                    .child(div().flex_none().text_sm().text_color(muted).child(count))
+                    .child(div().flex_none().text_sm().child(format!("{} → {}", short(usage.input), short(usage.output))))
             };
-            v_flex()
-                .w_full()
-                .gap_1()
-                .child(title)
-                .children(rows.iter().map(|row| {
-                    let project = overview.projects.iter().find(|project| project.id == row.project);
-                    let name = project.map_or("?", |project| &project.name);
-                    let ai = if row.ai.is_empty() { text("deleted_ai") } else { row.ai.clone().into() };
-                    line(format!("{name} · {ai}"), row.turns, row.usage)
-                }))
-                .child(line(text("total").to_string(), turns, sum))
+            v_flex().w_full().gap_1().child(line(title, turns, sum)).children(rows.iter().map(|row| {
+                let project = overview.projects.iter().find(|project| project.id == row.project);
+                let name = project.map_or("?", |project| &project.name);
+                let ai = if row.ai.is_empty() { text("deleted_ai") } else { row.ai.clone().into() };
+                line(format!("{name} · {ai}"), row.turns, row.usage).pl_3().text_sm().text_color(muted)
+            }))
         });
-        let usage: Vec<_> = usage.collect();
-        let spoken = language.code();
-        let looks = LOOKS.iter().enumerate().map(|(ix, name)| {
-            let on = settings.look == *name || (ix == 0 && !LOOKS.contains(&settings.look.as_str()));
-            let button = Button::new(("look", ix)).small().selected(on).label(text(name));
-            button.on_click(cx.listener(move |this, _, window, cx| this.set_look(name, window, cx)))
-        });
-        let looks: Vec<_> = looks.collect();
-        let sizes = SIZES.iter().map(|&size| {
-            let button = Button::new(("size", usize::from(size))).small().selected(size == settings.size());
-            let button = button.label(format!("{size} %"));
-            button.on_click(cx.listener(move |this, _, window, cx| this.set_size(size, window, cx)))
-        });
-        let sizes: Vec<_> = sizes.collect();
-        let languages = Language::codes().enumerate().map(|(ix, code)| {
-            let button = Button::new(("speak", ix)).small().selected(code == spoken).label(Language::find(code).get("own_name"));
-            button.on_click(cx.listener(move |this, _, window, cx| this.set_language(Language::find(code), window, cx)))
-        });
-        let languages: Vec<_> = languages.collect();
-        page.child(
-            section("appearance")
-                .child(h_flex().gap_2().children(looks))
-                .child(hint(text("text_size")))
-                .child(h_flex().flex_wrap().gap_2().children(sizes))
-                .child(hint(text("language_name")))
-                .child(h_flex().gap_2().children(languages)),
-        )
-        .child(
-            section("news")
-                .child(
-                    Switch::new("news")
-                        .checked(!settings.quiet)
-                        .label(text("news_switch"))
-                        .on_click(cx.listener(|this, on: &bool, _, cx| this.set_quiet(!on, cx))),
-                )
-                .child(hint(text("news_hint"))),
-        )
-        .child(
-            section("devices")
-                .children(devices)
-                .when(overview.devices.is_empty(), |list| list.child(hint(text("no_device"))))
-                .child(hint(format!("{} {}", overview.max_agents, text("agents_at_once")).into())),
-        )
-        .child(addresses)
-        .child(section("usage").child(hint(text("usage_hint"))).children(usage))
+        let usage = self.group(Some(text("usage")), usage.collect(), cx).child(self.hint(text("usage_hint"), cx));
+        Panel::page()
+            .gap_5()
+            .child(self.render_addresses(cx).max_w(scaled(DETAILS)))
+            .child(self.group(Some(text("vm_devices")), devices, cx).max_w(scaled(DETAILS)))
+            .child(usage.max_w(scaled(DETAILS)))
     }
 }
 

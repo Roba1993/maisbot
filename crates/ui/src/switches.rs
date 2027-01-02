@@ -150,11 +150,12 @@ impl Maisbot {
         self.project(project).is_some_and(|project| project.role >= Role::Owner)
     }
 
-    /// The usual state of a tool, for the settings.
-    pub fn usual_switch(&self, tool: &str, cx: &mut Context<Self>) -> Option<Switch> {
+    /// The usual state of a tool, for the settings. It can be there twice, in the list and beside the details.
+    pub fn usual_switch(&self, place: &str, tool: &str, cx: &mut Context<Self>) -> Option<Switch> {
         let tool = self.overview().tools.iter().find(|known| known.id == tool)?;
         let id = tool.id.clone();
-        let switch = Switch::new(SharedString::from(format!("switch-{id}"))).checked(tool.on).disabled(self.send.is_none());
+        let switch =
+            Switch::new(SharedString::from(format!("switch-{place}-{id}"))).checked(tool.on).disabled(self.send.is_none());
         Some(switch.on_click(cx.listener(move |this, on: &bool, _, _| {
             let call = Call::Switch { scope: Scope::Usual, tool: id.clone(), on: Some(*on) };
             this.call(call, Pending::Nothing);

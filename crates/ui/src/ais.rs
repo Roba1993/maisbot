@@ -7,13 +7,15 @@ use gpui_kit::component::{
     input::{Input, InputState},
     label::Label,
     menu::{DropdownMenu as _, PopupMenuItem},
+    switch::Switch,
     v_flex,
 };
-use gpui_kit::{prelude::*, *};
+use gpui_kit::{assets::IconName, prelude::*, *};
 use maisbot_api::{Account, Agent, Ai, AiLogin, CLAUDE, CODEX, Call, Limit, LoginWay, Model, PROOF_NEEDED, Reply};
 
 use crate::{
     app::{Maisbot, Pending},
+    entries::{Details, Draft, Drafts, Entry, Page},
     look::scaled,
     panels::{Kind, length},
     platform,
@@ -22,8 +24,15 @@ use crate::{
 /// Providers with hundreds of models would fill the menu, so the user picks from more than this.
 const FEW: usize = 20;
 
+/// Model servers that many people have, with the port that each uses by itself. The hub is usually in a container.
+const SERVERS: [(&str, &str); 3] = [
+    ("Ollama", "http://host.docker.internal:11434"),
+    ("LM Studio", "http://host.docker.internal:1234"),
+    ("llama.cpp", "http://host.docker.internal:8080"),
+];
+
 pub struct AisView {
-    edit: Option<Edit>,
+    drafts: Drafts<Edit>,
     /// The code from the page of a provider.
     pub code: Entity<InputState>,
     /// An API key for Codex, as long as its field is open.
@@ -35,6 +44,11 @@ pub struct AisView {
 }
 
 struct Edit {
+    key: usize,
+    /// As the hub has it.
+    stored: Ai,
+    /// What was in the fields at the beginning.
+    before: Vec<String>,
     ai: Ai,
     name: Entity<InputState>,
     address: Entity<InputState>,
@@ -49,11 +63,38 @@ struct Edit {
     confirm: bool,
 }
 
-/// An answer that belongs to this page.
+impl Edit {
+    fn typed(&self, cx: &App) -> Vec<String> {
+        let all = [&self.name, &self.address, &self.secret, &self.context, &self.model];
+        all.map(|input| input.read(cx).value().to_string()).into()
+    }
+}
+
+impl Draft for Edit {
+    fn id(&self) -> &str {
+        &self.ai.id
+    }
+
+    fn key(&self) -> usize {
+        self.key
+    }
+
+    fn is_changed(&self, cx: &App) -> bool {
+        let same = self.ai.models == self.stored.models && self.ai.standard == self.stored.standard;
+        self.ai.id.is_empty() || !same || self.typed(cx) != self.before
+    }
+
+    fn rest(&mut self) {
+        (self.busy, self.confirm) = (false, false);
+    }
+}
+
+/// An answer that belongs to this page, with the key of what was open.
 #[derive(Clone, Copy)]
 pub enum Wanted {
-    Closed,
-    Models,
+    Saved(usize),
+    Deleted(usize),
+    Models(usize),
     Nothing,
 }
 
@@ -65,11 +106,12 @@ fn limit_line(limit: &Limit) -> String {
 impl AisView {
     pub fn new(window: &mut Window, cx: &mut Context<Maisbot>) -> Self {
         let code = cx.new(|cx| InputState::new(window, cx));
-        Self { edit: None, code, key: None, leaving: None, opening: None }
+        Self { drafts: Drafts::default(), code, key: None, leaving: None, opening: None }
     }
 
-    pub fn close(&mut self) {
-        (self.edit, self.key, self.leaving) = (None, None, None);
+    /// Forgets everything that was typed.
+    pub fn clear(&mut self) {
+        (self.drafts, self.key, self.leaving, self.opening) = (Drafts::default(), None, None, None);
     }
 }
 
@@ -89,21 +131,37 @@ impl Maisbot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let edit = &mut self.ais.edit;
+        let drafts = &mut self.ais.drafts;
         match (wanted, result) {
             (_, Err(error)) if error == PROOF_NEEDED => {
                 self.ais_idle();
                 self.call_with_passkey(call.clone(), Pending::Ais(wanted, Box::new(call)), window, cx);
             }
-            (_, Err(error)) => {
-                if let Some(edit) = edit {
-                    (edit.busy, edit.confirm) = (false, false);
+            (wanted, Err(error)) => {
+                let (Wanted::Saved(key) | Wanted::Deleted(key) | Wanted::Models(key)) = wanted else {
+                    self.error = Some(self.language.get(&error));
+                    return cx.notify();
+                };
+                if let Some(edit) = drafts.by_key(key) {
+                    edit.rest();
                 }
                 self.error = Some(self.language.get(&error));
             }
-            (Wanted::Closed, Ok(_)) => *edit = None,
-            (Wanted::Models, Ok(Reply::Models(names))) => {
-                if let Some(edit) = edit {
+            (Wanted::Deleted(key), Ok(_)) => {
+                drafts.drop(key);
+                self.open_first_ai(window, cx);
+            }
+            (Wanted::Saved(key), Ok(Reply::Created(id))) => {
+                if let Some(edit) = drafts.by_key(key) {
+                    edit.busy = false;
+                    edit.ai.id.clone_from(&id);
+                    edit.ai.secret |= !edit.secret.read(cx).value().is_empty();
+                    edit.secret.update(cx, |state, cx| state.set_value("", window, cx));
+                    (edit.stored, edit.before) = (edit.ai.clone(), edit.typed(cx));
+                }
+            }
+            (Wanted::Models(key), Ok(Reply::Models(names))) => {
+                if let Some(edit) = drafts.by_key(key) {
                     (edit.busy, edit.found) = (false, Some(names.len()));
                     let few = names.len() <= FEW;
                     let old = std::mem::take(&mut edit.ai.models);
@@ -127,7 +185,7 @@ impl Maisbot {
     }
 
     pub fn ais_idle(&mut self) {
-        if let Some(edit) = &mut self.ais.edit {
+        if let Some(edit) = &mut self.ais.drafts.open {
             edit.busy = false;
         }
     }
@@ -136,7 +194,10 @@ impl Maisbot {
         let mut input =
             |text: String, hint: &'static str| cx.new(|cx| InputState::new(window, cx).default_value(text).placeholder(hint));
         let context = ai.context.map(|count| count.to_string()).unwrap_or_default();
-        let edit = Edit {
+        let mut edit = Edit {
+            key: self.ais.drafts.next_key(),
+            stored: ai.clone(),
+            before: Vec::new(),
             name: input(ai.name.clone(), "Ollama"),
             address: input(ai.address.clone().unwrap_or_default(), "http://host.docker.internal:11434"),
             secret: input(String::new(), ""),
@@ -148,14 +209,47 @@ impl Maisbot {
             confirm: false,
         };
         edit.secret.update(cx, |state, cx| state.set_masked(true, window, cx));
+        edit.before = edit.typed(cx);
         self.error = None;
-        self.ais.close();
-        self.ais.edit = Some(edit);
+        (self.ais.key, self.ais.leaving) = (None, None);
+        self.ais.drafts.show(edit, cx);
         cx.notify();
     }
 
+    /// Shows the details of an AI, with what was typed there before.
+    pub fn open_ai(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ais.drafts.take_up(|edit| edit.ai.id == id, cx) {
+            (self.ais.key, self.ais.leaving) = (None, None);
+            return cx.notify();
+        }
+        if let Some(ai) = self.overview().ais.iter().find(|ai| ai.id == id).cloned() {
+            self.edit_ai(ai, window, cx);
+        }
+    }
+
+    /// Something is always open beside the list. A narrow window begins with the list.
+    pub fn open_first_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ais.drafts.put_away(cx);
+        if let Some(id) = self.overview().ais.first().map(|ai| ai.id.clone()) {
+            self.open_ai(&id, window, cx);
+        }
+        self.ais.drafts.details = false;
+    }
+
+    /// Takes over what the hub tells about the open AI, unless the user is changing it.
+    pub fn refresh_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.ais.drafts.open.as_ref().filter(|edit| !edit.busy && !edit.is_changed(cx)) else { return };
+        let Some(ai) = self.overview().ais.iter().find(|ai| ai.id == edit.ai.id) else { return };
+        let parts = |ai: &Ai| (ai.name.clone(), ai.address.clone(), ai.context, ai.secret, ai.standard.clone(), ai.usual.clone());
+        if parts(ai) != parts(&edit.stored) || ai.models != edit.stored.models {
+            let (ai, details) = (ai.clone(), self.ais.drafts.details);
+            self.edit_ai(ai, window, cx);
+            self.ais.drafts.details = details;
+        }
+    }
+
     fn change_ai(&mut self, change: impl FnOnce(&mut Ai), cx: &mut Context<Self>) {
-        if let Some(edit) = &mut self.ais.edit {
+        if let Some(edit) = &mut self.ais.drafts.open {
             change(&mut edit.ai);
         }
         cx.notify();
@@ -163,7 +257,11 @@ impl Maisbot {
 
     /// Takes over what was typed. Nothing if a field is wrong.
     fn read_ai(&mut self, cx: &mut Context<Self>) -> Option<(Ai, Option<String>)> {
-        let edit = self.ais.edit.as_mut()?;
+        // Its switch works at once, and may have been used since.
+        let id = self.ais.drafts.open.as_ref()?.ai.id.clone();
+        let enabled = self.overview().ais.iter().find(|known| known.id == id).map(|known| known.enabled);
+        let edit = self.ais.drafts.open.as_mut()?;
+        edit.ai.enabled = enabled.unwrap_or(edit.ai.enabled);
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
         if edit.ai.is_own() {
             edit.ai.name = read(&edit.name);
@@ -181,22 +279,22 @@ impl Maisbot {
 
     fn save_ai(&mut self, cx: &mut Context<Self>) {
         let Some((ai, secret)) = self.read_ai(cx) else { return };
-        if let Some(edit) = &mut self.ais.edit {
-            edit.busy = true;
-        }
-        self.manage(Call::SaveAi { ai, secret }, Wanted::Closed, cx);
+        let Some(edit) = &mut self.ais.drafts.open else { return };
+        edit.busy = true;
+        let wanted = Wanted::Saved(edit.key);
+        self.manage(Call::SaveAi { ai, secret }, wanted, cx);
     }
 
     fn find_models(&mut self, cx: &mut Context<Self>) {
         let Some((ai, secret)) = self.read_ai(cx) else { return };
-        if let Some(edit) = &mut self.ais.edit {
-            (edit.busy, edit.found) = (true, None);
-        }
-        self.manage(Call::FindModels { ai, secret }, Wanted::Models, cx);
+        let Some(edit) = &mut self.ais.drafts.open else { return };
+        (edit.busy, edit.found) = (true, None);
+        let wanted = Wanted::Models(edit.key);
+        self.manage(Call::FindModels { ai, secret }, wanted, cx);
     }
 
     fn add_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = &mut self.ais.edit else { return };
+        let Some(edit) = &mut self.ais.drafts.open else { return };
         let name = edit.model.read(cx).value().trim().to_owned();
         if name.is_empty() {
             return;
@@ -210,12 +308,12 @@ impl Maisbot {
     }
 
     fn delete_ai(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = &mut self.ais.edit else { return };
+        let Some(edit) = &mut self.ais.drafts.open else { return };
         cx.notify();
         if std::mem::replace(&mut edit.confirm, true) {
             edit.busy = true;
-            let id = edit.ai.id.clone();
-            self.manage(Call::DeleteAi { id }, Wanted::Closed, cx);
+            let (id, wanted) = (edit.ai.id.clone(), Wanted::Deleted(edit.key));
+            self.manage(Call::DeleteAi { id }, wanted, cx);
         }
     }
 
@@ -253,74 +351,103 @@ impl Maisbot {
         }
     }
 
-    pub fn render_ais(&self, page: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
-        if let Some(edit) = &self.ais.edit {
-            return self.render_ai(page, edit, cx);
-        }
+    /// What to know about an AI at first sight.
+    fn ai_state(&self, ai: &Ai) -> SharedString {
         let text = |key| self.language.get(key);
-        let manages = self.overview().manages_ais;
-        let cards: Vec<_> = self.overview().ais.iter().map(|ai| self.render_card(ai, manages, cx)).collect();
-        let add = manages.then(|| {
-            let new = Ai { enabled: true, ..Default::default() };
-            let button = Button::new("ai-add").small().label(text("add_ai"));
-            let button = button.on_click(cx.listener(move |this, _, window, cx| this.edit_ai(new.clone(), window, cx)));
-            v_flex().w_full().gap_1().items_start().child(button).child(self.hint(text("add_ai_hint"), cx))
-        });
-        page.child(
-            v_flex()
-                .w_full()
-                .max_w(scaled(640.))
-                .gap_3()
-                .child(self.hint(text(if manages { "ais_hint" } else { "ais_not_yours" }), cx))
-                .children(cards)
-                .children(add),
-        )
-    }
-
-    /// One AI with its login and limits.
-    fn render_card(&self, ai: &Ai, manages: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let text = |key| self.language.get(key);
-        let name = |part: &str| SharedString::from(format!("ai-{part}-{}", ai.id));
-        let state = match &ai.account {
-            _ if !ai.enabled => text("off").to_string(),
-            Account::LoggedOut => text("not_logged_in").to_string(),
+        match &ai.account {
+            _ if !ai.enabled => text("switched_off"),
+            Account::LoggedOut => text("not_logged_in"),
             Account::LoggedIn { name, plan } => {
                 let parts = [text("logged_in").to_string(), name.clone(), plan.clone()];
-                parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+                parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ").into()
             }
-            Account::Unknown if ai.is_own() => ai.address.clone().unwrap_or_default(),
-            Account::Unknown => text("agents_starting").to_string(),
-        };
-        let shown = ai.models.iter().filter(|model| model.shown).count();
-        let count = format!("{shown} {}", text(if shown == 1 { "models_one" } else { "models_many" }));
-        let known = ai.clone();
-        let edit = manages.then(|| {
-            let button = Button::new(name("edit")).small().label(text("edit"));
-            button.on_click(cx.listener(move |this, _, window, cx| this.edit_ai(known.clone(), window, cx)))
-        });
-        let leave = (manages && matches!(ai.account, Account::LoggedIn { .. }) && ai.login.is_none()).then(|| {
-            let sure = self.ais.leaving.as_ref() == Some(&ai.id);
+            Account::Unknown if ai.is_own() => ai.address.clone().unwrap_or_default().into(),
+            Account::Unknown => text("agents_starting"),
+        }
+    }
+
+    pub fn render_ais(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let text = |key| self.language.get(key);
+        let (manages, drafts) = (self.overview().manages_ais, &self.ais.drafts);
+        let mut entries = Vec::new();
+        for ai in &self.overview().ais {
             let id = ai.id.clone();
-            let button = Button::new(name("leave")).small().ghost().label(text(if sure { "logout_really" } else { "logout" }));
-            button.on_click(cx.listener(move |this, _, _, cx| this.log_out_ai(id.clone(), cx)))
+            let entry = Entry {
+                icon: if ai.is_own() { IconName::Server } else { IconName::Bot },
+                name: ai.name.clone().into(),
+                about: self.ai_state(ai),
+                selected: !narrow && drafts.open.as_ref().is_some_and(|open| open.ai.id == ai.id),
+                changed: drafts.is_changed(&ai.id, cx),
+                side: manages.then(|| self.ai_switch("list", ai, cx).into_any_element()),
+            };
+            let click = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.open_ai(&id, window, cx);
+            entries.push(self.render_entry(SharedString::from(format!("ai-{}", ai.id)), entry, click, cx));
+        }
+        for new in drafts.new_ones() {
+            let (key, name) = (new.key, new.name.read(cx).value());
+            let entry = Entry {
+                icon: IconName::Server,
+                name: if name.is_empty() { text("new_ai") } else { name },
+                about: text("not_saved"),
+                selected: !narrow && drafts.is_open(key),
+                changed: true,
+                side: None,
+            };
+            let click = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                this.ais.drafts.take_up(|edit| edit.key == key, cx);
+            };
+            entries.push(self.render_entry(("new-ai", key), entry, click, cx));
+        }
+        let add = manages.then(|| {
+            let maisbot = cx.entity().downgrade();
+            let (own, other) = (text("own_server"), text("any_server"));
+            let button = Button::new("ai-add").small().icon(IconName::Plus).label(text("add_new")).dropdown_caret(true);
+            let menu = button.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let item = |label: SharedString, name: &'static str, address: &'static str| {
+                    let maisbot = maisbot.clone();
+                    PopupMenuItem::new(label).icon(IconName::Server).on_click(move |_, window, cx| {
+                        let address = Some(address.to_owned()).filter(|address| !address.is_empty());
+                        let new = Ai { enabled: true, name: name.into(), address, ..Default::default() };
+                        _ = maisbot.update(cx, |this, cx| this.edit_ai(new, window, cx));
+                    })
+                };
+                let menu = SERVERS
+                    .iter()
+                    .fold(menu.label(own.clone()), |menu, (name, address)| menu.item(item((*name).into(), name, address)));
+                menu.item(item(other.clone(), "", ""))
+            });
+            menu.into_any_element()
         });
-        let head = h_flex()
-            .w_full()
-            .gap_2()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().child(ai.name.clone()))
-                    .child(self.hint(format!("{state} · {count}").into(), cx)),
-            )
-            .children(leave)
-            .children(edit);
+        let page = Page {
+            name: text("ais"),
+            add,
+            entries,
+            hint: Some(text(if manages { "ais_hint" } else { "ais_not_yours" })),
+            details: drafts.open.as_ref().map(|edit| self.render_ai(edit, manages, cx)),
+            back: drafts.details.then_some(|this| this.ais.drafts.details = false),
+        };
+        self.render_page(page, narrow, cx)
+    }
+
+    /// Works at once, without the button to save.
+    fn ai_switch(&self, place: &'static str, ai: &Ai, cx: &mut Context<Self>) -> Switch {
+        let known = ai.clone();
+        let switch = Switch::new(SharedString::from(format!("ai-on-{place}-{}", ai.id))).checked(ai.enabled);
+        switch.disabled(self.send.is_none()).on_click(cx.listener(move |this, on: &bool, _, cx| {
+            let ai = Ai { enabled: *on, ..known.clone() };
+            this.manage(Call::SaveAi { ai, secret: None }, Wanted::Nothing, cx);
+        }))
+    }
+
+    /// The login and the limits of an AI, as the hub tells them.
+    fn render_account(&self, ai: &Ai, cx: &mut Context<Self>) -> Option<Div> {
+        let text = |key| self.language.get(key);
         let login = match &ai.login {
-            Some(login) if manages => Some(self.render_login_steps(ai, login, cx)),
-            _ if manages && ai.enabled && ai.account == Account::LoggedOut => Some(self.render_login_ways(ai, cx)),
+            Some(login) => Some(self.render_login_steps(ai, login, cx)),
+            _ if ai.enabled && ai.account == Account::LoggedOut => Some(self.render_login_ways(ai, cx)),
             _ => None,
         };
+        let login = login.filter(|_| self.overview().manages_ais);
         let agent = match ai.id.as_str() {
             CLAUDE => Some(Agent::Claude),
             CODEX => Some(Agent::Codex),
@@ -328,19 +455,9 @@ impl Maisbot {
         };
         let limits = self.overview().limits.iter().filter(|limit| Some(limit.agent) == agent && ai.is_ready());
         let limits: Vec<_> = limits.map(|limit| self.render_limit(limit, cx)).collect();
-        v_flex()
-            // Two logins can be open at once, and their buttons must not be taken for each other.
-            .id(name("card"))
-            .w_full()
-            .p_3()
-            .gap_3()
-            .items_start()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded_md()
-            .child(head)
-            .children(login)
-            .children(limits)
+        let limits = (!limits.is_empty()).then(|| self.group(Some(text("ai_limits")), limits, cx));
+        let login = login.map(|login| self.group(Some(text("login_name")), vec![login], cx));
+        (login.is_some() || limits.is_some()).then(|| v_flex().w_full().gap_5().children(login).children(limits))
     }
 
     fn render_limit(&self, limit: &Limit, cx: &Context<Self>) -> Div {
@@ -463,16 +580,38 @@ impl Maisbot {
             .children(input)
     }
 
-    fn render_ai(&self, page: Stateful<Div>, edit: &Edit, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_ai(&self, edit: &Edit, manages: bool, cx: &mut Context<Self>) -> Details {
         let text = |key| self.language.get(key);
         let ai = &edit.ai;
         let own = ai.is_own();
+        let known = self.overview().ais.iter().find(|known| known.id == ai.id);
+        let leave = known.filter(|ai| manages && matches!(ai.account, Account::LoggedIn { .. }) && ai.login.is_none());
+        let leave = leave.map(|ai| {
+            let sure = self.ais.leaving.as_ref() == Some(&ai.id);
+            let id = ai.id.clone();
+            let button = Button::new("ai-leave").small().ghost().label(text(if sure { "logout_really" } else { "logout" }));
+            button.on_click(cx.listener(move |this, _, _, cx| this.log_out_ai(id.clone(), cx))).into_any_element()
+        });
+        let switch = known.filter(|_| manages).map(|ai| self.ai_switch("open", ai, cx).into_any_element());
+        let name = match known {
+            Some(ai) => ai.name.clone().into(),
+            None => text("new_ai"),
+        };
+        let head = |body: AnyElement| Details {
+            name,
+            about: known.map(|ai| self.ai_state(ai)),
+            side: leave.into_iter().chain(switch).collect(),
+            body,
+        };
+        let account = known.and_then(|ai| self.render_account(ai, cx));
+        if !manages {
+            return head(v_flex().w_full().children(account).into_any_element());
+        }
         let field = |state: &Entity<InputState>, label: &'static str, hint: Option<&'static str>| {
             let input = Input::new(state).aria_label(text(label));
             let hint = hint.map(|hint| self.hint(text(hint), cx));
             v_flex().w_full().gap_1().child(text(label)).child(input).children(hint)
         };
-        let title = (!own).then(|| div().text_lg().child(ai.name.clone()));
         let fields = own.then(|| {
             let key = if ai.secret { "key_kept" } else { "ai_key_hint" };
             v_flex()
@@ -483,11 +622,6 @@ impl Maisbot {
                 .child(field(&edit.secret, "key", Some(key)))
                 .child(field(&edit.context, "context", Some("context_hint")))
         });
-        let state = [(true, "on"), (false, "off")].into_iter().enumerate().map(|(ix, (on, label))| {
-            let button = Button::new(("ai-enabled", ix)).small().selected(ai.enabled == on).label(text(label));
-            button.on_click(cx.listener(move |this, _, _, cx| this.change_ai(|ai| ai.enabled = on, cx)))
-        });
-        let state: Vec<_> = state.collect();
 
         let find = own.then(|| {
             let button = Button::new("ai-find").small().disabled(edit.busy).label(text("find_models"));
@@ -511,19 +645,18 @@ impl Maisbot {
             }))
         });
         let models: Vec<_> = models.collect();
-        let add = Button::new("ai-model-add").small().label(text("add"));
+        let add = Button::new("ai-model-add").small().label(text("add_new"));
         let add = add.on_click(cx.listener(|this, _, window, cx| this.add_model(window, cx)));
         let input = Input::new(&edit.model).small().aria_label(text("add_model"));
-        let models = v_flex()
+        let offered = v_flex()
             .w_full()
             .gap_2()
-            .child(h_flex().gap_2().child(text("models")).children(find))
+            .child(self.setting(text("models_offered"), Some(text("models_hint")), find.map(IntoElement::into_any_element), cx))
             .children(found)
             .when(models.is_empty(), |list| list.child(self.hint(text("no_models"), cx)))
-            .child(h_flex().gap_2().flex_wrap().children(models))
-            .child(self.hint(text("models_hint"), cx))
-            .child(h_flex().w_full().gap_2().child(div().w(scaled(280.)).child(input)).child(add))
-            .child(self.hint(text("add_model"), cx));
+            .child(h_flex().gap_2().flex_wrap().children(models));
+        let more = h_flex().gap_2().child(div().w(scaled(220.)).child(input)).child(add);
+        let more = self.setting(text("more_model"), Some(text("add_model")), Some(more.into_any_element()), cx);
 
         let chosen = ai.preferred().map(|model| model.name.clone());
         let standard = ai.models.iter().filter(|model| model.shown || Some(&model.name) == chosen.as_ref()).map(|model| {
@@ -534,9 +667,6 @@ impl Maisbot {
         });
         let standard: Vec<_> = standard.collect();
         let label = ai.preferred().map_or(text("choose a model"), |model| model.label.clone().into());
-        let row = |label, buttons: Vec<Button>| {
-            v_flex().w_full().gap_1().child(text(label)).child(h_flex().gap_2().flex_wrap().children(buttons))
-        };
         let standard = (!standard.is_empty()).then(|| {
             let maisbot = cx.entity().downgrade();
             let button = Button::new("ai-standard").small().label(label).dropdown_caret(true);
@@ -549,34 +679,44 @@ impl Maisbot {
                     }))
                 })
             });
-            v_flex().w_full().items_start().gap_1().child(text("standard_model")).child(menu)
+            self.setting(text("standard_model"), Some(text("standard_model_hint")), Some(menu.into_any_element()), cx)
         });
+        let models = self.group(Some(text("models")), [Some(offered), standard, Some(more)].into_iter().flatten().collect(), cx);
 
-        let save = Button::new("ai-save").small().primary().disabled(edit.busy).label(text("save"));
+        let changed = edit.is_changed(cx);
+        let save = Button::new("ai-save").small().primary().disabled(edit.busy || !changed).label(text("save"));
         let save = save.on_click(cx.listener(|this, _, _, cx| this.save_ai(cx)));
-        let back = Button::new("ai-back").small().label(text("back")).on_click(cx.listener(|this, _, _, cx| {
-            this.error = None;
-            this.ais.close();
-            cx.notify();
-        }));
+        let undo = changed.then(|| {
+            let button = Button::new("ai-undo").small().ghost().disabled(edit.busy).label(text("discard"));
+            button.on_click(cx.listener(|this, _, window, cx| this.discard_ai(window, cx)))
+        });
         let delete = (own && !ai.id.is_empty()).then(|| {
             let label = if edit.confirm { "delete_really" } else { "delete" };
             let button = Button::new("ai-delete").small().danger().disabled(edit.busy).label(text(label));
             button.on_click(cx.listener(|this, _, _, cx| this.delete_ai(cx)))
         });
-        page.child(
-            v_flex()
-                .w_full()
-                .max_w(scaled(640.))
-                .gap_4()
-                .children(title)
-                .children(fields)
-                .child(models)
-                .children(standard)
-                .child(row("state_name", state))
-                .child(h_flex().w_full().gap_2().child(save).child(back).child(div().flex_1()).children(delete))
-                .when(edit.busy, |page| page.child(self.hint(text("trying"), cx))),
-        )
+        let body = v_flex()
+            .w_full()
+            .gap_5()
+            .children(account)
+            .children(fields)
+            .child(models)
+            .child(h_flex().w_full().gap_2().child(save).children(undo).child(div().flex_1()).children(delete))
+            .when(edit.busy, |page| page.child(self.hint(text("trying"), cx)));
+        head(body.into_any_element())
+    }
+
+    /// Goes back to what is stored.
+    fn discard_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, id)) = self.ais.drafts.open.as_ref().map(|edit| (edit.key, edit.ai.id.clone())) else { return };
+        self.ais.drafts.drop(key);
+        self.error = None;
+        if id.is_empty() {
+            self.open_first_ai(window, cx)
+        } else {
+            self.open_ai(&id, window, cx)
+        }
+        cx.notify();
     }
 
     /// Says what is missing before messages can be answered, with a way to change it.
@@ -587,9 +727,15 @@ impl Maisbot {
             Some(ai) if ai.account == Account::LoggedOut => text("ai_logged_out").replace("{}", &ai.name),
             Some(_) => return None,
         };
+        let wanted = ai.map(|ai| ai.id.clone());
         let button = self.overview().manages_ais.then(|| {
             let button = Button::new("missing-login").small().primary().label(text("login_do"));
-            button.on_click(cx.listener(|this, _, window, cx| this.open_panel(Kind::Ais, window, cx)))
+            button.on_click(cx.listener(move |this, _, window, cx| {
+                this.open_panel(Kind::Ais, window, cx);
+                if let Some(id) = &wanted {
+                    this.open_ai(id, window, cx);
+                }
+            }))
         });
         Some(h_flex().gap_2().flex_wrap().child(self.hint(hint.into(), cx)).children(button))
     }

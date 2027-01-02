@@ -59,7 +59,7 @@ your network.
 
 If an address cannot work, Maisbot does not start, and the log says why. Before the first passkey, the page in the browser also
 checks both addresses. It only says something if it finds a mistake, such as a proxy that does not pass on WebSockets. The
-settings of the interface and the app show the result at any time, under *General, Addresses of the server*.
+settings of the interface and the app show the result at any time, under *Settings, Server*.
 
 ## Lost passkeys
 

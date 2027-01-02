@@ -6,9 +6,10 @@ use gpui_kit::component::{
     clipboard::Clipboard,
     h_flex,
     input::{Editor, EditorState, Input, InputState, Textarea, TextareaState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
-use gpui_kit::{prelude::*, *};
+use gpui_kit::{assets::IconName, prelude::*, *};
 use maisbot_api::{
     AskWhen, Call, Connector, ConnectorTarget, LogLine, Reply, Role, Server, ServerCheck, ServerRun, ServerSecrets, ServerState,
     Sudo, ToolInfo, WEB,
@@ -17,6 +18,7 @@ use maisbot_api::{
 use crate::{
     access::ago,
     app::{Maisbot, Pending},
+    entries::{Details, Draft, Drafts, Entry, Page},
     look::scaled,
 };
 
@@ -26,13 +28,30 @@ const ASK: [(AskWhen, &str); 3] =
 /// What the hub says if a pasted key needs its passphrase.
 const LOCKED: &str = "the key has a passphrase; enter it too";
 
+/// How the kinds of tools look in the list.
+fn kind(target: &ConnectorTarget) -> (IconName, &'static str) {
+    match target {
+        ConnectorTarget::Http(_) => (IconName::Plug, "MCP"),
+        ConnectorTarget::Command(_) => (IconName::Plug, "MCP · VM"),
+        ConnectorTarget::Hub => (IconName::Bot, "Maisbot"),
+        ConnectorTarget::Plugin(_) => (IconName::Puzzle, "Plugin"),
+        ConnectorTarget::Server(_) => (IconName::Server, "SSH"),
+    }
+}
+
 #[derive(Default)]
 pub struct ConnectorsView {
     pub list: Option<Vec<Connector>>,
-    edit: Option<Edit>,
+    /// Without an open one it is the web search.
+    drafts: Drafts<Edit>,
 }
 
 struct Edit {
+    key_here: usize,
+    /// As the hub has it.
+    stored: Connector,
+    /// What was in the fields at the beginning.
+    before: Vec<String>,
     connector: Connector,
     name: Entity<InputState>,
     target: Entity<InputState>,
@@ -51,6 +70,8 @@ struct Edit {
     /// What ran on a server, and what the hub found there.
     runs: Vec<ServerRun>,
     check: Option<ServerCheck>,
+    /// Number of the check that runs. It may take long, so everything else can go on.
+    checking: Option<usize>,
     /// What the server answered when it was tried.
     tools: Option<Vec<ToolInfo>>,
     busy: bool,
@@ -60,14 +81,50 @@ struct Edit {
     confirm: bool,
 }
 
-/// An answer that belongs to this page.
+impl Edit {
+    fn typed(&self, cx: &App) -> Vec<String> {
+        let lines = [&self.name, &self.target, &self.secret, &self.passphrase, &self.sudo];
+        let mut all: Vec<_> = lines.iter().map(|input| input.read(cx).value().to_string()).collect();
+        all.push(self.key.read(cx).value().to_string());
+        all.extend(self.source.as_ref().map(|source| source.read(cx).value().to_string()));
+        all
+    }
+}
+
+impl Draft for Edit {
+    fn id(&self) -> &str {
+        &self.connector.id
+    }
+
+    fn key(&self) -> usize {
+        self.key_here
+    }
+
+    fn is_changed(&self, cx: &App) -> bool {
+        let (now, old) = (&self.connector, &self.stored);
+        // The address and the source are in the fields.
+        let way = |connector: &Connector| match &connector.target {
+            ConnectorTarget::Server(server) => Some((server.password, server.sudo)),
+            _ => None,
+        };
+        let same = (&now.project, now.ask, way(now)) == (&old.project, old.ask, way(old));
+        now.id.is_empty() || !same || self.typed(cx) != self.before
+    }
+
+    fn rest(&mut self) {
+        (self.busy, self.confirm, self.replace, self.checking) = (false, false, false, None);
+    }
+}
+
+/// An answer that belongs to this page. New entries have no id yet, so they are known by their key.
 pub enum Wanted {
     List,
-    Saved,
-    Deleted,
+    Saved(usize),
+    Deleted(usize),
     Tools(String),
     Log(String),
-    Server(String),
+    /// With the number of the check.
+    Server(usize),
     Runs(String),
     Link(String),
     Login(String),
@@ -78,9 +135,29 @@ impl Maisbot {
         self.call(Call::Connectors, Pending::Connectors(Wanted::List));
     }
 
-    pub fn open_connectors(&mut self) {
-        self.connectors.edit = None;
+    pub fn open_connectors(&mut self, cx: &App) {
+        self.connectors.drafts.put_away(cx);
+        self.connectors.drafts.details = false;
         self.load_connectors();
+    }
+
+    /// Shows the details of a tool, with what was typed there before.
+    fn open_connector(&mut self, connector: &Connector, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connectors.drafts.take_up(|edit| edit.connector.id == connector.id, cx) {
+            self.edit_connector(connector.clone(), window, cx);
+        }
+    }
+
+    /// Goes back to what is stored.
+    fn discard_connector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.connectors.drafts.open else { return };
+        let (key, stored) = (edit.key_here, edit.stored.clone());
+        self.connectors.drafts.drop(key);
+        self.error = None;
+        if !stored.id.is_empty() {
+            self.edit_connector(stored, window, cx);
+        }
+        cx.notify();
     }
 
     fn edit_connector(&mut self, connector: Connector, window: &mut Window, cx: &mut Context<Self>) {
@@ -104,7 +181,10 @@ impl Maisbot {
         }
         let key = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8));
         self.error = None;
-        self.connectors.edit = Some(Edit {
+        let mut edit = Edit {
+            key_here: self.connectors.drafts.next_key(),
+            stored: connector.clone(),
+            before: Vec::new(),
             name,
             target,
             secret,
@@ -117,12 +197,15 @@ impl Maisbot {
             log: Vec::new(),
             runs: Vec::new(),
             check: None,
+            checking: None,
             connector,
             tools: None,
             busy: false,
             link: None,
             confirm: false,
-        });
+        };
+        edit.before = edit.typed(cx);
+        self.connectors.drafts.show(edit, cx);
         self.load_log();
         self.check_server();
         cx.notify();
@@ -130,19 +213,22 @@ impl Maisbot {
 
     /// Looks whether the hub can work on the open server.
     fn check_server(&mut self) {
-        if let Some(edit) = &mut self.connectors.edit
+        if let Some(edit) = &self.connectors.drafts.open
             && matches!(edit.connector.target, ConnectorTarget::Server(_))
             && !edit.connector.id.is_empty()
         {
-            (edit.busy, edit.check) = (true, None);
             let id = edit.connector.id.clone();
-            self.call(Call::CheckServer { id: id.clone() }, Pending::Connectors(Wanted::Server(id)));
+            let check = self.connectors.drafts.next_key();
+            if let Some(edit) = &mut self.connectors.drafts.open {
+                (edit.checking, edit.check) = (Some(check), None);
+            }
+            self.call(Call::CheckServer { id }, Pending::Connectors(Wanted::Server(check)));
         }
     }
 
     /// Whether the open server has another address or login than the stored one.
     fn server_changed(&self, cx: &App) -> bool {
-        let Some(edit) = &self.connectors.edit else { return false };
+        let Some(edit) = &self.connectors.drafts.open else { return false };
         let (ConnectorTarget::Server(server), Some(stored)) = (&edit.connector.target, self.stored_server()) else {
             return false;
         };
@@ -156,7 +242,7 @@ impl Maisbot {
 
     /// The open server as the hub has it.
     fn stored_server(&self) -> Option<&Server> {
-        let id = &self.connectors.edit.as_ref()?.connector.id;
+        let id = &self.connectors.drafts.open.as_ref()?.connector.id;
         match &self.connectors.list.iter().flatten().find(|stored| stored.id == *id)?.target {
             ConnectorTarget::Server(server) => Some(server),
             _ => None,
@@ -165,7 +251,7 @@ impl Maisbot {
 
     /// Where the password for `sudo` comes from, as the form stands.
     fn sudo(&self, server: &Server, cx: &App) -> Sudo {
-        let typed = self.connectors.edit.as_ref().is_some_and(|edit| !edit.sudo.read(cx).value().trim().is_empty());
+        let typed = self.connectors.drafts.open.as_ref().is_some_and(|edit| !edit.sudo.read(cx).value().trim().is_empty());
         let kept = self.stored_server().is_some_and(|stored| stored.sudo == Sudo::Own);
         match server.sudo {
             Sudo::Login if server.password => Sudo::Login,
@@ -188,7 +274,7 @@ impl Maisbot {
 
     /// The user says that the key belongs to the server.
     fn trust_server(&mut self, cx: &mut Context<Self>) {
-        if let Some(edit) = &mut self.connectors.edit
+        if let Some(edit) = &mut self.connectors.drafts.open
             && let (ConnectorTarget::Server(server), Some(check)) = (&mut edit.connector.target, &edit.check)
         {
             server.known = Some(check.shown.clone());
@@ -198,13 +284,13 @@ impl Maisbot {
 
     /// Asks for the log of the open plugin or server.
     fn load_log(&mut self) {
-        if let Some(edit) = &self.connectors.edit
+        if let Some(edit) = &self.connectors.drafts.open
             && matches!(edit.connector.target, ConnectorTarget::Server(_))
             && !edit.connector.id.is_empty()
         {
             let id = edit.connector.id.clone();
             self.call(Call::ServerLog { id: id.clone() }, Pending::Connectors(Wanted::Runs(id)));
-        } else if let Some(edit) = &self.connectors.edit
+        } else if let Some(edit) = &self.connectors.drafts.open
             && matches!(edit.connector.target, ConnectorTarget::Plugin(_))
             && !edit.connector.id.is_empty()
         {
@@ -214,7 +300,7 @@ impl Maisbot {
     }
 
     fn change_connector(&mut self, change: impl FnOnce(&mut Connector), cx: &mut Context<Self>) {
-        if let Some(edit) = &mut self.connectors.edit {
+        if let Some(edit) = &mut self.connectors.drafts.open {
             change(&mut edit.connector);
         }
         cx.notify();
@@ -226,11 +312,14 @@ impl Maisbot {
 
     /// With `new_key`, the hub makes a key for the server.
     fn store_connector(&mut self, new_key: bool, cx: &mut Context<Self>) {
-        let sudo = match self.connectors.edit.as_ref().map(|edit| &edit.connector.target) {
+        let sudo = match self.connectors.drafts.open.as_ref().map(|edit| &edit.connector.target) {
             Some(ConnectorTarget::Server(server)) => self.sudo(server, cx),
             _ => Sudo::None,
         };
-        let Some(edit) = &mut self.connectors.edit else { return };
+        // Its switch works at once, and may have been used since.
+        let id = self.connectors.drafts.open.as_ref().map(|edit| edit.connector.id.clone());
+        let enabled = self.overview().tools.iter().find(|tool| Some(&tool.id) == id.as_ref()).map(|tool| tool.on);
+        let Some(edit) = &mut self.connectors.drafts.open else { return };
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
         edit.connector.name = read(&edit.name);
         let target = read(&edit.target);
@@ -256,16 +345,17 @@ impl Maisbot {
             new_key,
         };
         edit.replace = false;
-        (edit.busy, edit.tools, edit.link, edit.check) = (true, None, None, None);
-        let connector = edit.connector.clone();
+        (edit.busy, edit.tools, edit.link, edit.check, edit.checking) = (true, None, None, None, None);
+        edit.connector.enabled = enabled.unwrap_or(edit.connector.enabled);
+        let (connector, wanted) = (edit.connector.clone(), Wanted::Saved(edit.key_here));
         self.error = None;
-        self.call(Call::SaveConnector { connector, secret, server }, Pending::Connectors(Wanted::Saved));
+        self.call(Call::SaveConnector { connector, secret, server }, Pending::Connectors(wanted));
         cx.notify();
     }
 
     /// Opens the login page of the server. The browser may refuse the first time, because the address takes a moment.
     fn log_in_connector(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = &mut self.connectors.edit else { return };
+        let Some(edit) = &mut self.connectors.drafts.open else { return };
         cx.notify();
         if let Some(link) = &edit.link {
             return cx.open_url(link);
@@ -277,35 +367,38 @@ impl Maisbot {
     }
 
     fn delete_connector(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = &mut self.connectors.edit else { return };
+        let Some(edit) = &mut self.connectors.drafts.open else { return };
         cx.notify();
         if std::mem::replace(&mut edit.confirm, true) {
             edit.busy = true;
-            let id = edit.connector.id.clone();
-            self.call(Call::DeleteConnector { id }, Pending::Connectors(Wanted::Deleted));
+            let (id, wanted) = (edit.connector.id.clone(), Wanted::Deleted(edit.key_here));
+            self.error = None;
+            self.call(Call::DeleteConnector { id }, Pending::Connectors(wanted));
         }
     }
 
     /// Handles an answer for this page.
     pub fn connectors_answer(&mut self, wanted: Wanted, result: Result<Reply, String>, window: &mut Window, cx: &mut App) {
-        let edit = &mut self.connectors.edit;
+        let drafts = &mut self.connectors.drafts;
         match (wanted, result) {
             (Wanted::List, Ok(Reply::Connectors(list))) => {
                 // The hub makes the key of a server, and forgets what was confirmed if the address is another one.
-                if let Some(edit) = edit
-                    && let ConnectorTarget::Server(server) = &mut edit.connector.target
-                    && let Some(ConnectorTarget::Server(stored)) =
-                        list.iter().find(|stored| stored.id == edit.connector.id).map(|stored| &stored.target)
-                {
-                    // Another way to log in may be chosen that is not saved yet.
-                    if (server.password, server.sudo) == (stored.password, stored.sudo) {
-                        server.clone_from(stored);
+                for stored in &list {
+                    let Some(edit) = drafts.find(|edit| edit.connector.id == stored.id) else { continue };
+                    if let (ConnectorTarget::Server(server), ConnectorTarget::Server(known)) =
+                        (&mut edit.connector.target, &stored.target)
+                        // Another way to log in may be chosen that is not saved yet.
+                        && (server.password, server.sudo) == (known.password, known.sudo)
+                    {
+                        server.clone_from(known);
                     }
+                    edit.stored = stored.clone();
                 }
                 self.connectors.list = Some(list);
             }
-            (Wanted::Saved, Ok(Reply::Created(id))) => {
-                if let Some(edit) = edit {
+            (Wanted::Saved(key), Ok(Reply::Created(id))) => {
+                let open = drafts.is_open(key);
+                if let Some(edit) = drafts.by_key(key) {
                     edit.connector.id = id.clone();
                     edit.connector.secret |= !edit.secret.read(cx).value().is_empty();
                     for typed in [&edit.secret, &edit.passphrase, &edit.sudo] {
@@ -313,37 +406,38 @@ impl Maisbot {
                     }
                     edit.key.update(cx, |state, cx| state.set_value("", window, cx));
                     edit.locked = false;
+                    (edit.stored, edit.before) = (edit.connector.clone(), edit.typed(cx));
                     // The hub reaches these itself, so the user sees right away whether they work.
-                    edit.busy = !matches!(edit.connector.target, ConnectorTarget::Command(_)) && edit.connector.enabled;
-                    if matches!(edit.connector.target, ConnectorTarget::Server(_)) {
+                    edit.busy = open
+                        && !matches!(edit.connector.target, ConnectorTarget::Command(_) | ConnectorTarget::Server(_))
+                        && edit.connector.enabled;
+                    if open && matches!(edit.connector.target, ConnectorTarget::Server(_)) {
                         self.check_server();
                     } else if edit.busy {
                         self.call(Call::TestConnector { id: id.clone() }, Pending::Connectors(Wanted::Tools(id)));
-                    } else {
-                        self.connectors.edit = None;
                     }
                 }
                 self.load_connectors();
             }
-            (Wanted::Deleted, Ok(_)) => {
-                self.connectors.edit = None;
+            (Wanted::Deleted(key), Ok(_)) => {
+                drafts.drop(key);
                 self.load_connectors();
             }
             (Wanted::Tools(id), Ok(Reply::Tools(tools))) => {
-                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
+                if let Some(edit) = drafts.find(|edit| edit.connector.id == id) {
                     (edit.busy, edit.tools) = (false, Some(tools));
                 }
                 self.load_log();
             }
             (Wanted::Link(id), Ok(Reply::Link(link))) => {
-                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
+                if let Some(edit) = drafts.find(|edit| edit.connector.id == id) {
                     cx.open_url(&link);
                     (edit.busy, edit.link) = (false, Some(link));
                     self.call(Call::AwaitLogin { id: id.clone() }, Pending::Connectors(Wanted::Login(id)));
                 }
             }
             (Wanted::Login(id), result) => {
-                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id && edit.link.is_some()) {
+                if let Some(edit) = drafts.find(|edit| edit.connector.id == id && edit.link.is_some()) {
                     edit.link = None;
                     match result {
                         Ok(_) => {
@@ -356,22 +450,35 @@ impl Maisbot {
                 }
                 self.load_connectors();
             }
-            (Wanted::Server(id), Ok(Reply::Server(check))) => {
-                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
-                    (edit.busy, edit.check) = (false, Some(check));
+            (Wanted::Server(number), result) => {
+                // The answer of an older check may be about another address.
+                let Some(edit) = drafts.find(|edit| edit.checking == Some(number)) else { return };
+                edit.checking = None;
+                match result {
+                    Ok(Reply::Server(check)) => edit.check = Some(check),
+                    Ok(_) => {}
+                    Err(error) => {
+                        edit.locked |= error == LOCKED;
+                        self.error = Some(self.language.get(&error));
+                    }
                 }
             }
             (Wanted::Runs(id), Ok(Reply::ServerLog(runs))) => {
-                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
+                if let Some(edit) = drafts.find(|edit| edit.connector.id == id) {
                     edit.runs = runs;
                 }
             }
             (Wanted::Log(id), Ok(Reply::PluginLog(lines))) => {
-                if let Some(edit) = edit.as_mut().filter(|edit| edit.connector.id == id) {
+                if let Some(edit) = drafts.find(|edit| edit.connector.id == id) {
                     edit.log = lines;
                 }
             }
-            (_, Err(error)) => {
+            (wanted, Err(error)) => {
+                let edit = match &wanted {
+                    Wanted::Saved(key) | Wanted::Deleted(key) => drafts.by_key(*key),
+                    Wanted::Tools(id) | Wanted::Link(id) => drafts.find(|edit| edit.connector.id == *id),
+                    _ => None,
+                };
                 if let Some(edit) = edit {
                     (edit.busy, edit.confirm) = (false, false);
                     edit.locked |= error == LOCKED;
@@ -382,88 +489,156 @@ impl Maisbot {
         }
     }
 
-    pub fn render_connectors(&self, page: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
-        match &self.connectors.edit {
-            Some(edit) => self.render_connector(page, edit, cx),
-            None => self.render_connector_list(page, cx),
+    fn scope_name(&self, connector: &Connector) -> SharedString {
+        match &connector.project {
+            Some(id) => self.projects().iter().find(|project| project.id == *id).map_or("?".into(), |p| p.name.clone().into()),
+            None => self.language.get("all_projects"),
         }
     }
 
-    fn render_connector_list(&self, page: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub fn render_connectors(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let text = |key| self.language.get(key);
-        let list = self.connectors.list.as_deref().unwrap_or_default();
-        let rows = list.iter().enumerate().map(|(ix, connector)| {
-            let scope = match &connector.project {
-                Some(id) => self.projects().iter().find(|project| project.id == *id).map_or("?".into(), |p| p.name.clone()),
-                None => text("all_projects").to_string(),
-            };
-            let kind = match &connector.target {
-                ConnectorTarget::Http(_) => "MCP",
-                ConnectorTarget::Command(_) => "MCP · VM",
-                ConnectorTarget::Hub => "Maisbot",
-                ConnectorTarget::Plugin(_) => "Plugin",
-                ConnectorTarget::Server(_) => "SSH",
-            };
-            let edit = Button::new(("connector", ix)).small().label(text("edit"));
-            let known = connector.clone();
-            let edit = edit.on_click(cx.listener(move |this, _, window, cx| this.edit_connector(known.clone(), window, cx)));
-            h_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().child(connector.name.clone()))
-                        .child(self.hint(format!("{kind} · {scope}").into(), cx)),
-                )
-                .child(edit)
-                .children(self.usual_switch(&connector.id, cx))
-        });
-        let rows: Vec<_> = rows.collect();
-        let web = h_flex()
-            .w_full()
-            .gap_2()
-            .child(v_flex().flex_1().min_w_0().child(text("web")).child(self.hint(text("web_hint"), cx)))
-            .children(self.usual_switch(WEB, cx));
-        let add = |id: &'static str, target: ConnectorTarget, cx: &mut Context<Self>| {
-            let new = Connector {
-                id: String::new(),
-                name: if target == ConnectorTarget::Hub { "Maisbot".into() } else { String::new() },
-                project: None,
-                // Nobody can tell from a command whether it only reads.
-                ask: if matches!(target, ConnectorTarget::Server(_)) { AskWhen::Always } else { AskWhen::Changes },
-                target,
-                enabled: true,
-                secret: false,
-                login: false,
-            };
-            let button = Button::new(id).small().label(text(id));
-            button.on_click(cx.listener(move |this, _, window, cx| this.edit_connector(new.clone(), window, cx)))
+        let drafts = &self.connectors.drafts;
+        let web = Entry {
+            icon: IconName::Search,
+            name: text("web"),
+            about: self.search_name(),
+            selected: !narrow && drafts.open.is_none(),
+            changed: false,
+            side: self.usual_switch("list", WEB, cx).map(IntoElement::into_any_element),
         };
-        let buttons = [
-            add("add_server", ConnectorTarget::Server(Server { password: true, ..Default::default() }), cx),
-            add("add_mcp", ConnectorTarget::Http(String::new()), cx),
-            add("add_mcp_vm", ConnectorTarget::Command(String::new()), cx),
-            add("add_plugin", ConnectorTarget::Plugin(include_str!("../../../plugins/example.exs").into()), cx),
-            add("add_notify", ConnectorTarget::Plugin(include_str!("../../../plugins/notify.exs").into()), cx),
-            add("add_issues", ConnectorTarget::Plugin(include_str!("../../../plugins/github_issues.exs").into()), cx),
-            add("add_hub", ConnectorTarget::Hub, cx),
-        ];
-        page.child(
-            v_flex()
-                .w_full()
-                .max_w(scaled(640.))
-                .gap_3()
-                .child(self.hint(text("connectors_hint"), cx))
-                .child(web)
-                .children(self.render_search(cx))
-                .children(rows)
-                .child(h_flex().gap_2().flex_wrap().children(buttons)),
-        )
+        let click = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+            this.connectors.drafts.put_away(cx);
+            this.connectors.drafts.details = true;
+        };
+        let mut entries = vec![self.render_entry("tool-web", web, click, cx)];
+        for connector in self.connectors.list.iter().flatten() {
+            let (icon, kind) = kind(&connector.target);
+            let entry = Entry {
+                icon,
+                name: connector.name.clone().into(),
+                about: format!("{kind} · {}", self.scope_name(connector)).into(),
+                selected: !narrow && drafts.open.as_ref().is_some_and(|open| open.connector.id == connector.id),
+                changed: drafts.is_changed(&connector.id, cx),
+                side: self.usual_switch("list", &connector.id, cx).map(IntoElement::into_any_element),
+            };
+            let known = connector.clone();
+            let click =
+                move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.open_connector(&known, window, cx);
+            entries.push(self.render_entry(SharedString::from(format!("tool-{}", connector.id)), entry, click, cx));
+        }
+        for new in drafts.new_ones() {
+            let ((icon, kind), key, name) = (kind(&new.connector.target), new.key_here, new.name.read(cx).value());
+            let entry = Entry {
+                icon,
+                name: if name.is_empty() { text("new_tool") } else { name },
+                about: format!("{kind} · {}", text("not_saved")).into(),
+                selected: !narrow && drafts.is_open(key),
+                changed: true,
+                side: None,
+            };
+            let click = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                this.connectors.drafts.take_up(|edit| edit.key_here == key, cx);
+            };
+            entries.push(self.render_entry(("new-tool", key), entry, click, cx));
+        }
+        let details = match &drafts.open {
+            Some(edit) => self.render_connector(edit, cx),
+            None => Details {
+                name: text("web"),
+                about: None,
+                side: self.usual_switch("open", WEB, cx).map(IntoElement::into_any_element).into_iter().collect(),
+                body: v_flex()
+                    .w_full()
+                    .gap_5()
+                    .child(self.hint(text("web_hint"), cx))
+                    .children(self.render_search(cx))
+                    .into_any_element(),
+            },
+        };
+        let page = Page {
+            name: text("connectors"),
+            add: Some(self.add_tool_button(cx).into_any_element()),
+            entries,
+            hint: Some(text("connectors_hint")),
+            details: Some(details),
+            back: drafts.details.then_some(|this| this.connectors.drafts.details = false),
+        };
+        self.render_page(page, narrow, cx)
     }
 
-    fn render_connector(&self, page: Stateful<Div>, edit: &Edit, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// One button for everything that can be added.
+    fn add_tool_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let text = |key| self.language.get(key);
+        let plugin = |source: &str| ConnectorTarget::Plugin(source.into());
+        let server = ConnectorTarget::Server(Server { password: true, ..Default::default() });
+        // The title of each part, and what is in it.
+        let parts = [
+            (
+                "add_connections",
+                vec![
+                    ("add_server", server),
+                    ("add_mcp", ConnectorTarget::Http(String::new())),
+                    ("add_mcp_vm", ConnectorTarget::Command(String::new())),
+                    ("add_hub", ConnectorTarget::Hub),
+                ],
+            ),
+            (
+                "add_plugins",
+                vec![
+                    ("add_notify", plugin(include_str!("../../../plugins/notify.exs"))),
+                    ("add_issues", plugin(include_str!("../../../plugins/github_issues.exs"))),
+                    ("add_plugin", plugin(include_str!("../../../plugins/example.exs"))),
+                ],
+            ),
+        ];
+        let parts =
+            parts.map(|(title, all)| (text(title), all.into_iter().map(|(key, target)| (text(key), target)).collect::<Vec<_>>()));
+        let maisbot = cx.entity().downgrade();
+        let button = Button::new("tool-add").small().icon(IconName::Plus).label(text("add_new")).dropdown_caret(true);
+        button.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            parts.iter().enumerate().fold(menu, |menu, (ix, (title, all))| {
+                let menu = if ix > 0 { menu.separator() } else { menu };
+                all.iter().fold(menu.label(title.clone()), |menu, (label, target)| {
+                    let (maisbot, target) = (maisbot.clone(), target.clone());
+                    menu.item(PopupMenuItem::new(label.clone()).icon(kind(&target).0).on_click(move |_, window, cx| {
+                        let new = Connector {
+                            id: String::new(),
+                            name: if target == ConnectorTarget::Hub { "Maisbot".into() } else { String::new() },
+                            project: None,
+                            // Nobody can tell from a command whether it only reads.
+                            ask: if matches!(target, ConnectorTarget::Server(_)) { AskWhen::Always } else { AskWhen::Changes },
+                            target: target.clone(),
+                            enabled: true,
+                            secret: false,
+                            login: false,
+                        };
+                        _ = maisbot.update(cx, |this, cx| this.edit_connector(new, window, cx));
+                    }))
+                })
+            })
+        })
+    }
+
+    /// Where the open tool can be used.
+    fn scope_menu(&self, connector: &Connector, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut all = vec![(None, self.language.get("all_projects"))];
+        let mine = self.projects().iter().filter(|project| project.role >= Role::Owner);
+        all.extend(mine.map(|project| (Some(project.id.clone()), project.name.clone().into())));
+        let (chosen, maisbot) = (connector.project.clone(), cx.entity().downgrade());
+        let button = Button::new("tool-scope").small().label(self.scope_name(connector)).dropdown_caret(true);
+        button.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            all.iter().fold(menu.scrollable(true).max_h(px(320.)), |menu, (id, name)| {
+                let (maisbot, id, checked) = (maisbot.clone(), id.clone(), *id == chosen);
+                menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    _ = maisbot.update(cx, |this, cx| this.change_connector(|connector| connector.project = id, cx));
+                }))
+            })
+        })
+    }
+
+    fn render_connector(&self, edit: &Edit, cx: &mut Context<Self>) -> Details {
         let text = |key| self.language.get(key);
         let connector = &edit.connector;
         let steps = match &connector.target {
@@ -524,18 +699,6 @@ impl Maisbot {
             );
         }
         let choice = |id: (&'static str, usize), on: bool, label: SharedString| Button::new(id).small().selected(on).label(label);
-        let mut scopes = vec![
-            choice(("scope", 0), connector.project.is_none(), text("all_projects"))
-                .on_click(cx.listener(|this, _, _, cx| this.change_connector(|connector| connector.project = None, cx))),
-        ];
-        for (ix, project) in self.projects().iter().filter(|project| project.role >= Role::Owner).enumerate() {
-            let id = project.id.clone();
-            let button = choice(("scope", ix + 1), connector.project.as_ref() == Some(&id), project.name.clone().into());
-            scopes.push(button.on_click(cx.listener(move |this, _, _, cx| {
-                let id = Some(id.clone());
-                this.change_connector(|connector| connector.project = id, cx);
-            })));
-        }
         let server = matches!(connector.target, ConnectorTarget::Server(_));
         let ask =
             ASK.iter().enumerate().filter(|(_, (when, _))| !server || *when != AskWhen::Changes).map(|(ix, (when, label))| {
@@ -543,39 +706,40 @@ impl Maisbot {
                     .on_click(cx.listener(|this, _, _, cx| this.change_connector(|connector| connector.ask = *when, cx)))
             });
         let ask: Vec<_> = ask.collect();
-        let state = [(true, "on"), (false, "off")].into_iter().enumerate().map(|(ix, (on, label))| {
-            choice(("enabled", ix), connector.enabled == on, text(label))
-                .on_click(cx.listener(move |this, _, _, cx| this.change_connector(|connector| connector.enabled = on, cx)))
+        let hint = text(match connector.ask {
+            AskWhen::Never if server => "ask_never_hint_server",
+            AskWhen::Never => "ask_never_hint",
+            _ if server => "ask_hint_server",
+            _ => "ask_hint",
         });
-        let state: Vec<_> = state.collect();
-        let row = |label, buttons: Vec<Button>, hint: Option<&'static str>| {
-            v_flex()
-                .gap_1()
-                .child(text(label))
-                .child(h_flex().gap_2().flex_wrap().children(buttons))
-                .children(hint.map(|hint| self.hint(text(hint), cx)))
-        };
-        let rows = [
-            row("used_in", scopes, None),
-            row(
-                "ask_before",
-                ask,
-                Some(match connector.ask {
-                    AskWhen::Never if server => "ask_never_hint_server",
-                    AskWhen::Never => "ask_never_hint",
-                    _ if server => "ask_hint_server",
-                    _ => "ask_hint",
-                }),
-            ),
-            row("state_name", state, None),
+        let scope = self.scope_menu(connector, cx).into_any_element();
+        let ask = h_flex().gap_1().flex_wrap().children(ask).into_any_element();
+        let rows = vec![
+            self.setting(text("used_in"), None, Some(scope), cx),
+            self.setting(text("ask_before"), Some(hint), Some(ask), cx),
         ];
-        let save = Button::new("connector-save").small().primary().disabled(edit.busy).label(text("save"));
+        let rows = self.group(Some(text("tool_use")), rows, cx);
+        let (stored, changed) = (!connector.id.is_empty(), edit.is_changed(cx));
+        let save = Button::new("connector-save").small().primary().disabled(edit.busy || !changed).label(text("save"));
         let save = save.on_click(cx.listener(|this, _, _, cx| this.save_connector(cx)));
-        let back = Button::new("connector-back").small().label(text("back")).on_click(cx.listener(|this, _, _, cx| {
-            (this.connectors.edit, this.error) = (None, None);
-            cx.notify();
-        }));
-        let delete = (!connector.id.is_empty()).then(|| {
+        let undo = changed.then(|| {
+            let button = Button::new("connector-undo").small().ghost().disabled(edit.busy).label(text("discard"));
+            button.on_click(cx.listener(|this, _, window, cx| this.discard_connector(window, cx)))
+        });
+        // Servers have a button of their own, and only a VM can start a command.
+        let tries = stored && !changed && !server && !matches!(connector.target, ConnectorTarget::Command(_));
+        let test = tries.then(|| {
+            let button = Button::new("connector-test").small().disabled(edit.busy).label(text("server_check"));
+            button.on_click(cx.listener(|this, _, _, cx| {
+                let Some(edit) = &mut this.connectors.drafts.open else { return };
+                (edit.busy, edit.tools) = (true, None);
+                let id = edit.connector.id.clone();
+                this.error = None;
+                this.call(Call::TestConnector { id: id.clone() }, Pending::Connectors(Wanted::Tools(id)));
+                cx.notify();
+            }))
+        });
+        let delete = stored.then(|| {
             let label = if edit.confirm { "delete_really" } else { "delete" };
             let button = Button::new("connector-delete").small().danger().disabled(edit.busy).label(text(label));
             button.on_click(cx.listener(|this, _, _, cx| this.delete_connector(cx)))
@@ -627,20 +791,24 @@ impl Maisbot {
                 .when(edit.runs.is_empty(), |log| log.child(self.hint(text("log_empty"), cx)))
                 .children(lines)
         });
-        let width = if edit.source.is_some() { 960. } else { 640. };
-        page.child(
-            v_flex()
-                .w_full()
-                .max_w(scaled(width))
-                .gap_4()
-                .children(fields)
-                .children(rows)
-                .child(h_flex().gap_2().child(save).child(back).child(div().flex_1()).children(delete))
-                .when(edit.busy, |page| page.child(self.hint(text("trying"), cx)))
-                .children(tools)
-                .children(log)
-                .children(runs),
-        )
+        let body = v_flex()
+            .w_full()
+            .gap_5()
+            .children(fields)
+            .child(rows)
+            .child(h_flex().w_full().gap_2().child(save).children(undo).children(test).child(div().flex_1()).children(delete))
+            .when(edit.busy || edit.checking.is_some(), |page| page.child(self.hint(text("trying"), cx)))
+            .children(tools)
+            .children(log)
+            .children(runs);
+        let switch = self.usual_switch("open", &connector.id, cx).map(IntoElement::into_any_element);
+        let name = if stored { edit.stored.name.clone().into() } else { text("new_tool") };
+        Details {
+            name,
+            about: Some(kind(&connector.target).1.into()),
+            side: switch.into_iter().collect(),
+            body: body.into_any_element(),
+        }
     }
 
     /// How far the connection to a server is, and what the user has to do next.
@@ -652,7 +820,7 @@ impl Maisbot {
             let button = Button::new(("server-login", ix)).small().selected(server.password == password).label(text(label));
             button.on_click(cx.listener(move |this, _, _, cx| {
                 // What was found belongs to the other way.
-                if let Some(edit) = &mut this.connectors.edit {
+                if let Some(edit) = &mut this.connectors.drafts.open {
                     edit.check = None;
                 }
                 let stored = this.stored_server().map(|stored| (stored.password, stored.sudo));
@@ -696,7 +864,7 @@ impl Maisbot {
             let make = Button::new("server-key-make").small().disabled(edit.busy).label(text(label));
             let make = make.on_click(cx.listener(move |this, _, _, cx| {
                 // The stored one may be in use on the server.
-                if let Some(edit) = &mut this.connectors.edit
+                if let Some(edit) = &mut this.connectors.drafts.open
                     && same_way
                     && !std::mem::replace(&mut edit.replace, true)
                 {
@@ -760,7 +928,8 @@ impl Maisbot {
         }
         if server.password && !edit.connector.id.is_empty() || !server.key.is_empty() {
             let copy = Clipboard::new("server-key").small().label(text("copy")).value(server.invitation());
-            let again = Button::new("server-check").small().disabled(edit.busy).label(text("server_check"));
+            let again =
+                Button::new("server-check").small().disabled(edit.busy || edit.checking.is_some()).label(text("server_check"));
             let again = again.on_click(cx.listener(|this, _, _, cx| {
                 // The hub tries what is stored, so a change has to be saved first. That also checks.
                 if this.server_changed(cx) {

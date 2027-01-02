@@ -10,6 +10,7 @@ mod compare;
 mod connectors;
 mod console;
 mod documents;
+mod entries;
 mod files;
 mod find;
 mod folders;
@@ -45,7 +46,7 @@ use std::borrow::Cow;
 
 use gpui_kit::{prelude::*, *};
 
-gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, File, Folder, FolderOpen, FolderPlus, SquarePen, Search, Settings, Sun, Moon, Mic, Square, Volume2, Paperclip, Loader, Undo2, ListTodo, Brain, Bookmark, ArrowUp, Activity, Clock, CircleDashed, MessageSquare, Archive, Play, CalendarClock, FileDiff, Save, ArrowLeft, Flag, GitCommitHorizontal]);
+gpui_kit::assets::icon_assets!(pub Icons, [Plus, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Check, Copy, X, Minus, Ellipsis, Menu, File, Folder, FolderOpen, FolderPlus, SquarePen, Search, Settings, Sun, Moon, Mic, Square, Volume2, Paperclip, Loader, Undo2, ListTodo, Brain, Bookmark, ArrowUp, Activity, Clock, CircleDashed, MessageSquare, Archive, Play, CalendarClock, FileDiff, Save, ArrowLeft, Flag, GitCommitHorizontal, Server, Plug, Puzzle, Bot, KeyRound, Terminal, MonitorSmartphone]);
 
 pub fn launch(cx: &mut App) {
     gpui_kit::init(cx);

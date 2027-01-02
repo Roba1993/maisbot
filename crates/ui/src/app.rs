@@ -403,6 +403,8 @@ impl Maisbot {
         self.settings.key.clear();
         self.end_speech(cx);
         self.access.clear();
+        self.ais.clear();
+        self.connectors = ConnectorsView::default();
         (self.panel, self.picker, self.menu) = (None, None, true);
         platform::save(&self.settings);
         self.connection = Task::ready(());
@@ -503,6 +505,7 @@ impl Maisbot {
                 let gone = self.chat.as_ref().filter(gone).map(|chat| chat.session.clone());
                 self.look_for_news(&overview, window);
                 self.overview = overview;
+                self.refresh_ai(window, cx);
                 if let Some(project) = self.wanted.take() {
                     self.open_project(&project, Part::Sessions, window, cx);
                 }
@@ -1061,6 +1064,7 @@ impl Maisbot {
             | Kind::Access
             | Kind::Connectors
             | Kind::Memory
+            | Kind::Server
             | Kind::Load
             | Kind::Find
             | Kind::Automations => None,
@@ -1069,7 +1073,7 @@ impl Maisbot {
             Kind::Chat(_, id) => self.overview.chats.iter().find(|chat| chat.id == *id).map(|chat| &chat.title),
         };
         let name = name.cloned().unwrap_or_default();
-        if kind == Kind::Settings {
+        if kind == Kind::Server {
             self.check_addresses(cx);
             for (span, days) in SPANS.into_iter().enumerate() {
                 self.call(Call::Usage { since: since(days) }, Pending::Usage { span });
@@ -1077,7 +1081,7 @@ impl Maisbot {
         }
         if kind == Kind::Access {
             (self.access.found, self.access.codes, self.access.key) = (None, None, None);
-            self.access.confirmed = false;
+            (self.access.confirmed, self.access.details) = (false, false);
             self.call(Call::Access, Pending::Access);
         }
         // They lie over the VM or the chat that they are about.
@@ -1092,10 +1096,10 @@ impl Maisbot {
         self.memory.close();
         self.automations.close();
         if kind == Kind::Ais {
-            self.ais.close();
+            self.open_first_ai(window, cx);
         }
         if kind == Kind::Connectors {
-            self.open_connectors();
+            self.open_connectors(cx);
             self.fill_search(window, cx);
         }
         let mut panel = Panel::new(kind, &name, &self.overview, window, cx);
@@ -1119,6 +1123,7 @@ impl Maisbot {
             | Kind::Access
             | Kind::Connectors
             | Kind::Memory
+            | Kind::Server
             | Kind::Load
             | Kind::Find
             | Kind::Automations => return,
@@ -1173,6 +1178,7 @@ impl Maisbot {
             | Kind::Access
             | Kind::Connectors
             | Kind::Memory
+            | Kind::Server
             | Kind::Load
             | Kind::Find
             | Kind::Automations => return,
@@ -1535,15 +1541,11 @@ impl Maisbot {
         let view = match open {
             _ if self.panel.is_some() => {
                 let render = |panel: &Panel| match panel.kind {
-                    Kind::Settings => {
-                        let addresses = self.render_addresses(cx);
-                        panel
-                            .render_settings(Panel::page(), &self.overview, self.language, &self.settings, addresses, cx)
-                            .into_any_element()
-                    }
-                    Kind::Access => self.render_access(Panel::page(), cx).into_any_element(),
-                    Kind::Ais => self.render_ais(Panel::page(), cx).into_any_element(),
-                    Kind::Connectors => self.render_connectors(Panel::page(), cx).into_any_element(),
+                    Kind::Settings => self.render_general(cx).into_any_element(),
+                    Kind::Server => self.render_hub(panel, cx).into_any_element(),
+                    Kind::Access => self.render_access(narrow, cx),
+                    Kind::Ais => self.render_ais(narrow, cx),
+                    Kind::Connectors => self.render_connectors(narrow, cx),
                     Kind::Memory => self.render_all_memory(Panel::page(), cx).into_any_element(),
                     Kind::Find => self.render_find(Panel::page(), cx).into_any_element(),
                     Kind::Load => self.render_loads(Panel::page(), cx).into_any_element(),

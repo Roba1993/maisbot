@@ -84,6 +84,13 @@ impl Maisbot {
         cx.notify();
     }
 
+    /// Who searches, for the list of tools.
+    pub fn search_name(&self) -> SharedString {
+        let with = self.overview().search.as_ref().map(|search| search.with);
+        let name = WITH.iter().find(|(choice, _)| Some(*choice) == with).map(|(_, name)| (*name).into());
+        name.unwrap_or_else(|| self.language.get("all_projects"))
+    }
+
     /// Nothing for users who may not change it.
     pub fn render_search(&self, cx: &mut Context<Self>) -> Option<Div> {
         let text = |key| self.language.get(key);
@@ -109,7 +116,9 @@ impl Maisbot {
                 .child(Input::new(state).aria_label(text(label)))
                 .child(self.hint(text(hint), cx))
         };
-        let save = Button::new("search-save").small().primary().disabled(view.busy).label(text("save"));
+        let (wanted, secret) = self.read_search(cx);
+        let changed = known.with != with || known.address != wanted.address || secret.is_some();
+        let save = Button::new("search-save").small().primary().disabled(view.busy || !changed).label(text("save"));
         let save = save.on_click(cx.listener(|this, _, _, cx| {
             let (search, secret) = this.read_search(cx);
             this.send_search(Call::SaveSearch { search, secret }, cx);
@@ -132,7 +141,10 @@ impl Maisbot {
             None => None,
         };
         Some(
-            part.child(self.hint(text("search_searxng_hint"), cx))
+            v_flex()
+                .w_full()
+                .gap_5()
+                .child(part.child(self.hint(text("search_searxng_hint"), cx)))
                 .child(field(&view.address, "address", "search_address_hint"))
                 .child(field(&view.secret, "key", if known.secret { "key_kept" } else { "search_key_hint" }))
                 .child(h_flex().gap_2().flex_wrap().child(save).child(test).children(remove))

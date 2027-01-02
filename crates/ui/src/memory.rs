@@ -233,8 +233,9 @@ impl Maisbot {
     /// The part of the settings, with the notes of all projects.
     pub fn render_all_memory(&self, page: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         let text = |key| self.language.get(key);
-        let words = v_flex().flex_1().min_w_0().child(text("memory")).child(self.hint(text("memory_hint"), cx));
-        let switch = h_flex().w_full().max_w(scaled(900.)).gap_2().child(words).children(self.usual_switch(MEMORY, cx));
+        let switch = self.usual_switch("open", MEMORY, cx).map(IntoElement::into_any_element);
+        let switch = self.setting(text("memory"), Some(text("memory_hint")), switch, cx);
+        let switch = self.group(None, vec![switch], cx).max_w(scaled(900.));
         let has_notes = |id: &str| self.overview().memories.iter().any(|note| note.project.as_deref() == Some(id));
         let projects: Vec<_> = self.projects().iter().filter(|project| has_notes(&project.id)).collect();
         let projects = projects.into_iter().map(|project| self.render_notes(Some(&project.id), project.name.clone().into(), cx));
